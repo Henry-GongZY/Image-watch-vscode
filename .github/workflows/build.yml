@@ -48,8 +48,13 @@ jobs:
         run: |
           VERSION="$(node -p "require('./package.json').version")"
           VSIX="image-watch-vscode-${VERSION}.vsix"
-          ./node_modules/.bin/vsce package --no-dependencies --out "${VSIX}"
+          ./node_modules/.bin/vsce package --out "${VSIX}"
           test -s "${VSIX}"
+          unzip -Z1 "${VSIX}" > vsix-contents.txt
+          grep -Fxq 'extension/node_modules/libraw-wasm/dist/libraw.wasm' vsix-contents.txt
+          grep -Fxq 'extension/node_modules/web-worker/dist/node/index.cjs' vsix-contents.txt
+          grep -Fxq 'extension/third_party/libraw/LICENSE.CDDL' vsix-contents.txt
+          grep -Fxq 'extension/third_party/libraw/SOURCE.md' vsix-contents.txt
           echo "vsix=${VSIX}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload VSIX artifact

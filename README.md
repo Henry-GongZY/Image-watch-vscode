@@ -1,11 +1,12 @@
 # Image Watch for VS Code
 
-Inspect image-like values while a debugger is paused. The extension currently supports file images, NumPy arrays, Pillow images, PyTorch tensors, and OpenCV `cv::Mat` values exposed by compatible C++ debug adapters.
+Inspect image-like values while a debugger is paused. The extension currently supports common image files, camera RAW files through LibRaw, NumPy arrays, Pillow images, PyTorch tensors, and OpenCV `cv::Mat` values exposed by compatible C++ debug adapters.
 
 ## Features
 
 - Scan supported variables in the active stack frame
 - Add persistent watch expressions
+- Load DNG and other camera RAW formats (`CR2`, `CR3`, `NEF`, `ARW`, `RAF`, and more)
 - Open from the debug toolbar or with `Ctrl+Shift+I`
 - Zoom, pan, inspect pixels, link same-sized views, show grayscale histograms, and apply a heatmap
 - Optional automatic scan at the first breakpoint of a debug session
@@ -31,4 +32,6 @@ The domain protocol already reserves a point-cloud visualization type. Planned e
 
 ## License
 
-MIT
+The extension is MIT licensed. LibRaw is distributed under the CDDL 1.0 option
+of its dual license. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for
+third-party licenses, copyright notices, and corresponding source availability.

@@ -29,6 +29,10 @@ VisualizationStore  VisualizationService
               Webview renderer
 ```
 
+File loading follows the same boundary: `FileLoaderRegistry` selects an encoded
+image or camera RAW loader and returns `ImageVisualization`. LibRaw decoding is
+therefore independent of the panel, debugger providers, and Webview renderer.
+
 ## Layers
 
 ### Domain protocol
@@ -55,6 +59,13 @@ Debugger-specific C++ syntax belongs in `src/providers/cpp/cppDialect.ts`. Conta
 ### State and coordination
 
 `VisualizationStore` owns stable scan keys, watch expressions, cleanup, and replacement semantics. `ImageWatchPanel` only coordinates commands, file loading, status messages, and the service/store boundary.
+
+### File loaders
+
+`src/files` owns file-format routing and decoding. Encoded browser image formats
+are passed through as data URLs. Camera RAW formats are decoded to half-size,
+8-bit sRGB pixel data by LibRaw WASM and validated before entering the domain
+protocol. A loader must release native/WASM resources on both success and error.
 
 ### Rendering
 

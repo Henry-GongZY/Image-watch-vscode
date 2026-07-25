@@ -15,7 +15,7 @@ if (-not (Test-Path -LiteralPath $vscePath)) {
 }
 
 Write-Host "Packaging $vsixName..."
-& $vscePath package --no-dependencies --out $vsixPath
+& $vscePath package --out $vsixPath
 if ($LASTEXITCODE -ne 0) {
     throw "VSIX packaging failed with exit code $LASTEXITCODE."
 }

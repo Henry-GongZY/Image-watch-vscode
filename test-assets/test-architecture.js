@@ -1,5 +1,7 @@
 const { inferImageLayout, isValidBase64ByteLength } = require('../out/core/imageLayout');
 const { VisualizationStore } = require('../out/core/visualizationStore');
+const { FileLoaderRegistry, normalizeExtension } = require('../out/files/fileLoaderRegistry');
+const { validateImageData } = require('../out/files/libRawLoader');
 
 let passed = 0;
 let failed = 0;
@@ -107,6 +109,66 @@ test('reorders one visible group without moving other sources', () => {
     store.upsert(image('local-b', 'b', 'scan'), 'scan:b');
     store.reorder(['local-b', 'local-a']);
     assertEqual(store.list().map(item => item.id).join(','), 'local-b,watch-a,local-a');
+});
+
+console.log('\n[Architecture] file loaders');
+
+test('normalizes dotted and uppercase file extensions', () => {
+    assertEqual(normalizeExtension('.DNG'), 'dng');
+    assertEqual(normalizeExtension(' PNG '), 'png');
+});
+
+test('registers encoded and camera RAW image extensions', () => {
+    const extensions = new FileLoaderRegistry().extensions();
+    assert(extensions.includes('png'));
+    assert(extensions.includes('dng'));
+    assert(extensions.includes('cr3'));
+    assert(extensions.includes('nef'));
+});
+
+test('validates LibRaw pixel dimensions and byte lengths', () => {
+    validateImageData({
+        width: 2,
+        height: 1,
+        colors: 3,
+        bits: 8,
+        dataSize: 6,
+        data: new Uint8Array(6)
+    });
+});
+
+test('rejects truncated LibRaw output', () => {
+    let rejected = false;
+    try {
+        validateImageData({
+            width: 2,
+            height: 2,
+            colors: 3,
+            bits: 8,
+            dataSize: 11,
+            data: new Uint8Array(11)
+        });
+    } catch {
+        rejected = true;
+    }
+    assert(rejected);
+});
+
+test('rejects LibRaw output the renderer cannot represent', () => {
+    let rejected = false;
+    try {
+        validateImageData({
+            width: 1,
+            height: 1,
+            colors: 3,
+            bits: 16,
+            dataSize: 6,
+            data: new Uint16Array(3)
+        });
+    } catch {
+        rejected = true;
+    }
+    assert(rejected);
 });
 
 console.log(`\nArchitecture tests: ${passed} passed, ${failed} failed`);

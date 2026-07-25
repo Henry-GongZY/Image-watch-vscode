@@ -1,7 +1,7 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { ImageVisualization } from './core/visualization';
 import { VisualizationStore } from './core/visualizationStore';
+import { FileLoaderRegistry } from './files/fileLoaderRegistry';
 import { NoActiveFrameError, UnsupportedDebugSessionError, VisualizationService } from './services/visualizationService';
 import { getWebviewHtml } from './webviewTemplate';
 
@@ -17,6 +17,7 @@ export class ImageWatchPanel {
 
     private readonly store = new VisualizationStore();
     private readonly visualizationService = new VisualizationService();
+    private readonly fileLoaders = new FileLoaderRegistry();
     private fileIdCounter = 0;
 
     private constructor(private readonly panel: vscode.WebviewPanel) {
@@ -165,7 +166,7 @@ export class ImageWatchPanel {
     private async loadImageFromFile(): Promise<void> {
         const uris = await vscode.window.showOpenDialog({
             canSelectMany: true,
-            filters: { Images: ['png', 'jpg', 'jpeg', 'bmp', 'gif', 'tiff', 'tif', 'webp'] }
+            filters: { 'Images and camera RAW files': this.fileLoaders.extensions() }
         });
         if (!uris?.length) { return; }
 
@@ -173,24 +174,13 @@ export class ImageWatchPanel {
             try {
                 const buffer = await vscode.workspace.fs.readFile(uri);
                 const extension = path.extname(uri.fsPath).toLowerCase().slice(1);
-                const mimeType = extension === 'jpg' ? 'image/jpeg' : `image/${extension}`;
                 const name = path.basename(uri.fsPath);
-                const item: ImageVisualization = {
+                const item = await this.fileLoaders.load({
                     id: `file_${this.fileIdCounter++}`,
-                    kind: 'image',
                     name,
-                    width: 0,
-                    height: 0,
-                    channels: 0,
-                    dtype: 'uint8',
-                    channelOrder: 'unknown',
-                    encoding: 'base64',
-                    base64Data: Buffer.from(buffer).toString('base64'),
-                    isFile: true,
-                    mimeType,
-                    source: 'file',
-                    origin: { providerId: 'file', extractorId: 'encoded-image' }
-                };
+                    extension,
+                    bytes: buffer
+                });
                 this.store.addFile(item);
             } catch (error) {
                 vscode.window.showErrorMessage(`Failed to load ${uri.fsPath}: ${String(error)}`);

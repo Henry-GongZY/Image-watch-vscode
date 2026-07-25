@@ -242,7 +242,7 @@ function getBody(): string {
 
 <!-- Toolbar -->
 <div class="topbar">
-  <button class="btn"     id="btnLoad"    title="Load image from file (PNG/JPG/BMP...)">Load</button>
+  <button class="btn"     id="btnLoad"    title="Load an image or camera RAW file">Load</button>
   <button class="btn"     id="btnScan"    title="Scan current debug frame for image variables">Scan</button>
   <button class="btn sec" id="btnRefresh" title="Refresh all watch expressions">Refresh</button>
   <button class="btn sec" id="btnClear"   title="Clear all images">Clear</button>

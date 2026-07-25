@@ -125,5 +125,9 @@
     "eslint": "^8.55.0",
     "typescript": "^5.3.3",
     "vsce": "^2.15.0"
+  },
+  "dependencies": {
+    "libraw-wasm": "1.6.0",
+    "web-worker": "1.5.0"
   }
 }
