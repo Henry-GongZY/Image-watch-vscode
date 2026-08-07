@@ -1,6 +1,7 @@
-export type VisualizationKind = 'image' | 'pointCloud';
+export type VisualizationKind = 'image' | 'pointCloud' | 'watchStatus';
 export type VisualizationSource = 'file' | 'scan' | 'watch';
 export type ScalarType = 'uint8' | 'uint16' | 'int16' | 'int32' | 'float16' | 'float32' | 'float64' | 'unknown';
+export type WatchStatus = 'normal' | 'refreshing' | 'invalid' | 'error';
 
 export interface VisualizationOrigin {
     providerId: string;
@@ -15,9 +16,19 @@ export interface VisualizationBase {
     source: VisualizationSource;
     typeInfo?: string;
     origin?: VisualizationOrigin;
+    watchStatus?: WatchStatus;
+    watchError?: string;
 }
 
 export type ChannelOrder = 'gray' | 'rgb' | 'bgr' | 'rgba' | 'bgra' | 'unknown';
+
+export interface DapImageDataSource {
+    kind: 'dap';
+    expression: string;
+    frameId: number;
+    byteLength: number;
+    conversion?: 'normalize-uint8';
+}
 
 export interface ImageVisualization extends VisualizationBase {
     kind: 'image';
@@ -26,8 +37,9 @@ export interface ImageVisualization extends VisualizationBase {
     channels: number;
     dtype: ScalarType;
     channelOrder: ChannelOrder;
-    encoding: 'base64';
-    base64Data: string;
+    encoding: 'base64' | 'dap';
+    base64Data?: string;
+    dataSource?: DapImageDataSource;
     isFile: boolean;
     mimeType?: string;
 }
@@ -48,7 +60,14 @@ export interface PointCloudVisualization extends VisualizationBase {
     intensity?: PointCloudAttribute;
 }
 
-export type VisualizationItem = ImageVisualization | PointCloudVisualization;
+export interface WatchStatusVisualization extends VisualizationBase {
+    kind: 'watchStatus';
+    source: 'watch';
+    watchStatus: Exclude<WatchStatus, 'normal'>;
+    watchError?: string;
+}
+
+export type VisualizationItem = ImageVisualization | PointCloudVisualization | WatchStatusVisualization;
 
 export function isImageVisualization(item: VisualizationItem): item is ImageVisualization {
     return item.kind === 'image';

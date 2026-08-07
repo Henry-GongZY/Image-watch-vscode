@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
-import { VisualizationItem, VisualizationSource } from '../core/visualization';
+import { ImageVisualization, VisualizationItem, VisualizationSource } from '../core/visualization';
 import { DapClient } from '../debug/dapClient';
+import { ImageRegion, readDapImageRegion } from '../debug/imageRegion';
 import { CppVisualizationProvider } from '../providers/cpp/cppProvider';
 import { ProviderRegistry } from '../providers/providerRegistry';
 import { PythonVisualizationProvider } from '../providers/python/pythonProvider';
@@ -30,6 +31,22 @@ export class VisualizationService {
     ): Promise<VisualizationItem | null> {
         const prepared = await this.prepare(session, 'watch');
         return await prepared.provider.extractExpression(expression, prepared.context);
+    }
+
+    public async readImageRegion(
+        image: ImageVisualization,
+        session: vscode.DebugSession,
+        region: ImageRegion
+    ): Promise<Uint8Array | null> {
+        if (image.encoding !== 'dap' || !image.dataSource) { return null; }
+        const dap = new DapClient(session);
+        return await readDapImageRegion(
+            dap,
+            image.dataSource,
+            region,
+            image.channels,
+            image.dtype
+        );
     }
 
     private async prepare(session: vscode.DebugSession, source: VisualizationSource) {

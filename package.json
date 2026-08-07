@@ -113,7 +113,7 @@
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "lint": "eslint src --ext ts",
-    "test": "npm run compile && node test-assets/test-logic.js && node test-assets/test-architecture.js",
+    "test": "npm run compile && node test-assets/test-logic.js && node test-assets/test-architecture.js && node test-assets/test-dap.js && node test-assets/test-renderer.js && node test-assets/test-webview.js",
     "package": "vsce package",
     "publish": "vsce publish"
   },

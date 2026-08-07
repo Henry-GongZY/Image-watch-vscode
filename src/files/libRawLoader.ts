@@ -62,7 +62,7 @@ export class LibRawLoader implements VisualizationFileLoader {
         try {
             decoder.open(input.bytes, {
                 halfSize: true,
-                outputBps: 8,
+                outputBps: 16,
                 outputColor: 1,
                 useCameraWb: true
             });
@@ -78,7 +78,7 @@ export class LibRawLoader implements VisualizationFileLoader {
                 width: image.width,
                 height: image.height,
                 channels: image.colors,
-                dtype: 'uint8',
+                dtype: image.bits === 16 ? 'uint16' : 'uint8',
                 channelOrder: image.colors === 1 ? 'gray' : (image.colors === 3 ? 'rgb' : 'rgba'),
                 encoding: 'base64',
                 base64Data: Buffer.from(
@@ -107,10 +107,11 @@ export function validateImageData(image: LibRawImageData): void {
     if (![1, 3, 4].includes(image.colors)) {
         throw new Error(`unsupported output channel count ${image.colors}`);
     }
-    if (image.bits !== 8) {
-        throw new Error(`unsupported output bit depth ${image.bits}; the renderer expects 8-bit pixels`);
+    if (image.bits !== 8 && image.bits !== 16) {
+        throw new Error(`unsupported output bit depth ${image.bits}; the renderer supports 8- and 16-bit pixels`);
     }
-    const expectedBytes = image.width * image.height * image.colors;
+    const bytesPerSample = image.bits / 8;
+    const expectedBytes = image.width * image.height * image.colors * bytesPerSample;
     if (image.data.byteLength !== expectedBytes || image.dataSize !== expectedBytes) {
         throw new Error(`output byte length mismatch: expected ${expectedBytes}, got ${image.data.byteLength}`);
     }

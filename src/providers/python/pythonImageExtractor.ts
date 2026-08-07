@@ -1,5 +1,7 @@
-import { ChannelOrder, ImageVisualization } from '../../core/visualization';
+import { ChannelOrder, DapImageDataSource, ImageVisualization, ScalarType } from '../../core/visualization';
 import { ImageLayout, inferImageLayout, isValidBase64ByteLength, isValidImageSize } from '../../core/imageLayout';
+import { readDapImageRegion } from '../../debug/imageRegion';
+import { readMemoryBytes } from '../../debug/memory';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { parseDebuggerJson, unwrapDebuggerString } from './pythonResult';
 
@@ -8,6 +10,8 @@ interface PythonArrayMetadata {
     dtype?: string;
     device?: string;
 }
+
+const MAX_EAGER_BYTES = 32 * 1024 * 1024;
 
 export abstract class PythonImageExtractor implements ContainerExtractor {
     public abstract readonly id: string;
@@ -33,27 +37,27 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
             const layout = inferImageLayout(metadata.shape.map(Number));
             if (!layout || !isValidImageSize(layout)) { return null; }
 
+            const outputDtype = this.outputDtype(metadata.dtype);
             const transformedArray = this.applyLayout(this.arrayExpression(target.expression), layout);
-            const uint8Array = this.normalizeToUint8(transformedArray);
-            const dataExpression = `__import__('base64').b64encode(${uint8Array}.tobytes()).decode()`;
-            const dataResult = await context.dap.evaluate(dataExpression, context.frameId, 'clipboard');
-            const base64Data = unwrapDebuggerString(dataResult.result);
-            const expectedBytes = layout.width * layout.height * layout.channels;
-            if (!isValidBase64ByteLength(base64Data, expectedBytes)) { return null; }
+            const requiresConversion = outputDtype === 'uint8' && !this.isUint8(metadata.dtype);
+            const dataExpression = requiresConversion
+                ? this.normalizeToUint8(transformedArray)
+                : `__import__('numpy').asarray(${transformedArray})`;
+            const bytesPerSample = this.bytesPerSample(outputDtype);
+            const expectedBytes = layout.width * layout.height * layout.channels * bytesPerSample;
+            if (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0) { return null; }
 
             const shapeInfo = `shape=${metadata.shape.join('x')} (${layout.transform})`;
             const typeDetails = [target.type, metadata.dtype, metadata.device, shapeInfo].filter(Boolean).join(' | ');
-            return {
+            const base: Omit<ImageVisualization, 'encoding' | 'base64Data' | 'dataSource'> = {
                 id: context.createId(this.id, target.expression),
                 kind: 'image',
                 name: target.expression,
                 width: layout.width,
                 height: layout.height,
                 channels: layout.channels,
-                dtype: 'uint8',
+                dtype: outputDtype,
                 channelOrder: layout.channels === 1 ? 'gray' : this.channelOrder,
-                encoding: 'base64',
-                base64Data,
                 isFile: false,
                 source: context.source,
                 typeInfo: typeDetails || undefined,
@@ -63,9 +67,65 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
                     runtime: context.dap.session.type
                 }
             };
+
+            if (expectedBytes > MAX_EAGER_BYTES) {
+                const dataSource: DapImageDataSource = {
+                    kind: 'dap',
+                    expression: requiresConversion ? transformedArray : dataExpression,
+                    frameId: context.frameId,
+                    byteLength: expectedBytes,
+                    conversion: requiresConversion ? 'normalize-uint8' : undefined
+                };
+                const probe = await readDapImageRegion(
+                    context.dap,
+                    dataSource,
+                    { x: 0, y: 0, width: 1, height: 1 },
+                    layout.channels,
+                    outputDtype
+                );
+                if (!probe) { return null; }
+                return { ...base, encoding: 'dap' as const, dataSource };
+            }
+
+            const rawBytes = await this.readPixelBytes(dataExpression, expectedBytes, context);
+            if (!rawBytes) { return null; }
+            return {
+                ...base,
+                encoding: 'base64' as const,
+                base64Data: Buffer.from(rawBytes).toString('base64')
+            };
         } catch {
             return null;
         }
+    }
+
+    private async readPixelBytes(
+        uint8ArrayExpression: string,
+        expectedBytes: number,
+        context: ExtractionContext
+    ): Promise<Uint8Array | null> {
+        const memoryExpression = `__import__('numpy').ascontiguousarray(${uint8ArrayExpression}).view('uint8')`;
+        try {
+            const memoryResult = await context.dap.evaluate(memoryExpression, context.frameId, 'clipboard');
+            if (memoryResult.memoryReference) {
+                try {
+                    const rawBytes = await readMemoryBytes(context.dap, memoryResult.memoryReference, expectedBytes);
+                    if (rawBytes) { return rawBytes; }
+                } catch {
+                    // Fall back to the adapter's expression result below.
+                }
+            }
+        } catch {
+            // Older adapters may reject memory-view expressions.
+        }
+
+        const dataExpression = `__import__('base64').b64encode(${uint8ArrayExpression}.tobytes()).decode()`;
+        const dataResult = await context.dap.evaluate(dataExpression, context.frameId, 'clipboard');
+        const base64Data = unwrapDebuggerString(dataResult.result);
+        if (!isValidBase64ByteLength(base64Data, expectedBytes)) { return null; }
+
+        const rawBytes = Buffer.from(base64Data, 'base64');
+        return rawBytes.length === expectedBytes ? new Uint8Array(rawBytes) : null;
     }
 
     private applyLayout(arrayExpression: string, layout: ImageLayout): string {
@@ -86,5 +146,20 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
         return `(lambda a: __import__('numpy').clip(` +
             `(a * 255 if a.dtype.kind == 'f' and a.size and float(a.min()) >= 0 and float(a.max()) <= 1 else a), ` +
             `0, 255).astype('uint8'))(${arrayExpression})`;
+    }
+
+    private outputDtype(sourceDtype: string | undefined): ScalarType {
+        const normalized = String(sourceDtype ?? '').toLowerCase();
+        if (normalized === 'uint16' || normalized.endsWith('.uint16')) { return 'uint16'; }
+        return 'uint8';
+    }
+
+    private isUint8(sourceDtype: string | undefined): boolean {
+        const normalized = String(sourceDtype ?? '').toLowerCase();
+        return normalized === 'uint8' || normalized.endsWith('.uint8');
+    }
+
+    private bytesPerSample(dtype: ScalarType): number {
+        return dtype === 'uint16' ? 2 : 1;
     }
 }

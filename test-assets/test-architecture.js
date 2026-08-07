@@ -1,4 +1,4 @@
-const { inferImageLayout, isValidBase64ByteLength } = require('../out/core/imageLayout');
+const { inferImageLayout, isValidBase64ByteLength, isValidImageSize } = require('../out/core/imageLayout');
 const { VisualizationStore } = require('../out/core/visualizationStore');
 const { FileLoaderRegistry, normalizeExtension } = require('../out/files/fileLoaderRegistry');
 const { validateImageData } = require('../out/files/libRawLoader');
@@ -57,6 +57,11 @@ test('validates exact base64 byte lengths', () => {
     assert(!isValidBase64ByteLength(data, 19));
 });
 
+test('accepts 16000x16000 lazy-preview dimensions', () => {
+    assert(isValidImageSize({ width: 16000, height: 16000, channels: 4 }));
+    assert(!isValidImageSize({ width: 40000, height: 100, channels: 3 }));
+});
+
 console.log('\n[Architecture] visualization store');
 
 function image(id, name, source) {
@@ -91,6 +96,29 @@ test('tracks and removes watch expressions independently', () => {
     assert(store.hasWatchExpressions());
     store.removeById('watch-id');
     assert(!store.hasWatchExpressions());
+});
+
+test('tracks watch refresh states and replaces stale images', () => {
+    const store = new VisualizationStore();
+    store.addWatchExpression('tensor');
+    store.setWatchStatus('tensor', 'refreshing');
+    assertEqual(store.list()[0].kind, 'watchStatus');
+    assertEqual(store.list()[0].watchStatus, 'refreshing');
+
+    store.upsert(image('watch-id', 'tensor', 'watch'), 'watch:tensor');
+    assertEqual(store.list()[0].watchStatus, 'normal');
+    const stableId = store.list()[0].id;
+
+    store.setWatchStatus('tensor', 'invalid', 'Expression is no longer available.');
+    assertEqual(store.list()[0].kind, 'watchStatus');
+    assertEqual(store.list()[0].watchStatus, 'invalid');
+    assertEqual(store.list()[0].watchError, 'Expression is no longer available.');
+    assertEqual(store.list()[0].id, stableId);
+
+    store.upsert(image('watch-id-2', 'tensor', 'watch'), 'watch:tensor');
+    assertEqual(store.list()[0].kind, 'image');
+    assertEqual(store.list()[0].watchStatus, 'normal');
+    assertEqual(store.list()[0].id, 'watch-id-2');
 });
 
 test('debug cleanup preserves file visualizations', () => {
@@ -154,6 +182,17 @@ test('rejects truncated LibRaw output', () => {
     assert(rejected);
 });
 
+test('accepts validated 16-bit LibRaw output', () => {
+    validateImageData({
+        width: 2,
+        height: 1,
+        colors: 3,
+        bits: 16,
+        dataSize: 12,
+        data: new Uint16Array(6)
+    });
+});
+
 test('rejects LibRaw output the renderer cannot represent', () => {
     let rejected = false;
     try {
@@ -161,9 +200,9 @@ test('rejects LibRaw output the renderer cannot represent', () => {
             width: 1,
             height: 1,
             colors: 3,
-            bits: 16,
-            dataSize: 6,
-            data: new Uint16Array(3)
+            bits: 32,
+            dataSize: 12,
+            data: new Uint32Array(3)
         });
     } catch {
         rejected = true;

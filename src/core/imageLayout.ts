@@ -8,6 +8,8 @@ export interface ImageLayout {
 }
 
 const IMAGE_CHANNEL_COUNTS = new Set([1, 3, 4]);
+const MAX_IMAGE_DIMENSION = 32768;
+const MAX_IMAGE_PIXELS = 1_073_741_824;
 
 export function inferImageLayout(shape: readonly number[]): ImageLayout | null {
     if (shape.some(dimension => !Number.isInteger(dimension) || dimension <= 0)) { return null; }
@@ -40,7 +42,8 @@ export function inferImageLayout(shape: readonly number[]): ImageLayout | null {
 
 export function isValidImageSize(layout: Pick<ImageLayout, 'width' | 'height' | 'channels'>): boolean {
     return layout.width > 0 && layout.height > 0 &&
-        layout.width <= 8192 && layout.height <= 8192 &&
+        layout.width <= MAX_IMAGE_DIMENSION && layout.height <= MAX_IMAGE_DIMENSION &&
+        layout.width * layout.height <= MAX_IMAGE_PIXELS &&
         layout.channels >= 1 && layout.channels <= 4;
 }
 
