@@ -1,6 +1,10 @@
 const { getImageRendererHelpersScript } = require('../out/webview/imageRendererScript');
+const { getViewportRendererScript } = require('../out/webview/viewportRendererScript');
 
 const helpers = new Function(`${getImageRendererHelpersScript()}; return { fillRgba, sampleValue, rawChannelValues, sampleToDisplayByte, prepareHiDpiCanvas };`)();
+const createViewportRenderer = new Function(
+    `${getImageRendererHelpersScript()}\n${getViewportRendererScript()}; return createViewportRenderer;`
+)();
 let passed = 0;
 let failed = 0;
 
@@ -89,6 +93,116 @@ test('scales Canvas backing storage for high-DPI displays', () => {
         assertEqual(transforms[0].join(','), '1.5,0,0,1.5,0,0', 'context transform');
     } finally {
         global.window = previousWindow;
+    }
+});
+
+test('restores and reports linked viewport state', () => {
+    const previousWindow = global.window;
+    const previousRequestAnimationFrame = global.requestAnimationFrame;
+    const previousCancelAnimationFrame = global.cancelAnimationFrame;
+    global.window = { devicePixelRatio: 1 };
+    global.requestAnimationFrame = () => 1;
+    global.cancelAnimationFrame = () => {};
+    try {
+        const changes = [];
+        let requestCounter = 0;
+        const renderer = createViewportRenderer({
+            pane: {
+                clientWidth: 800,
+                clientHeight: 600,
+                getBoundingClientRect: () => ({ left: 0, top: 0 })
+            },
+            canvas: { style: {} },
+            pixelBar: { textContent: '' },
+            tooltip: { style: {} },
+            requestRegion: () => `request_${++requestCounter}`,
+            onViewChange: view => changes.push(view)
+        });
+        const image = {
+            id: 'linked-image',
+            width: 1000,
+            height: 500,
+            channels: 3,
+            dtype: 'uint8',
+            channelOrder: 'rgb'
+        };
+        renderer.setImage(image, { scale: 2, ox: -100, oy: -50 });
+
+        const restored = renderer.getViewState();
+        assertEqual(restored.scale, 2, 'restored scale');
+        assertEqual(restored.ox, -100, 'restored x offset');
+        assertEqual(restored.oy, -50, 'restored y offset');
+        assertEqual(changes[0].imageId, image.id, 'reported image');
+
+        renderer.handleWheel({
+            clientX: 400,
+            clientY: 300,
+            deltaY: -1,
+            preventDefault: () => {}
+        });
+        const zoomed = renderer.getViewState();
+        assertEqual(zoomed.scale, 2.36, 'zoomed scale');
+        assertEqual(changes[changes.length - 1].scale, 2.36, 'reported zoom');
+    } finally {
+        global.window = previousWindow;
+        global.requestAnimationFrame = previousRequestAnimationFrame;
+        global.cancelAnimationFrame = previousCancelAnimationFrame;
+    }
+});
+
+test('allows fitted images to move without snapping back to center', () => {
+    const previousWindow = global.window;
+    const previousRequestAnimationFrame = global.requestAnimationFrame;
+    const previousCancelAnimationFrame = global.cancelAnimationFrame;
+    global.window = { devicePixelRatio: 1 };
+    global.requestAnimationFrame = () => 1;
+    global.cancelAnimationFrame = () => {};
+    try {
+        let requestCounter = 0;
+        const renderer = createViewportRenderer({
+            pane: {
+                clientWidth: 800,
+                clientHeight: 600,
+                getBoundingClientRect: () => ({ left: 0, top: 0 })
+            },
+            canvas: { style: {} },
+            pixelBar: { textContent: '' },
+            tooltip: { style: {} },
+            requestRegion: () => `request_${++requestCounter}`
+        });
+        renderer.setImage({
+            id: 'movable-image',
+            width: 1000,
+            height: 500,
+            channels: 3,
+            dtype: 'uint8',
+            channelOrder: 'rgb'
+        });
+
+        const fitted = renderer.getViewState();
+        assertEqual(fitted.scale, 0.8, 'fit scale');
+        assertEqual(fitted.ox, 0, 'fit x offset');
+        assertEqual(fitted.oy, 100, 'fit y offset');
+
+        renderer.handleMouseDown({
+            button: 0,
+            clientX: 0,
+            clientY: 0,
+            preventDefault: () => {}
+        });
+        renderer.handlePan({ clientX: 100, clientY: 50 });
+        const moved = renderer.getViewState();
+        assertEqual(moved.ox, 100, 'moved x offset');
+        assertEqual(moved.oy, 150, 'moved y offset');
+
+        renderer.handlePan({ clientX: 5000, clientY: 5000 });
+        const clamped = renderer.getViewState();
+        assertEqual(clamped.ox, 752, 'right visible-edge clamp');
+        assertEqual(clamped.oy, 552, 'bottom visible-edge clamp');
+    } finally {
+        global.window = previousWindow;
+        global.requestAnimationFrame = previousRequestAnimationFrame;
+        global.cancelAnimationFrame = previousCancelAnimationFrame;
     }
 });
 

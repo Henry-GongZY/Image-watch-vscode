@@ -374,11 +374,14 @@ const PIXEL_GRID_THRESHOLD = 10;
 function resolutionKeyFromSize(w, h) {
   return (w > 0 && h > 0) ? (w + 'x' + h) : '';
 }
+function saveViewStateForSize(w, h, view) {
+  const key = resolutionKeyFromSize(w, h);
+  if (!key || !view) return;
+  viewStateByResolution[key] = { scale: view.scale, ox: view.ox, oy: view.oy };
+}
 function saveViewStateForCurrentResolution() {
   const w = previewCv.width, h = previewCv.height;
-  const key = resolutionKeyFromSize(w, h);
-  if (!key) return;
-  viewStateByResolution[key] = { scale: pv.scale, ox: pv.ox, oy: pv.oy };
+  saveViewStateForSize(w, h, pv);
 }
 
 // ���� DOM refs ������������������������������������������������������������������������������������������������������������������������������
@@ -416,7 +419,10 @@ const viewportRenderer = createViewportRenderer({
     vscode.postMessage({ type: 'readImageRegion', requestId, imageId: image.id, ...region });
     return requestId;
   },
-  onZoom: scale => { zoomLbl.textContent = scale.toFixed(2) + 'x'; }
+  onZoom: scale => { zoomLbl.textContent = scale.toFixed(2) + 'x'; },
+  onViewChange: view => {
+    if (linkViewEnabled) saveViewStateForSize(view.width, view.height, view);
+  }
 });
 
 // ���� Message bus ������������������������������������������������������������������������������������������������������������������������
@@ -752,7 +758,9 @@ function renderPreview(imgData) {
     histPanel.style.display = 'none';
     histogramView = null;
     pv.loaded = false;
-    viewportRenderer.setImage(imgData);
+    const key = resolutionKeyFromSize(imgData.width, imgData.height);
+    const initialView = linkViewEnabled && key ? viewStateByResolution[key] : null;
+    viewportRenderer.setImage(imgData, initialView);
     return;
   }
   previewEmpty.style.display = 'none';
@@ -1105,7 +1113,14 @@ sidebar.addEventListener('contextmenu', e => {
 ctxLinkView.addEventListener('click', () => {
   linkViewEnabled = !linkViewEnabled;
   ctxLinkView.classList.toggle('checked', linkViewEnabled);
-  if (linkViewEnabled && pv.loaded) saveViewStateForCurrentResolution();
+  if (linkViewEnabled) {
+    const viewportImage = currentViewportImage();
+    if (viewportImage) {
+      saveViewStateForSize(viewportImage.width, viewportImage.height, viewportRenderer.getViewState());
+    } else if (pv.loaded) {
+      saveViewStateForCurrentResolution();
+    }
+  }
   hideContextMenu();
 });
 ctxHistogram.addEventListener('click', () => {

@@ -28,6 +28,7 @@ function createViewportRenderer(options) {
   const TILE_SIZE = 256;
   const MAX_TILES = 64;
   const MAX_PENDING_TILES = 4;
+  const MIN_VISIBLE_PX = 48;
 
   function isActive(image) {
     return !!image && !!state.image && image.id === state.image.id && !image.isFile;
@@ -48,21 +49,48 @@ function createViewportRenderer(options) {
     const viewport = size();
     const imageWidth = state.image.width * state.scale;
     const imageHeight = state.image.height * state.scale;
-    state.ox = imageWidth <= viewport.width
-      ? (viewport.width - imageWidth) / 2
-      : Math.min(0, Math.max(viewport.width - imageWidth, state.ox));
-    state.oy = imageHeight <= viewport.height
-      ? (viewport.height - imageHeight) / 2
-      : Math.min(0, Math.max(viewport.height - imageHeight, state.oy));
+    const visibleWidth = Math.min(MIN_VISIBLE_PX, imageWidth);
+    const visibleHeight = Math.min(MIN_VISIBLE_PX, imageHeight);
+    state.ox = Math.min(viewport.width - visibleWidth, Math.max(visibleWidth - imageWidth, state.ox));
+    state.oy = Math.min(viewport.height - visibleHeight, Math.max(visibleHeight - imageHeight, state.oy));
+  }
+
+  function getViewState() {
+    if (!state.image || !state.loaded) return null;
+    return { scale: state.scale, ox: state.ox, oy: state.oy };
+  }
+
+  function notifyViewChange() {
+    const view = getViewState();
+    if (!view) return;
+    options.onZoom?.(view.scale);
+    options.onViewChange?.({
+      imageId: state.image.id,
+      width: state.image.width,
+      height: state.image.height,
+      scale: view.scale,
+      ox: view.ox,
+      oy: view.oy
+    });
+  }
+
+  function setViewState(view) {
+    if (!state.image || !view || !Number.isFinite(view.scale) || view.scale <= 0 ||
+        !Number.isFinite(view.ox) || !Number.isFinite(view.oy)) return false;
+    state.scale = Math.min(128, view.scale);
+    state.ox = view.ox; state.oy = view.oy;
+    clampPan(); notifyViewChange(); scheduleDraw();
+    return true;
   }
 
   function fit() {
     if (!state.image) return;
     const viewport = size();
     state.scale = Math.min(viewport.width / state.image.width, viewport.height / state.image.height);
+    state.ox = (viewport.width - state.image.width * state.scale) / 2;
+    state.oy = (viewport.height - state.image.height * state.scale) / 2;
     clampPan();
-    options.onZoom?.(state.scale);
-    scheduleDraw();
+    notifyViewChange(); scheduleDraw();
   }
 
   function b64ToBytes(base64Data) {
@@ -313,15 +341,14 @@ function createViewportRenderer(options) {
     tooltip.style.left = (event.clientX + 14) + 'px'; tooltip.style.top = (event.clientY - 28) + 'px';
   }
 
-  function setImage(image) {
+  function setImage(image, initialView) {
     clear();
     state.image = image;
     state.raw = image.base64Data ? getRawData(image) : null;
     state.overview = state.raw ? makeOverviewFromRaw() : null;
     state.loaded = true;
-    fit();
+    if (!setViewState(initialView)) fit();
     if (!state.raw) requestOverview();
-    scheduleDraw();
   }
 
   function clear() {
@@ -358,7 +385,7 @@ function createViewportRenderer(options) {
     const ix = (p.x - state.ox) / state.scale, iy = (p.y - state.oy) / state.scale;
     state.scale = Math.max(0.01, Math.min(128, state.scale * (event.deltaY < 0 ? 1.18 : 1 / 1.18)));
     state.ox = p.x - ix * state.scale; state.oy = p.y - iy * state.scale;
-    clampPan(); options.onZoom?.(state.scale); scheduleDraw();
+    clampPan(); notifyViewChange(); scheduleDraw();
     return true;
   }
 
@@ -371,7 +398,8 @@ function createViewportRenderer(options) {
   function handlePan(event) {
     if (!state.dragging) return false;
     state.ox += event.clientX - state.lx; state.oy += event.clientY - state.ly;
-    state.lx = event.clientX; state.ly = event.clientY; clampPan(); scheduleDraw();
+    state.lx = event.clientX; state.ly = event.clientY;
+    clampPan(); notifyViewChange(); scheduleDraw();
     return true;
   }
 
@@ -411,9 +439,11 @@ function createViewportRenderer(options) {
   return {
     isActive,
     isDragging: () => state.dragging,
+    getViewState,
+    setViewState,
     setImage,
     clear,
-    fit: () => { fit(); scheduleDraw(); },
+    fit,
     handleWheel,
     handleMouseDown,
     handlePan,
