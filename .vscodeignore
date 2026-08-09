@@ -1,5 +1,7 @@
 .github/**
 .vscode/**
+examples/**
+__pycache__/**
 .eslintrc.json
 .gitignore
 src/**
@@ -9,5 +11,6 @@ out/**/*.js.map
 package-lock.json
 tsconfig.json
 *.py
+*.pyc
 *.ps1
 *.vsix

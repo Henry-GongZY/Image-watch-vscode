@@ -23,6 +23,33 @@
         "panel": "shared"
       },
       "group": "build"
+    },
+    {
+      "label": "Configure C++ sample",
+      "type": "process",
+      "command": "cmake",
+      "args": [
+        "-S", "${workspaceFolder}/examples/cpp",
+        "-B", "${workspaceFolder}/examples/cpp/build-msvc",
+        "-G", "Visual Studio 18 2026",
+        "-A", "x64",
+        "-DOpenCV_DIR=C:/opencv/build/x64/vc16/lib"
+      ],
+      "problemMatcher": []
+    },
+    {
+      "label": "Build C++ sample",
+      "type": "process",
+      "command": "cmake",
+      "args": [
+        "--build", "${workspaceFolder}/examples/cpp/build-msvc",
+        "--config", "Debug",
+        "--target", "image_watch_cpp_sample",
+        "--parallel"
+      ],
+      "dependsOn": "Configure C++ sample",
+      "dependsOrder": "sequence",
+      "problemMatcher": "$msCompile"
     }
   ]
 }

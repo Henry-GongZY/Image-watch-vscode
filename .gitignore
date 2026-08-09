@@ -1,6 +1,7 @@
 node_modules/
 out/
 .vscode-test/
+__pycache__/
 .vscode/settings.json
 *.vsix
 .DS_Store
@@ -8,3 +9,5 @@ out/
 *.ps1
 !pack.ps1
 *.py
+!main.py
+examples/cpp/build*/

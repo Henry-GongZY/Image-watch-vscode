@@ -1,0 +1,67 @@
+#include <cstdint>
+#include <iostream>
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+
+cv::Mat createBgrGradient(int width, int height) {
+    cv::Mat image(height, width, CV_8UC3);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            image.at<cv::Vec3b>(y, x) = cv::Vec3b(
+                static_cast<std::uint8_t>(x * 255 / (width - 1)),
+                static_cast<std::uint8_t>(y * 255 / (height - 1)),
+                static_cast<std::uint8_t>((x + y) * 255 / (width + height - 2))
+            );
+        }
+    }
+    return image;
+}
+
+int main() {
+    cv::Mat bgr_image = createBgrGradient(640, 480);
+
+    cv::Mat gray_image;
+    cv::cvtColor(bgr_image, gray_image, cv::COLOR_BGR2GRAY);
+
+    cv::Mat bgra_image;
+    cv::cvtColor(bgr_image, bgra_image, cv::COLOR_BGR2BGRA);
+    bgra_image.forEach<cv::Vec4b>([](cv::Vec4b& pixel, const int*) {
+        pixel[3] = 192;
+    });
+
+    cv::Mat mask_image;
+    cv::threshold(gray_image, mask_image, 128, 255, cv::THRESH_BINARY);
+
+    cv::Mat roi_image = bgr_image(cv::Rect(37, 29, 320, 240));
+    cv::Mat contiguous_roi_image = roi_image.clone();
+
+    cv::Mat flipped_image;
+    cv::flip(bgr_image, flipped_image, 1);
+
+    cv::Mat large_bgr_image;
+    cv::resize(bgr_image, large_bgr_image, cv::Size(2048, 2048), 0.0, 0.0, cv::INTER_LINEAR);
+
+    cv::Mat unsupported_uint16_image(480, 640, CV_16UC1);
+    for (int y = 0; y < unsupported_uint16_image.rows; ++y) {
+        auto* row = unsupported_uint16_image.ptr<std::uint16_t>(y);
+        for (int x = 0; x < unsupported_uint16_image.cols; ++x) {
+            row[x] = static_cast<std::uint16_t>((x + y) * 65535 / 1118);
+        }
+    }
+
+    std::cout << "Image Watch C++ sample is ready; pausing in main.\n";
+#if defined(_MSC_VER)
+    __debugbreak();
+#else
+    __builtin_trap();
+#endif
+
+    return bgr_image.empty() || gray_image.empty() || bgra_image.empty() || mask_image.empty() ||
+        roi_image.empty() || contiguous_roi_image.empty() || flipped_image.empty() ||
+        large_bgr_image.empty() || unsupported_uint16_image.empty();
+}

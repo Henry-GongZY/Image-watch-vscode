@@ -25,6 +25,29 @@
         "${workspaceFolder}/out/**/*.js"
       ],
       "preLaunchTask": "${defaultBuildTask}"
+    },
+    {
+      "name": "Image Watch: Python sample",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/examples/python/main.py",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Image Watch: C++ sample (MSVC)",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/examples/cpp/build-msvc/Debug/image_watch_cpp_sample.exe",
+      "cwd": "${workspaceFolder}",
+      "externalConsole": false,
+      "environment": [
+        {
+          "name": "PATH",
+          "value": "C:\\opencv\\build\\x64\\vc16\\bin;${env:PATH}"
+        }
+      ],
+      "preLaunchTask": "Build C++ sample"
     }
   ]
 }

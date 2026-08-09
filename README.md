@@ -24,6 +24,12 @@ npm test
 
 Press `F5` in VS Code to start an Extension Development Host.
 
+## Debug Samples
+
+Use the `Image Watch: Python sample` launch configuration to inspect deterministic NumPy arrays, optional Pillow/PyTorch values, non-contiguous layouts, and virtual `16000 x 16000` arrays from [main.py](examples/python/main.py). The sample pauses after all values are initialized. Run `python examples/python/main.py --no-break` for a non-interactive smoke test.
+
+The [C++ OpenCV sample](examples/cpp/README.md) covers continuous and strided `cv::Mat` values with one, three, and four channels. On Windows, the included task uses the MSVC CMake generator and the OpenCV package at `C:\opencv`; update `OpenCV_DIR` in `.vscode/tasks.json` when OpenCV is installed elsewhere. Start it with the `Image Watch: C++ sample (MSVC)` launch configuration.
+
 ## Architecture
 
 Debugger access, container extraction, data transformation, state management, and rendering are separate layers. See [docs/architecture.md](docs/architecture.md) for the module boundaries and the process for adding new containers or runtimes.

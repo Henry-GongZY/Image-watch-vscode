@@ -1,0 +1,14 @@
+# C++ OpenCV Debug Sample
+
+This sample creates deterministic `cv::Mat` values without external image files. It covers grayscale, BGR, BGRA, a binary mask, a non-contiguous ROI, a cloned ROI, a flipped image, and a 2048 x 2048 image. The `CV_16UC1` value is intentionally unsupported by the current C++ extractor.
+
+When OpenCV C++ development files are available, CMake builds `main.cpp` against the real library. Otherwise it builds `mock_main.cpp`, a self-contained debugger fixture with the public `cv::Mat` fields consumed by Image Watch. The Windows launch configuration uses MSVC so it can link against the `vc16` OpenCV package.
+
+Configure and build the real OpenCV sample on Windows:
+
+```powershell
+cmake -S examples/cpp -B examples/cpp/build-msvc -G "Visual Studio 18 2026" -A x64 -DOpenCV_DIR=C:/opencv/build/x64/vc16/lib
+cmake --build examples/cpp/build-msvc --config Debug --target image_watch_cpp_sample
+```
+
+Start the `Image Watch: C++ sample (MSVC)` configuration. The program triggers a debugger break in `main` after all variables are initialized so Image Watch can scan the active frame.
