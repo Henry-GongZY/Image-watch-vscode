@@ -5,6 +5,9 @@ import { ContainerExtractor, DebugVisualizationProvider, ExtractionContext, Extr
 import { isCppDebugSession } from './cppDialect';
 import { OpenCvMatExtractor } from './openCvMatExtractor';
 
+const DEBUGGER_RETURN_VALUE_NAME = /(?:\s+returned$|^<?\s*return(?:[_ ]value| value)?\s*>?\s*$)/i;
+const CPP_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 export class CppVisualizationProvider implements DebugVisualizationProvider {
     public readonly id = 'cpp';
 
@@ -59,10 +62,17 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
     }
 
     private isCandidate(variable: DapVariable): boolean {
+        // Automatic scans should contain source-level locals only. Debuggers
+        // expose function return values as synthetic entries in the same scope.
+        if (!this.isSourceLevelVariableName(variable.name)) { return false; }
         const name = variable.name.toLowerCase();
         const type = (variable.type ?? '').toLowerCase();
         return type.includes('cv::mat') || type.includes('opencv') ||
             /^(img|image|mat|frame|mask|gray|rgb|bgr|depth)$/.test(name) ||
             /_(img|image|mat|frame)$/.test(name);
+    }
+
+    private isSourceLevelVariableName(name: string): boolean {
+        return !DEBUGGER_RETURN_VALUE_NAME.test(name) && CPP_IDENTIFIER.test(name);
     }
 }

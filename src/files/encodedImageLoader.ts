@@ -1,5 +1,4 @@
-import { ImageVisualization } from '../core/visualization';
-import { FileLoadInput, VisualizationFileLoader } from './types';
+import { FileLoadInput, FileLoadResult, VisualizationFileLoader } from './types';
 
 const MIME_TYPES: Readonly<Record<string, string>> = {
     bmp: 'image/bmp',
@@ -15,11 +14,11 @@ const MIME_TYPES: Readonly<Record<string, string>> = {
 export class EncodedImageLoader implements VisualizationFileLoader {
     public readonly extensions = Object.freeze(Object.keys(MIME_TYPES));
 
-    public async load(input: FileLoadInput): Promise<ImageVisualization> {
+    public async load(input: FileLoadInput): Promise<FileLoadResult> {
         const mimeType = MIME_TYPES[input.extension];
         if (!mimeType) { throw new Error(`Unsupported encoded image format: .${input.extension}`); }
 
-        return {
+        return { image: {
             id: input.id,
             kind: 'image',
             name: input.name,
@@ -34,6 +33,6 @@ export class EncodedImageLoader implements VisualizationFileLoader {
             mimeType,
             source: 'file',
             origin: { providerId: 'file', extractorId: 'encoded-image' }
-        };
+        } };
     }
 }

@@ -3,7 +3,9 @@ import * as vscode from 'vscode';
 import { isImageVisualization } from './core/visualization';
 import { VisualizationStore } from './core/visualizationStore';
 import { ImageRegion } from './debug/imageRegion';
+import { isDebugSessionStopped } from './debug/sessionState';
 import { FileLoaderRegistry } from './files/fileLoaderRegistry';
+import { FileImageDataStore, FileImageRegion } from './files/fileImageDataStore';
 import { NoActiveFrameError, UnsupportedDebugSessionError, VisualizationService } from './services/visualizationService';
 import { getWebviewHtml } from './webviewTemplate';
 
@@ -20,6 +22,7 @@ interface WebviewMessage {
     height?: unknown;
     stepX?: unknown;
     stepY?: unknown;
+    mode?: unknown;
 }
 
 export class ImageWatchPanel {
@@ -28,7 +31,10 @@ export class ImageWatchPanel {
     private readonly store = new VisualizationStore();
     private readonly visualizationService = new VisualizationService();
     private readonly fileLoaders = new FileLoaderRegistry();
+    private readonly fileImageData = new FileImageDataStore();
     private fileIdCounter = 0;
+    private debugOperationActive = false;
+    private pendingWatchRefresh = false;
 
     private constructor(private readonly panel: vscode.WebviewPanel) {
         this.panel.webview.html = getWebviewHtml();
@@ -68,34 +74,46 @@ export class ImageWatchPanel {
 
     public clearImages(): void {
         this.store.clearItems();
+        this.fileImageData.clear();
         this.postItems();
     }
 
     public async addFromDebug(): Promise<void> {
+        if (this.debugOperationActive) { return; }
         const session = vscode.debug.activeDebugSession;
         if (!session) {
             vscode.window.showWarningMessage('No active debug session.');
             return;
         }
-
-        this.postStatus('Scanning variables...');
-        try {
-            const items = await this.visualizationService.scan(session);
-            for (const item of items) { this.store.upsert(item, `scan:${item.name}`); }
-            this.postItems();
-            vscode.window.showInformationMessage(
-                items.length === 0
-                    ? 'No supported visualizations found. Try adding a watch expression.'
-                    : `Found ${items.length} visualization(s).`
-            );
-        } catch (error) {
-            this.showDebugError(error);
-        } finally {
-            this.postStatus('');
+        if (!isDebugSessionStopped(session.id)) {
+            vscode.window.showInformationMessage('Pause the debugger before scanning variables.');
+            return;
         }
+
+        await this.runDebugOperation(async () => {
+            this.postStatus('Scanning variables...');
+            try {
+                const items = await this.visualizationService.scan(session);
+                for (const item of items) { this.store.upsert(item, `scan:${item.name}`); }
+                this.postItems();
+                vscode.window.showInformationMessage(
+                    items.length === 0
+                        ? 'No supported visualizations found. Try adding a watch expression.'
+                        : `Found ${items.length} visualization(s).`
+                );
+            } catch (error) {
+                this.showDebugError(error);
+            } finally {
+                this.postStatus('');
+            }
+        });
     }
 
     public async refreshWatchList(): Promise<void> {
+        if (this.debugOperationActive) {
+            this.pendingWatchRefresh = true;
+            return;
+        }
         const expressions = this.store.getWatchExpressions();
         if (expressions.length === 0) { return; }
         const session = vscode.debug.activeDebugSession;
@@ -107,33 +125,35 @@ export class ImageWatchPanel {
             return;
         }
 
-        this.postStatus('Refreshing...');
-        try {
-            for (const expression of expressions) {
-                this.store.setWatchStatus(expression, 'refreshing');
-            }
-            this.postItems();
-
-            for (const expression of expressions) {
-                try {
-                    const item = await this.visualizationService.extractExpression(expression, session);
-                    if (!item) {
-                        this.store.setWatchStatus(
-                            expression,
-                            'invalid',
-                            'Expression did not resolve to a supported image.'
-                        );
-                    } else {
-                        this.store.upsert(item, `watch:${expression}`);
-                    }
-                } catch (error) {
-                    this.store.setWatchStatus(expression, 'error', this.errorMessage(error));
+        await this.runDebugOperation(async () => {
+            this.postStatus('Refreshing...');
+            try {
+                for (const expression of expressions) {
+                    this.store.setWatchStatus(expression, 'refreshing');
                 }
                 this.postItems();
+
+                for (const expression of expressions) {
+                    try {
+                        const item = await this.visualizationService.extractExpression(expression, session);
+                        if (!item) {
+                            this.store.setWatchStatus(
+                                expression,
+                                'invalid',
+                                'Expression did not resolve to a supported image.'
+                            );
+                        } else {
+                            this.store.upsert(item, `watch:${expression}`);
+                        }
+                    } catch (error) {
+                        this.store.setWatchStatus(expression, 'error', this.errorMessage(error));
+                    }
+                    this.postItems();
+                }
+            } finally {
+                this.postStatus('');
             }
-        } finally {
-            this.postStatus('');
-        }
+        });
     }
 
     private async handleMessage(message: WebviewMessage): Promise<void> {
@@ -152,6 +172,7 @@ export class ImageWatchPanel {
             case 'removeImage':
                 if (typeof message.id === 'string') {
                     this.store.removeById(message.id);
+                    this.fileImageData.remove(message.id);
                     this.postItems();
                 }
                 break;
@@ -178,23 +199,31 @@ export class ImageWatchPanel {
         const imageId = typeof message.imageId === 'string' ? message.imageId : '';
         const region = this.parseImageRegion(message);
         const image = imageId ? this.store.getById(imageId) : undefined;
+        const mode = message.mode === 'raw' ? 'raw' : 'srgb';
+        const rawSource = image && isImageVisualization(image) ? image.rawSource : undefined;
         const session = vscode.debug.activeDebugSession;
-        if (!requestId || !image || !isImageVisualization(image) || image.encoding !== 'dap' || !session || !region) {
+        const isFileRaw = !!rawSource && mode === 'raw';
+        if (!requestId || !image || !isImageVisualization(image) || !region ||
+            (!isFileRaw && (image.encoding !== 'dap' || !session || !isDebugSessionStopped(session.id)))) {
             this.postImageRegionError(requestId, imageId, 'Image data is no longer available.');
             return;
         }
+        const sourceWidth = isFileRaw ? rawSource.width : image.width;
+        const sourceHeight = isFileRaw ? rawSource.height : image.height;
         const stepX = region.stepX ?? 1;
         const stepY = region.stepY ?? 1;
         const lastX = region.x + (region.width - 1) * stepX;
         const lastY = region.y + (region.height - 1) * stepY;
         if (region.width * region.height > 1_048_576 || !Number.isSafeInteger(lastX) || !Number.isSafeInteger(lastY) ||
-            lastX >= image.width || lastY >= image.height) {
+            lastX >= sourceWidth || lastY >= sourceHeight) {
             this.postImageRegionError(requestId, imageId, 'Requested image region is outside the valid preview area.');
             return;
         }
 
         try {
-            const bytes = await this.visualizationService.readImageRegion(image, session, region);
+            const bytes = isFileRaw
+                ? this.fileImageData.readRegion(imageId, region as FileImageRegion)
+                : await this.visualizationService.readImageRegion(image, session!, region);
             if (!bytes) {
                 this.postImageRegionError(requestId, imageId, 'Failed to read the visible image region.');
                 return;
@@ -209,6 +238,7 @@ export class ImageWatchPanel {
                 height: region.height,
                 stepX: region.stepX ?? 1,
                 stepY: region.stepY ?? 1,
+                mode,
                 base64Data: Buffer.from(bytes).toString('base64')
             });
         } catch (error) {
@@ -251,27 +281,58 @@ export class ImageWatchPanel {
             this.postItems();
             return;
         }
+        if (!isDebugSessionStopped(session.id)) {
+            this.store.setWatchStatus(normalized, 'error', 'Pause the debugger before evaluating this expression.');
+            this.postItems();
+            return;
+        }
+        if (this.debugOperationActive) {
+            this.pendingWatchRefresh = true;
+            this.store.setWatchStatus(normalized, 'refreshing');
+            this.postItems();
+            return;
+        }
+        if (!isDebugSessionStopped(session.id)) {
+            this.pendingWatchRefresh = false;
+            return;
+        }
         this.store.setWatchStatus(normalized, 'refreshing');
         this.postItems();
         this.postStatus(`Fetching ${normalized}...`);
-        try {
-            const item = await this.visualizationService.extractExpression(normalized, session);
-            if (item) {
-                this.store.upsert(item, `watch:${normalized}`);
-            } else {
-                this.store.setWatchStatus(
-                    normalized,
-                    'invalid',
-                    'Expression did not resolve to a supported image.'
-                );
+        await this.runDebugOperation(async () => {
+            try {
+                const item = await this.visualizationService.extractExpression(normalized, session);
+                if (item) {
+                    this.store.upsert(item, `watch:${normalized}`);
+                } else {
+                    this.store.setWatchStatus(
+                        normalized,
+                        'invalid',
+                        'Expression did not resolve to a supported image.'
+                    );
+                }
+                this.postItems();
+            } catch (error) {
+                this.store.setWatchStatus(normalized, 'error', this.errorMessage(error));
+                this.postItems();
+                this.showDebugError(error);
+            } finally {
+                this.postStatus('');
             }
-            this.postItems();
-        } catch (error) {
-            this.store.setWatchStatus(normalized, 'error', this.errorMessage(error));
-            this.postItems();
-            this.showDebugError(error);
+        });
+    }
+
+    private async runDebugOperation(operation: () => Promise<void>): Promise<void> {
+        if (this.debugOperationActive) { return; }
+        this.debugOperationActive = true;
+        try {
+            await operation();
         } finally {
-            this.postStatus('');
+            this.debugOperationActive = false;
+            if (this.pendingWatchRefresh) {
+                this.pendingWatchRefresh = false;
+                void this.refreshWatchList();
+            }
         }
     }
 
@@ -287,13 +348,16 @@ export class ImageWatchPanel {
                 const buffer = await vscode.workspace.fs.readFile(uri);
                 const extension = path.extname(uri.fsPath).toLowerCase().slice(1);
                 const name = path.basename(uri.fsPath);
-                const item = await this.fileLoaders.load({
+                const loaded = await this.fileLoaders.load({
                     id: `file_${this.fileIdCounter++}`,
                     name,
                     extension,
                     bytes: buffer
                 });
-                this.store.addFile(item);
+                this.store.addFile(loaded.image);
+                if (loaded.rawData) {
+                    this.fileImageData.add(loaded.image.id, loaded.rawData);
+                }
             } catch (error) {
                 vscode.window.showErrorMessage(`Failed to load ${uri.fsPath}: ${String(error)}`);
             }
@@ -314,8 +378,12 @@ export class ImageWatchPanel {
     }
 
     private showDebugError(error: unknown): void {
-        if (error instanceof NoActiveFrameError) {
-            vscode.window.showWarningMessage(error.message);
+        const message = this.errorMessage(error);
+        if (error instanceof NoActiveFrameError ||
+            /target process is running|while the target process is running|pause the debugger/i.test(message)) {
+            vscode.window.showWarningMessage(
+                error instanceof NoActiveFrameError ? error.message : 'Pause the debugger before scanning variables.'
+            );
         } else if (error instanceof UnsupportedDebugSessionError) {
             vscode.window.showInformationMessage(error.message);
         } else {

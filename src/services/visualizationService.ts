@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { ImageVisualization, VisualizationItem, VisualizationSource } from '../core/visualization';
 import { DapClient } from '../debug/dapClient';
 import { ImageRegion, readDapImageRegion } from '../debug/imageRegion';
+import { isDebugSessionStopped } from '../debug/sessionState';
 import { CppVisualizationProvider } from '../providers/cpp/cppProvider';
 import { ProviderRegistry } from '../providers/providerRegistry';
 import { PythonVisualizationProvider } from '../providers/python/pythonProvider';
@@ -39,6 +40,9 @@ export class VisualizationService {
         region: ImageRegion
     ): Promise<Uint8Array | null> {
         if (image.encoding !== 'dap' || !image.dataSource) { return null; }
+        if (!isDebugSessionStopped(session.id)) {
+            throw new NoActiveFrameError('Pause the debugger before reading image data.');
+        }
         const dap = new DapClient(session);
         return await readDapImageRegion(
             dap,
@@ -50,6 +54,9 @@ export class VisualizationService {
     }
 
     private async prepare(session: vscode.DebugSession, source: VisualizationSource) {
+        if (!isDebugSessionStopped(session.id)) {
+            throw new NoActiveFrameError('Pause the debugger before scanning image data.');
+        }
         const provider = this.registry.find(session);
         if (!provider) {
             throw new UnsupportedDebugSessionError(`Unsupported debugger: ${session.type}`);

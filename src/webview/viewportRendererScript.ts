@@ -1,5 +1,14 @@
 export function getViewportRendererScript(): string {
     return /* js */`
+function alignedTileDestination(tile, scale, ox, oy, dpr) {
+  const ratio = Math.max(1, dpr || 1);
+  const x = Math.round((ox + tile.left * scale) * ratio) / ratio;
+  const y = Math.round((oy + tile.top * scale) * ratio) / ratio;
+  const right = Math.round((ox + (tile.left + tile.width) * scale) * ratio) / ratio;
+  const bottom = Math.round((oy + (tile.top + tile.height) * scale) * ratio) / ratio;
+  return { x, y, right, bottom, width: right - x, height: bottom - y };
+}
+
 function createViewportRenderer(options) {
   const pane = options.pane;
   const canvas = options.canvas;
@@ -31,7 +40,8 @@ function createViewportRenderer(options) {
   const MIN_VISIBLE_PX = 48;
 
   function isActive(image) {
-    return !!image && !!state.image && image.id === state.image.id && !image.isFile;
+    return !!image && !!state.image && image.id === state.image.id &&
+      (!image.isFile || image.displayMode === 'raw');
   }
 
   function size() {
@@ -41,7 +51,12 @@ function createViewportRenderer(options) {
   function resizeCanvas() {
     const viewport = size();
     const prepared = prepareHiDpiCanvas(canvas, viewport.width, viewport.height);
-    return { width: viewport.width, height: viewport.height, context: prepared.context };
+    return { width: viewport.width, height: viewport.height, context: prepared.context, dpr: prepared.dpr };
+  }
+
+  function drawTile(ctx, tile, dpr) {
+    const destination = alignedTileDestination(tile, state.scale, state.ox, state.oy, dpr);
+    ctx.drawImage(tile.canvas, destination.x, destination.y, destination.width, destination.height);
   }
 
   function clampPan() {
@@ -309,10 +324,10 @@ function createViewportRenderer(options) {
         const tile = state.tiles.get(key);
         if (tile) {
           tile.usedAt = Date.now();
-          ctx.drawImage(tile.canvas, state.ox + tile.left * state.scale, state.oy + tile.top * state.scale, tile.width * state.scale, tile.height * state.scale);
+          drawTile(ctx, tile, viewport.dpr);
         } else if (state.raw) {
           const rawTile = makeRawTile(tileX, tileY);
-          ctx.drawImage(rawTile.canvas, state.ox + rawTile.left * state.scale, state.oy + rawTile.top * state.scale, rawTile.width * state.scale, rawTile.height * state.scale);
+          drawTile(ctx, rawTile, viewport.dpr);
         } else {
           requestTile(tileX, tileY);
         }

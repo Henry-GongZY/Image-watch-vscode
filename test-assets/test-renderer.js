@@ -2,9 +2,11 @@ const { getImageRendererHelpersScript } = require('../out/webview/imageRendererS
 const { getViewportRendererScript } = require('../out/webview/viewportRendererScript');
 
 const helpers = new Function(`${getImageRendererHelpersScript()}; return { fillRgba, sampleValue, rawChannelValues, sampleToDisplayByte, prepareHiDpiCanvas };`)();
-const createViewportRenderer = new Function(
-    `${getImageRendererHelpersScript()}\n${getViewportRendererScript()}; return createViewportRenderer;`
+const viewportRuntime = new Function(
+    `${getImageRendererHelpersScript()}\n${getViewportRendererScript()}; ` +
+    'return { createViewportRenderer, alignedTileDestination };'
 )();
+const createViewportRenderer = viewportRuntime.createViewportRenderer;
 let passed = 0;
 let failed = 0;
 
@@ -199,6 +201,69 @@ test('allows fitted images to move without snapping back to center', () => {
         const clamped = renderer.getViewState();
         assertEqual(clamped.ox, 752, 'right visible-edge clamp');
         assertEqual(clamped.oy, 552, 'bottom visible-edge clamp');
+    } finally {
+        global.window = previousWindow;
+        global.requestAnimationFrame = previousRequestAnimationFrame;
+        global.cancelAnimationFrame = previousCancelAnimationFrame;
+    }
+});
+
+test('aligns adjacent tile boundaries to the same device pixel', () => {
+    const first = viewportRuntime.alignedTileDestination(
+        { left: 0, top: 0, width: 256, height: 256 },
+        1.13,
+        0.37,
+        0.21,
+        1.25
+    );
+    const second = viewportRuntime.alignedTileDestination(
+        { left: 256, top: 0, width: 256, height: 256 },
+        1.13,
+        0.37,
+        0.21,
+        1.25
+    );
+    assertEqual(first.right, second.x, 'shared horizontal boundary');
+    assertEqual(Number.isInteger(first.right * 1.25), true, 'device-pixel alignment');
+});
+
+test('uses the file region protocol for RAW display mode', () => {
+    const previousWindow = global.window;
+    const previousRequestAnimationFrame = global.requestAnimationFrame;
+    const previousCancelAnimationFrame = global.cancelAnimationFrame;
+    global.window = { devicePixelRatio: 1 };
+    global.requestAnimationFrame = () => 1;
+    global.cancelAnimationFrame = () => {};
+    try {
+        const requests = [];
+        const renderer = createViewportRenderer({
+            pane: {
+                clientWidth: 800,
+                clientHeight: 600,
+                getBoundingClientRect: () => ({ left: 0, top: 0 })
+            },
+            canvas: { style: {} },
+            pixelBar: { textContent: '' },
+            tooltip: { style: {} },
+            requestRegion: (image, region) => {
+                requests.push({ image, region });
+                return `raw_request_${requests.length}`;
+            }
+        });
+        renderer.setImage({
+            id: 'raw-file',
+            width: 4000,
+            height: 3000,
+            channels: 1,
+            dtype: 'uint16',
+            channelOrder: 'gray',
+            isFile: false,
+            displayMode: 'raw'
+        });
+        assertEqual(requests.length, 1, 'overview request count');
+        assertEqual(requests[0].image.displayMode, 'raw', 'RAW display mode');
+        assertEqual(requests[0].region.stepX, 4, 'overview sampling step');
+        assertEqual(requests[0].region.stepY, 4, 'overview sampling step');
     } finally {
         global.window = previousWindow;
         global.requestAnimationFrame = previousRequestAnimationFrame;

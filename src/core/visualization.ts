@@ -28,6 +28,20 @@ export interface DapImageDataSource {
     frameId: number;
     byteLength: number;
     conversion?: 'normalize-uint8';
+    /** Direct debugger memory backing for native containers such as cv::Mat. */
+    memoryReference?: string;
+    byteOffset?: number;
+    rowStride?: number;
+    elementBytes?: number;
+}
+
+export interface FileImageDataSource {
+    kind: 'file';
+    width: number;
+    height: number;
+    channels: number;
+    dtype: ScalarType;
+    channelOrder: ChannelOrder;
 }
 
 export interface ImageVisualization extends VisualizationBase {
@@ -37,9 +51,10 @@ export interface ImageVisualization extends VisualizationBase {
     channels: number;
     dtype: ScalarType;
     channelOrder: ChannelOrder;
-    encoding: 'base64' | 'dap';
+    encoding: 'base64' | 'dap' | 'file';
     base64Data?: string;
     dataSource?: DapImageDataSource;
+    rawSource?: FileImageDataSource;
     isFile: boolean;
     mimeType?: string;
 }

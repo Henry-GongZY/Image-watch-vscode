@@ -1,8 +1,23 @@
 import * as vscode from 'vscode';
+import {
+    isDebugSessionStopped,
+    pauseDebugSession,
+    startDebugSession,
+    stopDebugSession,
+    updateDebugSessionState
+} from './debug/sessionState';
 import { ImageWatchPanel } from './imageWatchPanel';
 
 export function activate(context: vscode.ExtensionContext) {
     const autoOpenedSessions = new Set<string>();
+    const activeSession = vscode.debug.activeDebugSession;
+    const activeStackItem = vscode.debug.activeStackItem;
+    if (activeSession) {
+        startDebugSession(activeSession.id);
+        if (activeStackItem?.session.id === activeSession.id && 'frameId' in activeStackItem) {
+            pauseDebugSession(activeSession.id);
+        }
+    }
 
     const openPanelCommand = vscode.commands.registerCommand('image-watch-vscode.openPanel', () => {
         ImageWatchPanel.createOrShow();
@@ -35,17 +50,27 @@ export function activate(context: vscode.ExtensionContext) {
             const isActiveFrame = stackItem !== undefined &&
                 stackItem.session.id === session.id &&
                 'frameId' in stackItem;
+            if (isActiveFrame) {
+                pauseDebugSession(session.id);
+            } else {
+                startDebugSession(session.id);
+            }
             const autoOpen = vscode.workspace
                 .getConfiguration('imageWatch')
                 .get<boolean>('autoOpenOnFirstBreak', false);
 
-            if (isActiveFrame && autoOpen && !autoOpenedSessions.has(session.id)) {
+            if (isActiveFrame && isDebugSessionStopped(session.id) &&
+                autoOpen && !autoOpenedSessions.has(session.id)) {
                 autoOpenedSessions.add(session.id);
                 ImageWatchPanel.createOrShow();
                 await ImageWatchPanel.currentPanel?.addFromDebug();
             }
 
-            if (ImageWatchPanel.currentPanel?.hasWatchItems()) {
+            // Stack-item changes are also emitted while the debugger is running
+            // or when the active item is cleared. Only refresh a concrete paused
+            // frame; the panel coalesces repeated step events while a DAP read
+            // is already in progress.
+            if (isActiveFrame && isDebugSessionStopped(session.id) && ImageWatchPanel.currentPanel?.hasWatchItems()) {
                 await ImageWatchPanel.currentPanel.refreshWatchList();
             }
         })
@@ -54,14 +79,20 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(
         vscode.debug.onDidTerminateDebugSession((session) => {
             autoOpenedSessions.delete(session.id);
+            stopDebugSession(session.id);
         })
     );
 }
 
 class ImageWatchDebugAdapterTrackerFactory implements vscode.DebugAdapterTrackerFactory {
-    createDebugAdapterTracker(_session: vscode.DebugSession): vscode.DebugAdapterTracker {
+    createDebugAdapterTracker(session: vscode.DebugSession): vscode.DebugAdapterTracker {
+        startDebugSession(session.id);
         return {
+            onDidSendMessage(message) {
+                updateDebugSessionState(session.id, message);
+            },
             onWillStopSession() {
+                stopDebugSession(session.id);
                 ImageWatchPanel.currentPanel?.onDebugStop();
             }
         };

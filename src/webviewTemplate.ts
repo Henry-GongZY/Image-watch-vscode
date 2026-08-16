@@ -158,6 +158,25 @@ body{
 }
 .preview-empty-icon{font-size:42px}
 
+/* Per-DNG display mode switch */
+.raw-mode-switch{
+  position:absolute;top:8px;left:10px;z-index:6;
+  display:flex;align-items:center;padding:2px;
+  border:1px solid var(--vscode-input-border,#555);
+  border-radius:4px;background:rgba(24,24,24,.82);
+  box-shadow:0 2px 8px rgba(0,0,0,.24);
+}
+.raw-mode-btn{
+  min-width:48px;height:22px;padding:0 8px;border:0;border-radius:2px;
+  background:transparent;color:var(--vscode-descriptionForeground,#aaa);
+  font-size:11px;cursor:pointer;
+}
+.raw-mode-btn:hover{color:var(--vscode-foreground,#fff)}
+.raw-mode-btn.active{
+  background:var(--vscode-button-background,#0e639c);
+  color:var(--vscode-button-foreground,#fff);
+}
+
 /* Canvas transform wrapper */
 .canvas-wrap{position:absolute;top:0;left:0;transform-origin:0 0;will-change:transform}
 canvas.preview-cv{display:block;image-rendering:pixelated;image-rendering:-moz-crisp-edges}
@@ -293,6 +312,10 @@ function getBody(): string {
       <div class="preview-empty-icon">🔭</div>
       <span>Select an image from the list</span>
     </div>
+    <div class="raw-mode-switch" id="rawModeSwitch" style="display:none" role="group" aria-label="DNG display mode">
+      <button class="raw-mode-btn active" id="modeSrgb" type="button" data-mode="srgb">sRGB</button>
+      <button class="raw-mode-btn" id="modeRaw" type="button" data-mode="raw">RAW</button>
+    </div>
     <div class="canvas-wrap" id="canvasWrap" style="display:none">
       <canvas class="preview-cv" id="previewCv"></canvas>
     </div>
@@ -343,6 +366,7 @@ let images     = [];
 let activeTab  = 'locals';
 let selectedId = null;
 let draggedItemId = null;
+const dngModes = new Map(); // image id -> 'srgb' | 'raw'
 
 // Decode cache: id -> {src, w, h}  (src = HTMLImageElement or <canvas>)
 const decoded = new Map();
@@ -367,6 +391,13 @@ const rawDataCache = { id: null, base64Data: null, bytes: null };
 let pixelOverlayFrame = 0;
 let lastHoverPixelKey = '';
 let viewportRequestCounter = 0;
+let thumbnailRequestCounter = 0;
+let thumbnailActiveCount = 0;
+const thumbnailQueue = [];
+const thumbnailQueued = new Set();
+const thumbnailPending = new Map();
+const thumbnailCache = new Map();
+const MAX_THUMBNAIL_REQUESTS = 2;
 
 // Show the pixel grid before values; value labels have a separate fit-based threshold.
 const PIXEL_GRID_THRESHOLD = 10;
@@ -403,6 +434,9 @@ const defaultPreviewMessage = previewEmptyText ? previewEmptyText.textContent : 
 const ctxLinkView  = document.getElementById('ctxLinkView');
 const ctxHistogram = document.getElementById('ctxHistogram');
 const ctxHeatmap   = document.getElementById('ctxHeatmap');
+const rawModeSwitch = document.getElementById('rawModeSwitch');
+const modeSrgb = document.getElementById('modeSrgb');
+const modeRaw = document.getElementById('modeRaw');
 const histPanel    = document.getElementById('histPanel');
 const histCv       = document.getElementById('histCv');
 const histTotal    = document.getElementById('histTotal');
@@ -415,8 +449,11 @@ const viewportRenderer = createViewportRenderer({
   pixelBar,
   tooltip,
   requestRegion: (image, region) => {
-    const requestId = 'viewport_' + (++viewportRequestCounter);
-    vscode.postMessage({ type: 'readImageRegion', requestId, imageId: image.id, ...region });
+  const requestId = 'viewport_' + (++viewportRequestCounter);
+    vscode.postMessage({
+      type: 'readImageRegion', requestId, imageId: image.id,
+      mode: image.displayMode || 'srgb', ...region
+    });
     return requestId;
   },
   onZoom: scale => { zoomLbl.textContent = scale.toFixed(2) + 'x'; },
@@ -430,13 +467,23 @@ window.addEventListener('message', ev => {
   const m = ev.data;
   if (m.type === 'updateImages')    { applyImageUpdate(m.images); }
   if (m.type === 'status')          { statusTxt.textContent = m.message; }
-  if (m.type === 'imageRegion' || m.type === 'imageRegionError') { viewportRenderer.handleRegionMessage(m); }
+  if (m.type === 'imageRegion' || m.type === 'imageRegionError') {
+    if (!handleThumbnailMessage(m)) { viewportRenderer.handleRegionMessage(m); }
+  }
 });
 
 function applyImageUpdate(newImages) {
   const newIds = new Set(newImages.map(i => i.id));
   for (const id of decoded.keys()) { if (!newIds.has(id)) decoded.delete(id); }
   for (const id of histCache.keys()) { if (!newIds.has(id)) histCache.delete(id); }
+  for (const id of dngModes.keys()) { if (!newIds.has(id)) dngModes.delete(id); }
+  for (const id of thumbnailCache.keys()) { if (!newIds.has(id)) thumbnailCache.delete(id); }
+  for (const id of thumbnailQueued) {
+    if (!newIds.has(id)) { thumbnailQueued.delete(id); }
+  }
+  for (let index = thumbnailQueue.length - 1; index >= 0; index--) {
+    if (!newIds.has(thumbnailQueue[index].id)) { thumbnailQueue.splice(index, 1); }
+  }
   if (rawDataCache.id && !newIds.has(rawDataCache.id)) {
     rawDataCache.id = null;
     rawDataCache.base64Data = null;
@@ -554,6 +601,9 @@ function renderList() {
   } else if (imgData.channels > 0) {
     meta2.textContent = imgData.channels + ' * ' + (imgData.dtype || 'uint8').toUpperCase();
   }
+  if (imgData.rawSource) {
+    meta2.textContent += ' | RAW ' + imgData.rawSource.width + ' x ' + imgData.rawSource.height;
+  }
   if (imgData.typeInfo) {
     const t = imgData.typeInfo.length > 28 ? imgData.typeInfo.slice(0,26) + '...' : imgData.typeInfo;
     meta2.textContent += ' - ' + t;
@@ -662,6 +712,7 @@ const TW = 64, TH = 48;
 function drawThumb(canvas, imgData) {
   if (!imgData.isFile) {
     drawRawThumbnail(canvas, imgData);
+    requestRawThumbnail(imgData, canvas);
     return;
   }
   if (decoded.has(imgData.id)) {
@@ -734,6 +785,7 @@ function clearPreview() {
   pixelBar.style.display        = 'none';
   pixelOverlayCv.style.display  = 'none';
   histPanel.style.display       = 'none';
+  rawModeSwitch.style.display   = 'none';
   histogramView                = null;
   pv.loaded = false;
 }
@@ -747,7 +799,22 @@ function renderPreview(imgData) {
     }
     return;
   }
-  if (!imgData.isFile) {
+  const mode = imgData.rawSource ? (dngModes.get(imgData.id) || 'srgb') : 'srgb';
+  updateRawModeSwitch(imgData, mode);
+  const displayImage = mode === 'raw' && imgData.rawSource
+    ? {
+        ...imgData,
+        width: imgData.rawSource.width,
+        height: imgData.rawSource.height,
+        channels: imgData.rawSource.channels,
+        dtype: imgData.rawSource.dtype,
+        channelOrder: imgData.rawSource.channelOrder,
+        encoding: 'file',
+        base64Data: undefined,
+        displayMode: 'raw'
+      }
+    : { ...imgData, displayMode: 'srgb' };
+  if (!displayImage.isFile || mode === 'raw') {
     previewEmpty.style.display = 'none';
     canvasWrap.style.display = 'none';
     viewportCv.style.display = 'block';
@@ -758,9 +825,9 @@ function renderPreview(imgData) {
     histPanel.style.display = 'none';
     histogramView = null;
     pv.loaded = false;
-    const key = resolutionKeyFromSize(imgData.width, imgData.height);
+    const key = resolutionKeyFromSize(displayImage.width, displayImage.height);
     const initialView = linkViewEnabled && key ? viewStateByResolution[key] : null;
-    viewportRenderer.setImage(imgData, initialView);
+    viewportRenderer.setImage(displayImage, initialView);
     return;
   }
   previewEmpty.style.display = 'none';
@@ -819,6 +886,106 @@ function renderPreview(imgData) {
     finalize(oc, imgData.width, imgData.height);
   }
 }
+
+function requestRawThumbnail(imgData, canvas) {
+  if (imgData.base64Data || imgData.kind !== 'image' || imgData.encoding !== 'dap' ||
+      !imgData.dataSource || !(imgData.width > 0) || !(imgData.height > 0) ||
+      thumbnailCache.has(imgData.id) || thumbnailQueued.has(imgData.id) ||
+      Array.from(thumbnailPending.values()).some(entry => entry.id === imgData.id)) {
+    const cached = thumbnailCache.get(imgData.id);
+    if (cached) { drawPackedThumbnail(canvas, imgData, cached); }
+    return;
+  }
+
+  thumbnailQueued.add(imgData.id);
+  thumbnailQueue.push({ id: imgData.id, width: imgData.width, height: imgData.height });
+  pumpThumbnailRequests();
+}
+
+function pumpThumbnailRequests() {
+  while (thumbnailActiveCount < MAX_THUMBNAIL_REQUESTS && thumbnailQueue.length > 0) {
+    const request = thumbnailQueue.shift();
+    const image = images.find(item => item.id === request.id);
+    if (!image || image.kind !== 'image' || image.encoding !== 'dap' ||
+        image.width !== request.width || image.height !== request.height) {
+      thumbnailQueued.delete(request.id);
+      continue;
+    }
+
+    const step = Math.max(1, Math.ceil(Math.max(image.width / TW, image.height / TH)));
+    const width = Math.ceil(image.width / step);
+    const height = Math.ceil(image.height / step);
+    const requestId = 'thumbnail_' + (++thumbnailRequestCounter);
+    thumbnailPending.set(requestId, { id: image.id, width, height, channels: image.channels, dtype: image.dtype });
+    thumbnailActiveCount++;
+    vscode.postMessage({
+      type: 'readImageRegion', requestId, imageId: image.id, mode: 'srgb',
+      x: 0, y: 0, width, height, stepX: step, stepY: step
+    });
+  }
+}
+
+function handleThumbnailMessage(message) {
+  if (typeof message.requestId !== 'string' || !message.requestId.startsWith('thumbnail_')) return false;
+  const pending = thumbnailPending.get(message.requestId);
+  if (!pending) return true;
+  thumbnailPending.delete(message.requestId);
+  thumbnailQueued.delete(pending.id);
+  thumbnailActiveCount = Math.max(0, thumbnailActiveCount - 1);
+
+  if (message.type === 'imageRegion' && message.base64Data &&
+      message.width === pending.width && message.height === pending.height) {
+    const bytes = b64ToU8(message.base64Data);
+    const bytesPerSample = pending.dtype === 'uint16' ? 2 : 1;
+    const expected = pending.width * pending.height * pending.channels * bytesPerSample;
+    if (bytes.length >= expected) {
+      const cached = { bytes, width: pending.width, height: pending.height };
+      thumbnailCache.set(pending.id, cached);
+      const image = images.find(item => item.id === pending.id);
+      if (image) { drawPackedThumbnailForImage(image, cached); }
+    }
+  }
+  pumpThumbnailRequests();
+  return true;
+}
+
+function drawPackedThumbnailForImage(image, packed) {
+  const item = Array.from(imgList.querySelectorAll('.list-item'))
+    .find(element => element.dataset.id === image.id);
+  const canvas = item ? item.querySelector('.thumb-cv') : null;
+  if (!canvas) return;
+  drawPackedThumbnail(canvas, image, packed);
+}
+
+function drawPackedThumbnail(canvas, image, packed) {
+  canvas.width = packed.width;
+  canvas.height = packed.height;
+  const ctx = canvas.getContext('2d');
+  const pixels = ctx.createImageData(packed.width, packed.height);
+  fillRgba(pixels.data, packed.bytes, image.channels, image.channelOrder, image.dtype);
+  ctx.putImageData(pixels, 0, 0);
+}
+
+function updateRawModeSwitch(imgData, mode) {
+  const visible = !!imgData.rawSource;
+  rawModeSwitch.style.display = visible ? 'flex' : 'none';
+  if (!visible) return;
+  modeSrgb.classList.toggle('active', mode === 'srgb');
+  modeRaw.classList.toggle('active', mode === 'raw');
+  modeSrgb.setAttribute('aria-pressed', String(mode === 'srgb'));
+  modeRaw.setAttribute('aria-pressed', String(mode === 'raw'));
+}
+
+function setDngMode(mode) {
+  const img = images.find(item => item.id === selectedId);
+  if (!img || !img.rawSource || (mode !== 'srgb' && mode !== 'raw')) return;
+  if ((dngModes.get(img.id) || 'srgb') === mode) return;
+  dngModes.set(img.id, mode);
+  renderPreview(img);
+}
+
+modeSrgb.addEventListener('click', () => setDngMode('srgb'));
+modeRaw.addEventListener('click', () => setDngMode('raw'));
 
 function fitPreview(iw, ih) {
   const pw = previewPane.clientWidth  || 400;

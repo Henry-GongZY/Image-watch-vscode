@@ -1,7 +1,8 @@
 const { inferImageLayout, isValidBase64ByteLength, isValidImageSize } = require('../out/core/imageLayout');
 const { VisualizationStore } = require('../out/core/visualizationStore');
 const { FileLoaderRegistry, normalizeExtension } = require('../out/files/fileLoaderRegistry');
-const { validateImageData } = require('../out/files/libRawLoader');
+const { disposeDecoder, validateImageData, validateRawImageData } = require('../out/files/libRawLoader');
+const { FileImageDataStore } = require('../out/files/fileImageDataStore');
 
 let passed = 0;
 let failed = 0;
@@ -208,6 +209,49 @@ test('rejects LibRaw output the renderer cannot represent', () => {
         rejected = true;
     }
     assert(rejected);
+});
+
+test('cleans up LibRaw decoders across wrapper API variants', () => {
+    let disposed = false;
+    disposeDecoder({ dispose: () => { disposed = true; } });
+    assert(disposed);
+
+    let deleted = false;
+    disposeDecoder({ delete: () => { deleted = true; } });
+    assert(deleted);
+
+    disposeDecoder({});
+});
+
+test('validates the raw sensor plane dimensions and byte length', () => {
+    validateRawImageData({
+        raw_width: 3,
+        raw_height: 2,
+        width: 2,
+        height: 1,
+        top_margin: 1,
+        left_margin: 1,
+        data: new Uint16Array(6)
+    });
+});
+
+test('reads stepped multi-channel uint16 RAW regions', () => {
+    const store = new FileImageDataStore();
+    store.add('rgb-raw', {
+        width: 2,
+        height: 2,
+        channels: 3,
+        dtype: 'uint16',
+        channelOrder: 'rgb',
+        values: new Uint16Array([
+            1, 2, 3, 4, 5, 6,
+            7, 8, 9, 10, 11, 12
+        ])
+    });
+    const bytes = store.readRegion('rgb-raw', { x: 0, y: 0, width: 2, height: 1 });
+    assert(bytes);
+    const values = Array.from(new Uint16Array(bytes.buffer));
+    assertEqual(values.join(','), '1,2,3,4,5,6');
 });
 
 console.log(`\nArchitecture tests: ${passed} passed, ${failed} failed`);

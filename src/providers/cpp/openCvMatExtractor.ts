@@ -1,10 +1,13 @@
-import { ImageVisualization } from '../../core/visualization';
+import { DapImageDataSource, ImageVisualization } from '../../core/visualization';
 import { isValidImageSize } from '../../core/imageLayout';
+import { readDapImageRegion } from '../../debug/imageRegion';
 import { DapVariable } from '../../debug/types';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
 
-const MAX_DEBUG_IMAGE_BYTES = 16_000_000;
+// Native debug reads are exposed lazily. The user normally needs a viewport,
+// not a multi-megabyte copy while the C++ thread is stopped.
+const MAX_DEBUG_IMAGE_BYTES = 64 * 1024 * 1024;
 
 interface MatMetadata {
     width: number;
@@ -32,10 +35,41 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             if (!metadata || metadata.elementBytes !== 1 || !isValidImageSize(metadata)) { return null; }
 
             const byteCount = metadata.width * metadata.height * metadata.channels;
-            if (byteCount <= 0 || byteCount > MAX_DEBUG_IMAGE_BYTES) { return null; }
+            if (!Number.isSafeInteger(byteCount) || byteCount <= 0 || byteCount > MAX_DEBUG_IMAGE_BYTES) {
+                return null;
+            }
 
-            const raw = await this.readBytes(target.expression, children, metadata, byteCount, context);
-            if (!raw || raw.length !== byteCount) { return null; }
+            const dataChild = this.findDataChild(children);
+            let memoryReference = dataChild?.memoryReference ?? target.variable?.memoryReference;
+            if (!memoryReference) { memoryReference = this.pointerResult(dataChild?.value); }
+            if (!memoryReference && context.source !== 'scan') {
+                // Explicit watch expressions may not expose a data child. This
+                // scalar pointer evaluation is the bounded fallback for them.
+                const pointer = await context.dap.evaluate(`${target.expression}.data`, context.frameId, 'watch');
+                memoryReference = pointer.memoryReference ?? this.pointerResult(pointer.result);
+            }
+            if (!memoryReference || /^0x0+$/i.test(memoryReference)) { return null; }
+
+            const dataSource: DapImageDataSource = {
+                kind: 'dap',
+                expression: target.expression,
+                frameId: context.frameId,
+                byteLength: byteCount,
+                memoryReference,
+                rowStride: metadata.rowStride,
+                elementBytes: metadata.elementBytes
+            };
+
+            // Probe one pixel so invalid/stale pointers are rejected without
+            // transferring the complete Mat during a scan.
+            const probe = await readDapImageRegion(
+                context.dap,
+                dataSource,
+                { x: 0, y: 0, width: 1, height: 1 },
+                metadata.channels,
+                'uint8'
+            );
+            if (!probe) { return null; }
 
             return {
                 id: context.createId(this.id, target.expression),
@@ -46,8 +80,8 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 channels: metadata.channels,
                 dtype: 'uint8',
                 channelOrder: metadata.channels === 1 ? 'gray' : (metadata.channels === 4 ? 'bgra' : 'bgr'),
-                encoding: 'base64',
-                base64Data: Buffer.from(raw).toString('base64'),
+                encoding: 'dap',
+                dataSource,
                 isFile: false,
                 source: context.source,
                 typeInfo: target.type,
@@ -69,74 +103,80 @@ export class OpenCvMatExtractor implements ContainerExtractor {
     ): Promise<MatMetadata | null> {
         let height = this.childInteger(children, ['rows']);
         let width = this.childInteger(children, ['cols']);
+        const flags = this.childInteger(children, ['flags']);
         let channels = this.childInteger(children, ['channels', 'channels()']);
+        let elementBytes = this.childInteger(children, ['elemsize1()', 'elemSize1']);
 
-        height ||= await this.evaluateInteger(`${expression}.rows`, context);
-        width ||= await this.evaluateInteger(`${expression}.cols`, context);
-        channels ||= await this.evaluateInteger(`${expression}.channels()`, context);
-        const elementBytes = await this.evaluateInteger(`${expression}.elemSize1()`, context) || 1;
+        // cv::Mat stores depth and channel count in flags. Reading these fields
+        // is substantially cheaper and safer than evaluating methods in a scan.
+        if (flags >= 0) {
+            if (!channels) { channels = ((flags & 0x0fff) >> 3) + 1; }
+            if (!elementBytes) { elementBytes = this.bytesForDepth(flags & 7); }
+        }
+
+        if (context.source !== 'scan') {
+            height ||= await this.evaluateInteger(`${expression}.rows`, context);
+            width ||= await this.evaluateInteger(`${expression}.cols`, context);
+            channels ||= await this.evaluateInteger(`${expression}.channels()`, context);
+            elementBytes ||= await this.evaluateInteger(`${expression}.elemSize1()`, context);
+        }
+
+        if (!width || !height || !channels || !elementBytes) { return null; }
         const rowBytes = width * channels * elementBytes;
-        const rowStride = await this.evaluateFirstInteger([
-            `${expression}.step[0]`,
-            `${expression}.step.p[0]`,
-            `${expression}.step`
-        ], context) || rowBytes;
+        if (!Number.isSafeInteger(rowBytes) || rowBytes <= 0) { return null; }
 
-        if (!width || !height || !channels) { return null; }
+        let rowStride = await this.readRowStride(children, context);
+        if (context.source !== 'scan' && !rowStride) {
+            rowStride = await this.evaluateFirstInteger([
+                `${expression}.step[0]`,
+                `${expression}.step.p[0]`,
+                `${expression}.step`
+            ], context);
+        }
+        rowStride ||= rowBytes;
+        if (rowStride < rowBytes) { return null; }
         return { width, height, channels, elementBytes, rowStride };
     }
 
-    private async readBytes(
-        expression: string,
+    private async readRowStride(
         children: readonly DapVariable[],
-        metadata: MatMetadata,
-        byteCount: number,
         context: ExtractionContext
-    ): Promise<Uint8Array | null> {
-        const dataChild = children.find(child => {
+    ): Promise<number> {
+        const direct = this.childPlainInteger(children, ['step', 'step[0]', 'step.p[0]']);
+        if (direct > 0) { return direct; }
+
+        const step = children.find(child => child.name.toLowerCase() === 'step');
+        if (!step?.variablesReference) { return 0; }
+        const stepChildren = await context.dap.getVariables(step.variablesReference, 16);
+        const nestedDirect = this.childPlainInteger(stepChildren, ['[0]', '0', 'step[0]']);
+        if (nestedDirect > 0) { return nestedDirect; }
+
+        const buffer = stepChildren.find(child => child.name.toLowerCase() === 'buf');
+        if (!buffer?.variablesReference) { return 0; }
+        const bufferChildren = await context.dap.getVariables(buffer.variablesReference, 2);
+        return this.childPlainInteger(bufferChildren, ['[0]', '0']);
+    }
+
+    private findDataChild(children: readonly DapVariable[]): DapVariable | undefined {
+        return children.find(child => {
             const name = child.name.toLowerCase();
             return name === 'data' || name === 'data.ptr';
         });
-
-        if (dataChild?.variablesReference) {
-            const values = await context.dap.getVariables(dataChild.variablesReference, byteCount);
-            if (values.length >= byteCount) {
-                const raw = new Uint8Array(byteCount);
-                for (let index = 0; index < byteCount; index++) {
-                    raw[index] = this.parseInteger(values[index].value) ?? 0;
-                }
-                return raw;
-            }
-        }
-
-        let memoryReference = dataChild?.memoryReference;
-        if (!memoryReference) {
-            const pointer = await context.dap.evaluate(`${expression}.data`, context.frameId, 'watch');
-            memoryReference = pointer.memoryReference ?? this.pointerResult(pointer.result);
-        }
-        if (!memoryReference) { return null; }
-
-        const rowBytes = metadata.width * metadata.channels * metadata.elementBytes;
-        const readCount = metadata.rowStride * (metadata.height - 1) + rowBytes;
-        const response = await context.dap.readMemory(memoryReference, readCount);
-        if (!response.data || response.unreadableBytes) { return null; }
-        const buffer = Buffer.from(response.data, 'base64');
-        if (buffer.length < readCount) { return null; }
-
-        if (metadata.rowStride === rowBytes) { return new Uint8Array(buffer.subarray(0, byteCount)); }
-
-        const packed = new Uint8Array(byteCount);
-        for (let row = 0; row < metadata.height; row++) {
-            const sourceStart = row * metadata.rowStride;
-            packed.set(buffer.subarray(sourceStart, sourceStart + rowBytes), row * rowBytes);
-        }
-        return packed;
     }
 
     private childInteger(children: readonly DapVariable[], names: readonly string[]): number {
         for (const child of children) {
             if (!names.includes(child.name.toLowerCase())) { continue; }
             const value = this.parseInteger(child.value);
+            if (value !== null) { return value; }
+        }
+        return 0;
+    }
+
+    private childPlainInteger(children: readonly DapVariable[], names: readonly string[]): number {
+        for (const child of children) {
+            if (!names.includes(child.name.toLowerCase())) { continue; }
+            const value = this.parsePlainInteger(child.value);
             if (value !== null) { return value; }
         }
         return 0;
@@ -160,6 +200,24 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         return 0;
     }
 
+    private bytesForDepth(depth: number): number {
+        switch (depth) {
+            case 0:
+            case 1:
+                return 1;
+            case 2:
+            case 3:
+                return 2;
+            case 4:
+            case 5:
+                return 4;
+            case 6:
+                return 8;
+            default:
+                return 0;
+        }
+    }
+
     private parseInteger(value: unknown): number | null {
         const text = String(value ?? '').trim();
         const hex = text.match(/0x[0-9a-f]+/i);
@@ -167,6 +225,14 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         const decimal = text.match(/-?\d+/);
         if (!decimal) { return null; }
         const parsed = parseInt(decimal[0], 10);
+        return Number.isFinite(parsed) ? parsed : null;
+    }
+
+    private parsePlainInteger(value: unknown): number | null {
+        const text = String(value ?? '').trim();
+        if (/^0x[0-9a-f]+$/i.test(text)) { return parseInt(text, 16); }
+        if (!/^-?\d+$/.test(text)) { return null; }
+        const parsed = parseInt(text, 10);
         return Number.isFinite(parsed) ? parsed : null;
     }
 

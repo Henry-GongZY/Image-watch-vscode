@@ -7,6 +7,7 @@ Inspect image-like values while a debugger is paused. The extension currently su
 - Scan supported variables in the active stack frame
 - Add persistent watch expressions
 - Load DNG and other camera RAW formats (`CR2`, `CR3`, `NEF`, `ARW`, `RAF`, and more)
+- Switch loaded DNG files between LibRaw-rendered `sRGB` and the original camera-space `RAW` data
 - Open from the debug toolbar or with `Ctrl+Shift+I`
 - Zoom, pan, inspect pixels, link same-sized views, show grayscale histograms, and apply a heatmap
 - Optional automatic scan at the first breakpoint of a debug session

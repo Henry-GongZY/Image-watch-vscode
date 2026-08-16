@@ -1,6 +1,6 @@
 import { EncodedImageLoader } from './encodedImageLoader';
 import { LibRawLoader } from './libRawLoader';
-import { FileLoadInput, VisualizationFileLoader } from './types';
+import { FileLoadInput, FileLoadResult, VisualizationFileLoader } from './types';
 
 export class FileLoaderRegistry {
     private readonly loaders: readonly VisualizationFileLoader[];
@@ -16,7 +16,7 @@ export class FileLoaderRegistry {
         return Array.from(new Set(this.loaders.flatMap(loader => loader.extensions))).sort();
     }
 
-    public async load(input: FileLoadInput) {
+    public async load(input: FileLoadInput): Promise<FileLoadResult> {
         const extension = normalizeExtension(input.extension);
         const loader = this.loaders.find(candidate => candidate.extensions.includes(extension));
         if (!loader) { throw new Error(`Unsupported image format: .${extension}`); }

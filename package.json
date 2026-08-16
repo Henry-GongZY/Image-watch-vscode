@@ -33,8 +33,7 @@
     "point-cloud"
   ],
   "activationEvents": [
-    "onDebugInitializing",
-    "onDebugStart"
+    "onDebug"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -85,7 +84,7 @@
       ],
       "editor/context": [
         {
-          "when": "debugState == stopped || debugState == running",
+          "when": "debugState == stopped",
           "command": "image-watch-vscode.addToWatch",
           "group": "debug@1"
         }

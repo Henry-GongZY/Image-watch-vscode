@@ -49,6 +49,10 @@ export async function readDapImageRegion(
         return null;
     }
 
+    if (source.memoryReference) {
+        return await readNativeMemoryRegion(dap, source, region, channels, dtype);
+    }
+
     const stepX = region.stepX ?? 1;
     const stepY = region.stepY ?? 1;
     const endX = region.x + region.width * stepX;
@@ -86,4 +90,60 @@ export async function readDapImageRegion(
     } catch {
         return null;
     }
+}
+
+async function readNativeMemoryRegion(
+    dap: DapClient,
+    source: DapImageDataSource,
+    region: ImageRegion,
+    channels: number,
+    dtype: ScalarType
+): Promise<Uint8Array | null> {
+    const memoryReference = source.memoryReference;
+    if (!memoryReference) { return null; }
+    const sampleBytes = bytesPerSample(dtype);
+    const pixelBytes = channels * sampleBytes;
+    const rowBytes = region.width * pixelBytes;
+    const rowStride = source.rowStride ?? rowBytes;
+    const byteOffset = source.byteOffset ?? 0;
+    const stepX = region.stepX ?? 1;
+    const stepY = region.stepY ?? 1;
+    if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 ||
+        !Number.isSafeInteger(rowStride) || rowStride < rowBytes) {
+        return null;
+    }
+
+    // The common viewport case can be read as one strided block and packed
+    // locally, keeping DAP traffic bounded by the memory reader chunk size.
+    if (stepX === 1 && stepY === 1) {
+        const span = rowStride * (region.height - 1) + rowBytes;
+        const raw = await readMemoryBytes(
+            dap,
+            memoryReference,
+            span,
+            undefined,
+            byteOffset + region.y * rowStride + region.x * pixelBytes
+        );
+        if (!raw) { return null; }
+        if (rowStride === rowBytes) { return raw; }
+        const packed = new Uint8Array(rowBytes * region.height);
+        for (let row = 0; row < region.height; row++) {
+            packed.set(raw.subarray(row * rowStride, row * rowStride + rowBytes), row * rowBytes);
+        }
+        return packed;
+    }
+
+    const sampledRowBytes = (region.width - 1) * stepX * pixelBytes + pixelBytes;
+    const packed = new Uint8Array(rowBytes * region.height);
+    for (let row = 0; row < region.height; row++) {
+        const sourceRow = region.y + row * stepY;
+        const offset = byteOffset + sourceRow * rowStride + region.x * pixelBytes;
+        const raw = await readMemoryBytes(dap, memoryReference, sampledRowBytes, undefined, offset);
+        if (!raw) { return null; }
+        for (let column = 0; column < region.width; column++) {
+            const sourceStart = column * stepX * pixelBytes;
+            packed.set(raw.subarray(sourceStart, sourceStart + pixelBytes), row * rowBytes + column * pixelBytes);
+        }
+    }
+    return packed;
 }
