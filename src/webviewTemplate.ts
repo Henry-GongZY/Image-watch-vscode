@@ -473,28 +473,67 @@ window.addEventListener('message', ev => {
 });
 
 function applyImageUpdate(newImages) {
+  const previousImages = images;
+  const previousById = new Map(previousImages.map(image => [image.id, image]));
+  const nextIds = new Set(newImages.map(image => image.id));
+  const changedIds = new Set();
+  let listChanged = previousImages.length !== newImages.length;
+
+  for (let index = 0; index < newImages.length; index++) {
+    const next = newImages[index];
+    const previous = previousById.get(next.id);
+    if (!previous || previousImages[index]?.id !== next.id ||
+        previous.name !== next.name || previous.kind !== next.kind || previous.source !== next.source ||
+        previous.width !== next.width || previous.height !== next.height ||
+        previous.channels !== next.channels || previous.dtype !== next.dtype ||
+        previous.typeInfo !== next.typeInfo || previous.watchStatus !== next.watchStatus ||
+        previous.watchError !== next.watchError) {
+      listChanged = true;
+    }
+    if (!previous || previous.contentFingerprint !== next.contentFingerprint ||
+        previous.kind !== next.kind || previous.watchStatus !== next.watchStatus ||
+        previous.watchError !== next.watchError) {
+      changedIds.add(next.id);
+    }
+  }
+
+  for (const previous of previousImages) {
+    if (!nextIds.has(previous.id)) { changedIds.add(previous.id); }
+  }
+
+  if (!listChanged && changedIds.size === 0) {
+    images = newImages;
+    return;
+  }
+
   const newIds = new Set(newImages.map(i => i.id));
-  for (const id of decoded.keys()) { if (!newIds.has(id)) decoded.delete(id); }
-  for (const id of histCache.keys()) { if (!newIds.has(id)) histCache.delete(id); }
+  for (const id of decoded.keys()) { if (!newIds.has(id) || changedIds.has(id)) decoded.delete(id); }
+  for (const id of histCache.keys()) { if (!newIds.has(id) || changedIds.has(id)) histCache.delete(id); }
   for (const id of dngModes.keys()) { if (!newIds.has(id)) dngModes.delete(id); }
-  for (const id of thumbnailCache.keys()) { if (!newIds.has(id)) thumbnailCache.delete(id); }
+  for (const id of thumbnailCache.keys()) {
+    if (!newIds.has(id) || changedIds.has(id)) thumbnailCache.delete(id);
+  }
   for (const id of thumbnailQueued) {
-    if (!newIds.has(id)) { thumbnailQueued.delete(id); }
+    if (!newIds.has(id) || changedIds.has(id)) { thumbnailQueued.delete(id); }
   }
   for (let index = thumbnailQueue.length - 1; index >= 0; index--) {
-    if (!newIds.has(thumbnailQueue[index].id)) { thumbnailQueue.splice(index, 1); }
+    if (!newIds.has(thumbnailQueue[index].id) || changedIds.has(thumbnailQueue[index].id)) {
+      thumbnailQueue.splice(index, 1);
+    }
   }
-  if (rawDataCache.id && !newIds.has(rawDataCache.id)) {
+  if (rawDataCache.id && (!newIds.has(rawDataCache.id) || changedIds.has(rawDataCache.id))) {
     rawDataCache.id = null;
     rawDataCache.base64Data = null;
     rawDataCache.bytes = null;
   }
   lastHoverPixelKey = '';
   images = newImages;
-  if (selectedId && !newIds.has(selectedId)) { selectedId = null; }
+  const selectedWasRemoved = selectedId && !newIds.has(selectedId);
+  if (selectedWasRemoved) { selectedId = null; }
   renderList();
   const sel = images.find(i => i.id === selectedId);
-  if (sel) { renderPreview(sel); } else { clearPreview(); }
+  if (!selectedWasRemoved && sel && changedIds.has(sel.id)) { renderPreview(sel); }
+  else if (!sel) { clearPreview(); }
 }
 
 // ���� Tab switching ��������������������������������������������������������������������������������������������������������������������
@@ -916,7 +955,14 @@ function pumpThumbnailRequests() {
     const width = Math.ceil(image.width / step);
     const height = Math.ceil(image.height / step);
     const requestId = 'thumbnail_' + (++thumbnailRequestCounter);
-    thumbnailPending.set(requestId, { id: image.id, width, height, channels: image.channels, dtype: image.dtype });
+    thumbnailPending.set(requestId, {
+      id: image.id,
+      fingerprint: image.contentFingerprint,
+      width,
+      height,
+      channels: image.channels,
+      dtype: image.dtype
+    });
     thumbnailActiveCount++;
     vscode.postMessage({
       type: 'readImageRegion', requestId, imageId: image.id, mode: 'srgb',
@@ -932,8 +978,11 @@ function handleThumbnailMessage(message) {
   thumbnailPending.delete(message.requestId);
   thumbnailQueued.delete(pending.id);
   thumbnailActiveCount = Math.max(0, thumbnailActiveCount - 1);
+  const image = images.find(item => item.id === pending.id);
+  const currentFingerprint = image?.contentFingerprint;
+  const isCurrent = !!image && currentFingerprint === pending.fingerprint;
 
-  if (message.type === 'imageRegion' && message.base64Data &&
+  if (isCurrent && message.type === 'imageRegion' && message.base64Data &&
       message.width === pending.width && message.height === pending.height) {
     const bytes = b64ToU8(message.base64Data);
     const bytesPerSample = pending.dtype === 'uint16' ? 2 : 1;
@@ -941,10 +990,10 @@ function handleThumbnailMessage(message) {
     if (bytes.length >= expected) {
       const cached = { bytes, width: pending.width, height: pending.height };
       thumbnailCache.set(pending.id, cached);
-      const image = images.find(item => item.id === pending.id);
       if (image) { drawPackedThumbnailForImage(image, cached); }
     }
   }
+  if (image && !isCurrent) { requestRawThumbnail(image); }
   pumpThumbnailRequests();
   return true;
 }

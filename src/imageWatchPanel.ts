@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import { isImageVisualization } from './core/visualization';
 import { VisualizationStore } from './core/visualizationStore';
 import { ImageRegion } from './debug/imageRegion';
-import { isDebugSessionStopped } from './debug/sessionState';
+import { getDebugSessionStopSequence, isDebugSessionStopped } from './debug/sessionState';
 import { FileLoaderRegistry } from './files/fileLoaderRegistry';
 import { FileImageDataStore, FileImageRegion } from './files/fileImageDataStore';
 import { NoActiveFrameError, UnsupportedDebugSessionError, VisualizationService } from './services/visualizationService';
@@ -35,6 +35,8 @@ export class ImageWatchPanel {
     private fileIdCounter = 0;
     private debugOperationActive = false;
     private pendingWatchRefresh = false;
+    private pendingDebugSync?: { session: vscode.DebugSession; sequence: number };
+    private readonly syncedStopSequences = new Map<string, number>();
 
     private constructor(private readonly panel: vscode.WebviewPanel) {
         this.panel.webview.html = getWebviewHtml();
@@ -63,13 +65,86 @@ export class ImageWatchPanel {
         ImageWatchPanel.currentPanel = new ImageWatchPanel(panel);
     }
 
-    public hasWatchItems(): boolean {
-        return this.store.hasWatchExpressions();
+    public async syncDebugSession(
+        session: vscode.DebugSession,
+        sequence = 0,
+        announce = false
+    ): Promise<void> {
+        const lastSynced = this.syncedStopSequences.get(session.id) ?? 0;
+        if (sequence > 0 && sequence <= lastSynced) { return; }
+        if (!this.isDebugSyncCurrent(session, sequence)) { return; }
+        if (this.debugOperationActive) {
+            if (!this.pendingDebugSync || this.pendingDebugSync.session.id !== session.id ||
+                this.pendingDebugSync.sequence < sequence) {
+                this.pendingDebugSync = { session, sequence };
+            }
+            this.pendingWatchRefresh = false;
+            return;
+        }
+
+        // A complete stop sync includes every watch expression. Any refresh
+        // queued before this operation is therefore already covered.
+        this.pendingWatchRefresh = false;
+        await this.runDebugOperation(async () => {
+            this.postStatus('Updating images...');
+            try {
+                const scanFingerprints = this.store.contentFingerprints('scan');
+                const scanned = await this.visualizationService.scan(session, scanFingerprints);
+                if (!this.isDebugSyncCurrent(session, sequence)) { return; }
+                let changed = this.store.reconcileSource('scan', scanned);
+                const watchExpressions = this.store.getWatchExpressions();
+                const watchFingerprints = this.store.contentFingerprints('watch');
+
+                for (const expression of watchExpressions) {
+                    try {
+                        const item = await this.visualizationService.extractExpression(
+                            expression,
+                            session,
+                            watchFingerprints.get(expression)
+                        );
+                        if (!this.isDebugSyncCurrent(session, sequence)) { return; }
+                        if (item) {
+                            changed = this.store.reconcileItem(`watch:${expression}`, item) || changed;
+                        } else {
+                            changed = this.store.setWatchStatus(
+                                expression,
+                                'invalid',
+                                'Expression did not resolve to a supported image.'
+                            ) || changed;
+                        }
+                    } catch (error) {
+                        if (!this.isDebugSyncCurrent(session, sequence)) { return; }
+                        changed = this.store.setWatchStatus(
+                            expression,
+                            'error',
+                            this.errorMessage(error)
+                        ) || changed;
+                    }
+                }
+
+                if (changed) { this.postItems(); }
+                if (sequence > 0) { this.syncedStopSequences.set(session.id, sequence); }
+                if (announce) {
+                    const count = scanned.length;
+                    vscode.window.showInformationMessage(
+                        count === 0
+                            ? 'No supported visualizations found. Try adding a watch expression.'
+                            : `Found ${count} visualization(s).`
+                    );
+                }
+            } catch (error) {
+                if (this.isDebugSyncCurrent(session, sequence)) { this.showDebugError(error); }
+            } finally {
+                this.postStatus('');
+            }
+        });
     }
 
-    public onDebugStop(): void {
-        this.store.clearDebugItems();
-        this.postItems();
+    public onDebugStop(sessionId: string): void {
+        this.syncedStopSequences.delete(sessionId);
+        if (this.pendingDebugSync?.session.id === sessionId) { this.pendingDebugSync = undefined; }
+        this.pendingWatchRefresh = false;
+        if (this.store.clearDebugItems()) { this.postItems(); }
     }
 
     public clearImages(): void {
@@ -90,23 +165,7 @@ export class ImageWatchPanel {
             return;
         }
 
-        await this.runDebugOperation(async () => {
-            this.postStatus('Scanning variables...');
-            try {
-                const items = await this.visualizationService.scan(session);
-                for (const item of items) { this.store.upsert(item, `scan:${item.name}`); }
-                this.postItems();
-                vscode.window.showInformationMessage(
-                    items.length === 0
-                        ? 'No supported visualizations found. Try adding a watch expression.'
-                        : `Found ${items.length} visualization(s).`
-                );
-            } catch (error) {
-                this.showDebugError(error);
-            } finally {
-                this.postStatus('');
-            }
-        });
+        await this.syncDebugSession(session, 0, true);
     }
 
     public async refreshWatchList(): Promise<void> {
@@ -329,11 +388,20 @@ export class ImageWatchPanel {
             await operation();
         } finally {
             this.debugOperationActive = false;
-            if (this.pendingWatchRefresh) {
+            if (this.pendingDebugSync) {
+                const pending = this.pendingDebugSync;
+                this.pendingDebugSync = undefined;
+                void this.syncDebugSession(pending.session, pending.sequence);
+            } else if (this.pendingWatchRefresh) {
                 this.pendingWatchRefresh = false;
                 void this.refreshWatchList();
             }
         }
+    }
+
+    private isDebugSyncCurrent(session: vscode.DebugSession, sequence: number): boolean {
+        return isDebugSessionStopped(session.id) &&
+            (sequence === 0 || getDebugSessionStopSequence(session.id) === sequence);
     }
 
     private async loadImageFromFile(): Promise<void> {

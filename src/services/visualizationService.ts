@@ -21,16 +21,23 @@ export class VisualizationService {
         ])
     ) {}
 
-    public async scan(session: vscode.DebugSession): Promise<VisualizationItem[]> {
-        const prepared = await this.prepare(session, 'scan');
+    public async scan(
+        session: vscode.DebugSession,
+        previousContentFingerprints?: ReadonlyMap<string, string>
+    ): Promise<VisualizationItem[]> {
+        const prepared = await this.prepare(session, 'scan', previousContentFingerprints);
         return await prepared.provider.scan(prepared.context);
     }
 
     public async extractExpression(
         expression: string,
-        session: vscode.DebugSession
+        session: vscode.DebugSession,
+        previousContentFingerprint?: string
     ): Promise<VisualizationItem | null> {
-        const prepared = await this.prepare(session, 'watch');
+        const previous = previousContentFingerprint
+            ? new Map([[expression, previousContentFingerprint]])
+            : undefined;
+        const prepared = await this.prepare(session, 'watch', previous);
         return await prepared.provider.extractExpression(expression, prepared.context);
     }
 
@@ -53,7 +60,11 @@ export class VisualizationService {
         );
     }
 
-    private async prepare(session: vscode.DebugSession, source: VisualizationSource) {
+    private async prepare(
+        session: vscode.DebugSession,
+        source: VisualizationSource,
+        previousContentFingerprints?: ReadonlyMap<string, string>
+    ) {
         if (!isDebugSessionStopped(session.id)) {
             throw new NoActiveFrameError('Pause the debugger before scanning image data.');
         }
@@ -75,7 +86,8 @@ export class VisualizationService {
             createId: (prefix, name) => {
                 const safeName = name.replace(/[^a-z0-9_-]+/gi, '_').slice(0, 48) || 'value';
                 return `${prefix}_${safeName}_${this.idCounter++}`;
-            }
+            },
+            previousContentFingerprint: expression => previousContentFingerprints?.get(expression)
         };
         return { provider, context };
     }

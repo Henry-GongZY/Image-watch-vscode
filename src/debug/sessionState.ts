@@ -1,13 +1,20 @@
 export type DebugSessionExecutionState = 'running' | 'stopped';
 
-const executionStates = new Map<string, DebugSessionExecutionState>();
+interface SessionState {
+    execution: DebugSessionExecutionState;
+    stopSequence: number;
+}
+
+const executionStates = new Map<string, SessionState>();
 
 export function startDebugSession(sessionId: string): void {
-    executionStates.set(sessionId, 'running');
+    const current = executionStates.get(sessionId);
+    executionStates.set(sessionId, { execution: 'running', stopSequence: current?.stopSequence ?? 0 });
 }
 
 export function pauseDebugSession(sessionId: string): void {
-    executionStates.set(sessionId, 'stopped');
+    const current = executionStates.get(sessionId);
+    executionStates.set(sessionId, { execution: 'stopped', stopSequence: current?.stopSequence ?? 0 });
 }
 
 export function stopDebugSession(sessionId: string): void {
@@ -15,7 +22,11 @@ export function stopDebugSession(sessionId: string): void {
 }
 
 export function isDebugSessionStopped(sessionId: string): boolean {
-    return executionStates.get(sessionId) === 'stopped';
+    return executionStates.get(sessionId)?.execution === 'stopped';
+}
+
+export function getDebugSessionStopSequence(sessionId: string): number {
+    return executionStates.get(sessionId)?.stopSequence ?? 0;
 }
 
 export function updateDebugSessionState(sessionId: string, message: unknown): void {
@@ -24,13 +35,18 @@ export function updateDebugSessionState(sessionId: string, message: unknown): vo
     if (protocolMessage.type !== 'event' || typeof protocolMessage.event !== 'string') { return; }
 
     switch (protocolMessage.event) {
-        case 'stopped':
-            pauseDebugSession(sessionId);
+        case 'stopped': {
+            const current = executionStates.get(sessionId);
+            executionStates.set(sessionId, {
+                execution: 'stopped',
+                stopSequence: (current?.stopSequence ?? 0) + 1
+            });
             break;
+        }
         case 'continued':
         case 'exited':
         case 'terminated':
-            executionStates.set(sessionId, 'running');
+            startDebugSession(sessionId);
             break;
     }
 }

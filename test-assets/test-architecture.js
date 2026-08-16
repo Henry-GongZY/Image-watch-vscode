@@ -78,6 +78,7 @@ function image(id, name, source) {
         channelOrder: 'gray',
         encoding: 'base64',
         base64Data: 'AAAAAA==',
+        contentFingerprint: 'fingerprint-a',
         isFile: source === 'file'
     };
 }
@@ -209,6 +210,39 @@ test('rejects LibRaw output the renderer cannot represent', () => {
         rejected = true;
     }
     assert(rejected);
+});
+
+test('reconciles unchanged images without replacing their stable identity or payload', () => {
+    const store = new VisualizationStore();
+    const initial = image('stable-id', 'img', 'scan');
+    assert(store.reconcileSource('scan', [initial]));
+
+    const next = {
+        ...image('new-generated-id', 'img', 'scan'),
+        encoding: 'dap',
+        base64Data: undefined,
+        dataSource: { kind: 'dap', expression: 'img', frameId: 9, byteLength: 4 }
+    };
+    assertEqual(store.reconcileSource('scan', [next]), false);
+    assertEqual(store.list()[0].id, 'stable-id');
+    assertEqual(store.list()[0].encoding, 'base64');
+    assertEqual(store.list()[0].base64Data, 'AAAAAA==');
+    assertEqual(store.list()[0].dataSource.frameId, 9);
+});
+
+test('updates changed images in place and removes missing scan results', () => {
+    const store = new VisualizationStore();
+    store.reconcileSource('scan', [image('stable-id', 'img', 'scan')]);
+    store.addFile(image('file-id', 'photo.png', 'file'));
+
+    const changed = { ...image('generated-id', 'img', 'scan'), contentFingerprint: 'fingerprint-b' };
+    assert(store.reconcileSource('scan', [changed]));
+    assertEqual(store.list().find(item => item.source === 'scan').id, 'stable-id');
+    assertEqual(store.list().find(item => item.source === 'scan').contentFingerprint, 'fingerprint-b');
+
+    assert(store.reconcileSource('scan', []));
+    assertEqual(store.list().length, 1);
+    assertEqual(store.list()[0].source, 'file');
 });
 
 test('cleans up LibRaw decoders across wrapper API variants', () => {

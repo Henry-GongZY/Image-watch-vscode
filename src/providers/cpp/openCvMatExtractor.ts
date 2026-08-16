@@ -1,6 +1,6 @@
 import { DapImageDataSource, ImageVisualization } from '../../core/visualization';
 import { isValidImageSize } from '../../core/imageLayout';
-import { readDapImageRegion } from '../../debug/imageRegion';
+import { fingerprintDapImage } from '../../debug/imageFingerprint';
 import { DapVariable } from '../../debug/types';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
@@ -60,16 +60,18 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 elementBytes: metadata.elementBytes
             };
 
-            // Probe one pixel so invalid/stale pointers are rejected without
-            // transferring the complete Mat during a scan.
-            const probe = await readDapImageRegion(
+            const contentFingerprint = await fingerprintDapImage(
                 context.dap,
-                dataSource,
-                { x: 0, y: 0, width: 1, height: 1 },
-                metadata.channels,
-                'uint8'
+                {
+                    width: metadata.width,
+                    height: metadata.height,
+                    channels: metadata.channels,
+                    dtype: 'uint8',
+                    channelOrder: metadata.channels === 1 ? 'gray' : (metadata.channels === 4 ? 'bgra' : 'bgr'),
+                    dataSource
+                }
             );
-            if (!probe) { return null; }
+            if (!contentFingerprint) { return null; }
 
             return {
                 id: context.createId(this.id, target.expression),
@@ -82,6 +84,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 channelOrder: metadata.channels === 1 ? 'gray' : (metadata.channels === 4 ? 'bgra' : 'bgr'),
                 encoding: 'dap',
                 dataSource,
+                contentFingerprint,
                 isFile: false,
                 source: context.source,
                 typeInfo: target.type,

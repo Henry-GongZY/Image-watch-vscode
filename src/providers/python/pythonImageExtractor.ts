@@ -1,6 +1,6 @@
 import { ChannelOrder, DapImageDataSource, ImageVisualization, ScalarType } from '../../core/visualization';
 import { ImageLayout, inferImageLayout, isValidBase64ByteLength, isValidImageSize } from '../../core/imageLayout';
-import { readDapImageRegion } from '../../debug/imageRegion';
+import { fingerprintDapImage } from '../../debug/imageFingerprint';
 import { readMemoryBytes } from '../../debug/memory';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { parseDebuggerJson, unwrapDebuggerString } from './pythonResult';
@@ -49,6 +49,24 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
 
             const shapeInfo = `shape=${metadata.shape.join('x')} (${layout.transform})`;
             const typeDetails = [target.type, metadata.dtype, metadata.device, shapeInfo].filter(Boolean).join(' | ');
+            const dataSource: DapImageDataSource = {
+                kind: 'dap',
+                expression: requiresConversion ? transformedArray : dataExpression,
+                frameId: context.frameId,
+                byteLength: expectedBytes,
+                conversion: requiresConversion ? 'normalize-uint8' : undefined
+            };
+            const channelOrder = layout.channels === 1 ? 'gray' : this.channelOrder;
+            const contentFingerprint = await fingerprintDapImage(context.dap, {
+                width: layout.width,
+                height: layout.height,
+                channels: layout.channels,
+                dtype: outputDtype,
+                channelOrder,
+                dataSource
+            });
+            if (!contentFingerprint) { return null; }
+
             const base: Omit<ImageVisualization, 'encoding' | 'base64Data' | 'dataSource'> = {
                 id: context.createId(this.id, target.expression),
                 kind: 'image',
@@ -57,7 +75,8 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
                 height: layout.height,
                 channels: layout.channels,
                 dtype: outputDtype,
-                channelOrder: layout.channels === 1 ? 'gray' : this.channelOrder,
+                channelOrder,
+                contentFingerprint,
                 isFile: false,
                 source: context.source,
                 typeInfo: typeDetails || undefined,
@@ -68,22 +87,8 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
                 }
             };
 
-            if (expectedBytes > MAX_EAGER_BYTES) {
-                const dataSource: DapImageDataSource = {
-                    kind: 'dap',
-                    expression: requiresConversion ? transformedArray : dataExpression,
-                    frameId: context.frameId,
-                    byteLength: expectedBytes,
-                    conversion: requiresConversion ? 'normalize-uint8' : undefined
-                };
-                const probe = await readDapImageRegion(
-                    context.dap,
-                    dataSource,
-                    { x: 0, y: 0, width: 1, height: 1 },
-                    layout.channels,
-                    outputDtype
-                );
-                if (!probe) { return null; }
+            if (expectedBytes > MAX_EAGER_BYTES ||
+                context.previousContentFingerprint?.(target.expression) === contentFingerprint) {
                 return { ...base, encoding: 'dap' as const, dataSource };
             }
 

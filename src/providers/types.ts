@@ -15,6 +15,7 @@ export interface ExtractionContext {
     frameId: number;
     source: VisualizationSource;
     createId(prefix: string, name: string): string;
+    previousContentFingerprint?(expression: string): string | undefined;
 }
 
 export interface ContainerExtractor {

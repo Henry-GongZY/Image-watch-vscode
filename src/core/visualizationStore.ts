@@ -1,4 +1,11 @@
-import { ImageVisualization, VisualizationItem, VisualizationSource, WatchStatus, WatchStatusVisualization } from './visualization';
+import {
+    ImageVisualization,
+    isImageVisualization,
+    VisualizationItem,
+    VisualizationSource,
+    WatchStatus,
+    WatchStatusVisualization
+} from './visualization';
 
 export class VisualizationStore {
     private readonly items = new Map<string, VisualizationItem>();
@@ -16,6 +23,44 @@ export class VisualizationStore {
 
     public addFile(item: ImageVisualization): void {
         this.items.set(`file:${item.id}`, { ...item, source: 'file' });
+    }
+
+    public contentFingerprints(source: VisualizationSource): ReadonlyMap<string, string> {
+        const fingerprints = new Map<string, string>();
+        for (const item of this.items.values()) {
+            if (item.source === source && isImageVisualization(item) && item.contentFingerprint) {
+                fingerprints.set(item.name, item.contentFingerprint);
+            }
+        }
+        return fingerprints;
+    }
+
+    public reconcileSource(source: VisualizationSource, incoming: readonly VisualizationItem[]): boolean {
+        const names = new Set(incoming.filter(item => item.source === source).map(item => item.name));
+        let changed = false;
+        for (const [key, item] of this.items) {
+            if (item.source === source && !names.has(item.name)) {
+                this.items.delete(key);
+                changed = true;
+            }
+        }
+        for (const item of incoming) {
+            if (item.source !== source) { continue; }
+            changed = this.reconcileItem(this.keyFor(source, item.name, item.id), item) || changed;
+        }
+        return changed;
+    }
+
+    public reconcileItem(stableKey: string, incoming: VisualizationItem): boolean {
+        const existing = this.items.get(stableKey);
+        if (!existing) {
+            this.items.set(stableKey, incoming);
+            return true;
+        }
+
+        const changed = !this.sameVisibleContent(existing, incoming);
+        this.items.set(stableKey, this.retainStableDebugItem(existing, incoming));
+        return changed;
     }
 
     public upsert(item: VisualizationItem, stableKey?: string): void {
@@ -39,19 +84,20 @@ export class VisualizationStore {
         }
     }
 
-    public setWatchStatus(expression: string, status: WatchStatus, error?: string): void {
+    public setWatchStatus(expression: string, status: WatchStatus, error?: string): boolean {
         const normalized = expression.trim();
-        if (!normalized || !this.watchExpressions.has(normalized)) { return; }
+        if (!normalized || !this.watchExpressions.has(normalized)) { return false; }
 
         const key = `watch:${normalized}`;
         const current = this.items.get(key);
         if (current?.kind === 'image' && (status === 'normal' || status === 'refreshing')) {
+            const changed = current.watchStatus !== status || current.watchError !== error;
             this.items.set(key, {
                 ...current,
                 watchStatus: status,
                 watchError: error
             });
-            return;
+            return changed;
         }
 
         const statusItem: WatchStatusVisualization = {
@@ -62,7 +108,10 @@ export class VisualizationStore {
             watchStatus: status === 'normal' ? 'invalid' : status,
             watchError: error
         };
+        const changed = !current || current.kind !== statusItem.kind ||
+            current.watchStatus !== statusItem.watchStatus || current.watchError !== statusItem.watchError;
         this.items.set(key, statusItem);
+        return changed;
     }
 
     public removeById(id: string): void {
@@ -104,10 +153,15 @@ export class VisualizationStore {
         this.items.clear();
     }
 
-    public clearDebugItems(): void {
+    public clearDebugItems(): boolean {
+        let changed = false;
         for (const [key, item] of this.items) {
-            if (item.source !== 'file') { this.items.delete(key); }
+            if (item.source !== 'file') {
+                this.items.delete(key);
+                changed = true;
+            }
         }
+        return changed;
     }
 
     public getWatchExpressions(): string[] {
@@ -120,6 +174,38 @@ export class VisualizationStore {
 
     private keyFor(source: VisualizationSource, name: string, id: string): string {
         return source === 'file' ? `file:${id}` : `${source}:${name}`;
+    }
+
+    private sameVisibleContent(current: VisualizationItem, incoming: VisualizationItem): boolean {
+        if (current.kind !== incoming.kind || current.name !== incoming.name ||
+            current.source !== incoming.source || current.typeInfo !== incoming.typeInfo ||
+            current.watchStatus !== incoming.watchStatus || current.watchError !== incoming.watchError) {
+            return false;
+        }
+        if (!isImageVisualization(current) || !isImageVisualization(incoming)) {
+            return JSON.stringify(current) === JSON.stringify(incoming);
+        }
+        return current.width === incoming.width && current.height === incoming.height &&
+            current.channels === incoming.channels && current.dtype === incoming.dtype &&
+            current.channelOrder === incoming.channelOrder &&
+            current.contentFingerprint === incoming.contentFingerprint;
+    }
+
+    private retainStableDebugItem(current: VisualizationItem, incoming: VisualizationItem): VisualizationItem {
+        if (!isImageVisualization(current) || !isImageVisualization(incoming)) {
+            return { ...incoming, id: current.id };
+        }
+        if (this.sameVisibleContent(current, incoming) && current.encoding === 'base64' &&
+            incoming.encoding === 'dap' && !incoming.base64Data) {
+            return {
+                ...incoming,
+                id: current.id,
+                encoding: current.encoding,
+                base64Data: current.base64Data,
+                dataSource: incoming.dataSource
+            };
+        }
+        return { ...incoming, id: current.id };
     }
 
     private watchIdFor(expression: string): string {

@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import {
     isDebugSessionStopped,
+    getDebugSessionStopSequence,
     pauseDebugSession,
     startDebugSession,
     stopDebugSession,
@@ -63,15 +64,17 @@ export function activate(context: vscode.ExtensionContext) {
                 autoOpen && !autoOpenedSessions.has(session.id)) {
                 autoOpenedSessions.add(session.id);
                 ImageWatchPanel.createOrShow();
-                await ImageWatchPanel.currentPanel?.addFromDebug();
             }
 
             // Stack-item changes are also emitted while the debugger is running
             // or when the active item is cleared. Only refresh a concrete paused
             // frame; the panel coalesces repeated step events while a DAP read
             // is already in progress.
-            if (isActiveFrame && isDebugSessionStopped(session.id) && ImageWatchPanel.currentPanel?.hasWatchItems()) {
-                await ImageWatchPanel.currentPanel.refreshWatchList();
+            if (isActiveFrame && isDebugSessionStopped(session.id)) {
+                await ImageWatchPanel.currentPanel?.syncDebugSession(
+                    session,
+                    getDebugSessionStopSequence(session.id)
+                );
             }
         })
     );
@@ -80,6 +83,7 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.debug.onDidTerminateDebugSession((session) => {
             autoOpenedSessions.delete(session.id);
             stopDebugSession(session.id);
+            ImageWatchPanel.currentPanel?.onDebugStop(session.id);
         })
     );
 }
@@ -93,7 +97,7 @@ class ImageWatchDebugAdapterTrackerFactory implements vscode.DebugAdapterTracker
             },
             onWillStopSession() {
                 stopDebugSession(session.id);
-                ImageWatchPanel.currentPanel?.onDebugStop();
+                ImageWatchPanel.currentPanel?.onDebugStop(session.id);
             }
         };
     }

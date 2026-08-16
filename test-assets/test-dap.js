@@ -5,6 +5,7 @@ const { readMemoryBytes } = require('../out/debug/memory');
 const { readDapImageRegion } = require('../out/debug/imageRegion');
 const {
     isDebugSessionStopped,
+    getDebugSessionStopSequence,
     pauseDebugSession,
     startDebugSession,
     stopDebugSession,
@@ -95,8 +96,11 @@ addTest('tracks stopped and running debugger events', async () => {
     startDebugSession(sessionId);
     updateDebugSessionState(sessionId, { type: 'event', event: 'stopped' });
     assert(isDebugSessionStopped(sessionId), 'stopped event should allow DAP inspection');
+    assertEqual(getDebugSessionStopSequence(sessionId), 1, 'first stopped sequence');
     updateDebugSessionState(sessionId, { type: 'event', event: 'continued' });
     assert(!isDebugSessionStopped(sessionId), 'continued event should block DAP inspection');
+    updateDebugSessionState(sessionId, { type: 'event', event: 'stopped' });
+    assertEqual(getDebugSessionStopSequence(sessionId), 2, 'each execution cycle should get a new stop sequence');
     stopDebugSession(sessionId);
     assert(!isDebugSessionStopped(sessionId), 'terminated sessions must not retain a stopped state');
 });
@@ -130,10 +134,33 @@ addTest('reads normalized pixels through chunked memory references', async () =>
 
     assert(item);
     assertEqual(Buffer.from(item.base64Data, 'base64').compare(raw), 0);
-    assertEqual(dap.readCalls.length, 1);
+    assertEqual(dap.readCalls.length, 2, 'fingerprint and changed payload reads');
     assertEqual(dap.readCalls[0].memoryReference, 'python-buffer');
     assert(!dap.evaluateCalls.some(expression => expression.includes("__import__('base64')")),
         'memory path should not evaluate a Base64 payload');
+});
+
+addTest('skips complete Python payload reads when the sampled fingerprint is unchanged', async () => {
+    const raw = Buffer.from([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    const firstDap = makeDap(raw, true);
+    const first = await new NumpyExtractor().extract(
+        { expression: 'frame', type: 'numpy.ndarray' },
+        makeContext(firstDap)
+    );
+    assert(first && first.contentFingerprint);
+
+    const secondDap = makeDap(raw, true);
+    const context = makeContext(secondDap);
+    context.previousContentFingerprint = () => first.contentFingerprint;
+    const second = await new NumpyExtractor().extract(
+        { expression: 'frame', type: 'numpy.ndarray' },
+        context
+    );
+
+    assert(second);
+    assertEqual(second.encoding, 'dap');
+    assertEqual(second.base64Data, undefined);
+    assertEqual(secondDap.readCalls.length, 1, 'only the sampled fingerprint should be read');
 });
 
 addTest('falls back to Base64 when the adapter has no memory reference', async () => {
@@ -205,9 +232,9 @@ addTest('keeps 16000x16000 NumPy arrays lazy', async () => {
     assert(item.dataSource && item.dataSource.expression.includes('huge_frame'));
     assertEqual(item.dataSource.byteLength, 16000 * 16000 * 3 * 2);
     assertEqual(readCalls.length, 1);
-    assertEqual(readCalls[0].count, 6, 'probe should read one RGB uint16 pixel');
-    assert(!evaluateCalls.some(expression => expression.includes('[0:16000')),
-        'extraction must not request the full image');
+    assertEqual(readCalls[0].count, 16 * 8 * 3 * 2, 'fingerprint should remain bounded');
+    assert(evaluateCalls.some(expression => expression.includes('[0:16000:2000,0:16000:1000,:]')),
+        'fingerprint extraction must sample the image with bounded strides');
 });
 
 addTest('reads only the requested strided image region', async () => {
@@ -277,8 +304,8 @@ addTest('keeps C++ Mat scans lazy and never expands the data pointer', async () 
     assertEqual(item.encoding, 'dap');
     assertEqual(item.dataSource.memoryReference, 'mat-data');
     assertEqual(variableCalls.length, 1, 'data pointer must not trigger a variables request');
-    assertEqual(readCalls.length, 1, 'scan should read one pixel as a probe');
-    assertEqual(readCalls[0].count, 3);
+    assertEqual(readCalls.length, 8, 'scan should read only sampled rows');
+    assertEqual(readCalls[0].count, 5763, 'sampled row span should remain bounded');
 });
 
 addTest('reads cv::Mat row stride from MatStep.buf instead of its pointer summary', async () => {

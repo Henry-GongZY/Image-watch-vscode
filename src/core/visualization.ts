@@ -55,6 +55,7 @@ export interface ImageVisualization extends VisualizationBase {
     base64Data?: string;
     dataSource?: DapImageDataSource;
     rawSource?: FileImageDataSource;
+    contentFingerprint?: string;
     isFile: boolean;
     mimeType?: string;
 }
