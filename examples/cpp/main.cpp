@@ -1,5 +1,7 @@
 #include <cstdint>
 #include <iostream>
+#include <string_view>
+#include <vector>
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -22,20 +24,38 @@ cv::Mat createBgrGradient(int width, int height) {
     return image;
 }
 
-int main() {
+struct DebugFrame {
+    cv::Mat image;
+    cv::Mat mask;
+};
+
+struct DebugPipeline {
+    DebugFrame current;
+    std::vector<DebugFrame> history;
+};
+
+int main(int argc, char** argv) {
+    bool pause = true;
+    for (int index = 1; index < argc; ++index) {
+        if (std::string_view(argv[index]) == "--no-break") { pause = false; }
+    }
+
     cv::Mat bgr_image = createBgrGradient(640, 480);
 
     cv::Mat gray_image;
     cv::cvtColor(bgr_image, gray_image, cv::COLOR_BGR2GRAY);
+
+    cv::Mat mask_image;
+    cv::threshold(gray_image, mask_image, 128, 255, cv::THRESH_BINARY);
+
+    cv::Mat gray_image_copy = gray_image.clone();
+    gray_image.release();
 
     cv::Mat bgra_image;
     cv::cvtColor(bgr_image, bgra_image, cv::COLOR_BGR2BGRA);
     bgra_image.forEach<cv::Vec4b>([](cv::Vec4b& pixel, const int*) {
         pixel[3] = 192;
     });
-
-    cv::Mat mask_image;
-    cv::threshold(gray_image, mask_image, 128, 255, cv::THRESH_BINARY);
 
     cv::Mat roi_image = bgr_image(cv::Rect(37, 29, 320, 240));
     cv::Mat contiguous_roi_image = roi_image.clone();
@@ -54,14 +74,23 @@ int main() {
         }
     }
 
-    std::cout << "Image Watch C++ sample is ready; pausing in main.\n";
-#if defined(_MSC_VER)
-    __debugbreak();
-#else
-    __builtin_trap();
-#endif
+    DebugPipeline debug_pipeline;
+    debug_pipeline.current = {bgr_image, mask_image};
+    debug_pipeline.history.push_back({contiguous_roi_image, gray_image_copy});
+    debug_pipeline.history.push_back({flipped_image, bgra_image});
 
-    return bgr_image.empty() || gray_image.empty() || bgra_image.empty() || mask_image.empty() ||
+    std::cout << "Image Watch C++ sample is ready; pausing in main.\n";
+    if (pause) {
+#if defined(_MSC_VER)
+        __debugbreak();
+#else
+        __builtin_trap();
+#endif
+    }
+
+    return bgr_image.empty() || !gray_image.empty() || gray_image_copy.empty() ||
+        bgra_image.empty() || mask_image.empty() ||
         roi_image.empty() || contiguous_roi_image.empty() || flipped_image.empty() ||
-        large_bgr_image.empty() || unsupported_uint16_image.empty();
+        large_bgr_image.empty() || unsupported_uint16_image.empty() ||
+        debug_pipeline.current.image.empty() || debug_pipeline.history[0].image.empty();
 }

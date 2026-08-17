@@ -168,6 +168,10 @@ export class ImageWatchPanel {
         await this.syncDebugSession(session, 0, true);
     }
 
+    public async addWatchExpression(expression: string): Promise<void> {
+        await this.addToWatchList(expression);
+    }
+
     public async refreshWatchList(): Promise<void> {
         if (this.debugOperationActive) {
             this.pendingWatchRefresh = true;

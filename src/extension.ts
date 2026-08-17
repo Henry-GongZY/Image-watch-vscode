@@ -7,6 +7,7 @@ import {
     stopDebugSession,
     updateDebugSessionState
 } from './debug/sessionState';
+import { parseDebugVariableSelection } from './debug/debugVariableContext';
 import { ImageWatchPanel } from './imageWatchPanel';
 
 export function activate(context: vscode.ExtensionContext) {
@@ -37,7 +38,32 @@ export function activate(context: vscode.ExtensionContext) {
         await ImageWatchPanel.currentPanel?.refreshWatchList();
     });
 
-    context.subscriptions.push(openPanelCommand, clearImagesCommand, addToWatchCommand, refreshCommand);
+    const visualizeDebugVariableCommand = vscode.commands.registerCommand(
+        'image-watch-vscode.visualizeDebugVariable',
+        async (menuContext: unknown) => {
+            const selection = parseDebugVariableSelection(menuContext);
+            if (!selection) {
+                vscode.window.showWarningMessage('Image Watch could not resolve this debug variable expression.');
+                return;
+            }
+            const session = vscode.debug.activeDebugSession;
+            if (!session || session.id !== selection.sessionId || !isDebugSessionStopped(session.id)) {
+                vscode.window.showInformationMessage('Pause the matching debug session before visualizing this variable.');
+                return;
+            }
+
+            ImageWatchPanel.createOrShow();
+            await ImageWatchPanel.currentPanel?.addWatchExpression(selection.expression);
+        }
+    );
+
+    context.subscriptions.push(
+        openPanelCommand,
+        clearImagesCommand,
+        addToWatchCommand,
+        refreshCommand,
+        visualizeDebugVariableCommand
+    );
 
     context.subscriptions.push(
         vscode.debug.registerDebugAdapterTrackerFactory('*', new ImageWatchDebugAdapterTrackerFactory())

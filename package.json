@@ -58,6 +58,12 @@
         "command": "image-watch-vscode.refresh",
         "title": "Image Watch: Refresh Watch List",
         "category": "Image Watch"
+      },
+      {
+        "command": "image-watch-vscode.visualizeDebugVariable",
+        "title": "Visualize with Image Watch",
+        "category": "Image Watch",
+        "icon": "$(zoom-in)"
       }
     ],
     "keybindings": [
@@ -75,6 +81,13 @@
       }
     ],
     "menus": {
+      "debug/variables/context": [
+        {
+          "command": "image-watch-vscode.visualizeDebugVariable",
+          "when": "debugState == stopped && variableEvaluateNamePresent && ((debugType =~ /cpp|gdb|lldb/i && variableType =~ /cv::Mat/i) || (debugType =~ /python|debugpy/i && variableType =~ /ndarray|numpy|tensor|torch|PIL|Image\\.Image/i))",
+          "group": "inline@10"
+        }
+      ],
       "debug/toolBar": [
         {
           "command": "image-watch-vscode.addToWatch",
@@ -93,7 +106,8 @@
         { "command": "image-watch-vscode.openPanel" },
         { "command": "image-watch-vscode.clearImages" },
         { "command": "image-watch-vscode.addToWatch" },
-        { "command": "image-watch-vscode.refresh" }
+        { "command": "image-watch-vscode.refresh" },
+        { "command": "image-watch-vscode.visualizeDebugVariable", "when": "false" }
       ]
     },
     "configuration": {

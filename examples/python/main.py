@@ -3,8 +3,21 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 
 import numpy as np
+
+
+@dataclass
+class DebugFrame:
+    image: np.ndarray
+    mask: np.ndarray
+
+
+@dataclass
+class DebugPipeline:
+    current: DebugFrame
+    history: list[DebugFrame]
 
 
 def create_bgr_gradient(width: int = 320, height: int = 240) -> np.ndarray:
@@ -60,6 +73,19 @@ def debug_image_cases(pause: bool = True) -> dict[str, object]:
     except ImportError:
         pass
 
+    debug_pipeline = DebugPipeline(
+        current=DebugFrame(image=bgr_image, mask=gray_image),
+        history=[
+            DebugFrame(image=rgb_image, mask=gray_hwc_image),
+            DebugFrame(image=non_contiguous_image, mask=uint16_depth),
+        ],
+    )
+    debug_image_registry = {
+        "primary": debug_pipeline.current,
+        "variants": debug_pipeline.history,
+        "batch": {"image": nhwc_batch_image},
+    }
+
     cases = {
         name: value
         for name, value in locals().copy().items()
@@ -67,7 +93,9 @@ def debug_image_cases(pause: bool = True) -> dict[str, object]:
     }
 
     if pause:
-        breakpoint()  # Scan this stack frame from Image Watch.
+        # Expand debug_pipeline or debug_image_registry in VARIABLES, then use
+        # the inline Image Watch magnifier on a nested image value.
+        breakpoint()
 
     return cases
 

@@ -6,6 +6,7 @@ Inspect image-like values while a debugger is paused. The extension currently su
 
 - Scan supported variables in the active stack frame
 - Add persistent watch expressions
+- Expand nested values in VS Code's VARIABLES view and click the inline magnifier on a supported image value
 - Load DNG and other camera RAW formats (`CR2`, `CR3`, `NEF`, `ARW`, `RAF`, and more)
 - Switch loaded DNG files between LibRaw-rendered `sRGB` and the original camera-space `RAW` data
 - Open from the debug toolbar or with `Ctrl+Shift+I`
@@ -27,7 +28,7 @@ Press `F5` in VS Code to start an Extension Development Host.
 
 ## Debug Samples
 
-Use the `Image Watch: Python sample` launch configuration to inspect deterministic NumPy arrays, optional Pillow/PyTorch values, non-contiguous layouts, and virtual `16000 x 16000` arrays from [main.py](examples/python/main.py). The sample pauses after all values are initialized. Run `python examples/python/main.py --no-break` for a non-interactive smoke test.
+Use the `Image Watch: Python sample` launch configuration to inspect deterministic NumPy arrays, optional Pillow/PyTorch values, non-contiguous layouts, virtual `16000 x 16000` arrays, and nested values under `debug_pipeline` and `debug_image_registry` from [main.py](examples/python/main.py). The sample pauses after all values are initialized. Run `python examples/python/main.py --no-break` for a non-interactive smoke test.
 
 The [C++ OpenCV sample](examples/cpp/README.md) covers continuous and strided `cv::Mat` values with one, three, and four channels. On Windows, the included task uses the MSVC CMake generator and the OpenCV package at `C:\opencv`; update `OpenCV_DIR` in `.vscode/tasks.json` when OpenCV is installed elsewhere. Start it with the `Image Watch: C++ sample (MSVC)` launch configuration.
 

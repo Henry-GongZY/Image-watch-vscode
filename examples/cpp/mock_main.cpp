@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -65,7 +66,22 @@ cv::Mat createBgrGradient(int width, int height) {
     return image;
 }
 
-int main() {
+struct DebugFrame {
+    cv::Mat image;
+    cv::Mat mask;
+};
+
+struct DebugPipeline {
+    DebugFrame current;
+    std::vector<DebugFrame> history;
+};
+
+int main(int argc, char** argv) {
+    bool pause = true;
+    for (int index = 1; index < argc; ++index) {
+        if (std::string_view(argv[index]) == "--no-break") { pause = false; }
+    }
+
     cv::Mat bgr_image = createBgrGradient(640, 480);
     cv::Mat gray_image(480, 640, 1);
     cv::Mat bgra_image(480, 640, 4);
@@ -91,13 +107,21 @@ int main() {
     cv::Mat contiguous_roi_image = createBgrGradient(320, 240);
     cv::Mat large_bgr_image = createBgrGradient(2048, 2048);
 
+    DebugPipeline debug_pipeline;
+    debug_pipeline.current = {bgr_image, mask_image};
+    debug_pipeline.history.push_back({contiguous_roi_image, gray_image});
+    debug_pipeline.history.push_back({bgra_image, mask_image});
+
     std::cout << "Image Watch C++ fixture is ready; pausing in main.\n";
+    if (pause) {
 #if defined(_MSC_VER)
-    __debugbreak();
+        __debugbreak();
 #else
-    __builtin_trap();
+        __builtin_trap();
 #endif
+    }
 
     return bgr_image.empty() || gray_image.empty() || bgra_image.empty() || mask_image.empty() ||
-        roi_image.empty() || contiguous_roi_image.empty() || large_bgr_image.empty();
+        roi_image.empty() || contiguous_roi_image.empty() || large_bgr_image.empty() ||
+        debug_pipeline.current.image.empty() || debug_pipeline.history[0].image.empty();
 }

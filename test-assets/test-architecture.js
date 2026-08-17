@@ -3,6 +3,8 @@ const { VisualizationStore } = require('../out/core/visualizationStore');
 const { FileLoaderRegistry, normalizeExtension } = require('../out/files/fileLoaderRegistry');
 const { disposeDecoder, validateImageData, validateRawImageData } = require('../out/files/libRawLoader');
 const { FileImageDataStore } = require('../out/files/fileImageDataStore');
+const { parseDebugVariableSelection } = require('../out/debug/debugVariableContext');
+const manifest = require('../package.json');
 
 let passed = 0;
 let failed = 0;
@@ -64,6 +66,45 @@ test('accepts 16000x16000 lazy-preview dimensions', () => {
 });
 
 console.log('\n[Architecture] visualization store');
+
+test('preserves nested evaluateName expressions selected from the debug variables tree', () => {
+    const selected = parseDebugVariableSelection({
+        sessionId: 'cpp-session',
+        variable: {
+            name: 'image',
+            type: 'cv::Mat',
+            evaluateName: 'pipeline.frames[0].image'
+        }
+    });
+    assert(selected);
+    assertEqual(selected.sessionId, 'cpp-session');
+    assertEqual(selected.expression, 'pipeline.frames[0].image');
+    assertEqual(selected.type, 'cv::Mat');
+});
+
+test('rejects debug variables without a debugger-provided evaluateName', () => {
+    assertEqual(parseDebugVariableSelection({
+        sessionId: 'python-session',
+        variable: { name: 'image', type: 'numpy.ndarray' }
+    }), null);
+});
+
+test('contributes an inline zoom action for supported debug variables', () => {
+    const command = manifest.contributes.commands.find(
+        item => item.command === 'image-watch-vscode.visualizeDebugVariable'
+    );
+    const menu = manifest.contributes.menus['debug/variables/context'].find(
+        item => item.command === 'image-watch-vscode.visualizeDebugVariable'
+    );
+    assert(command);
+    assertEqual(command.icon, '$(zoom-in)');
+    assert(menu);
+    assert(menu.group.startsWith('inline'));
+    assert(menu.when.includes('debugState == stopped'));
+    assert(menu.when.includes('variableEvaluateNamePresent'));
+    assert(menu.when.includes('cv::Mat'));
+    assert(menu.when.includes('ndarray'));
+});
 
 function image(id, name, source) {
     return {
