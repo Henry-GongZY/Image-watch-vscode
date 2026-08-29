@@ -2,6 +2,7 @@ export interface DapVariable {
     name: string;
     value?: string;
     type?: string;
+    evaluateName?: string;
     variablesReference: number;
     memoryReference?: string;
 }

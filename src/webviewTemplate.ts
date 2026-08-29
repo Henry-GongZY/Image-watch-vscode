@@ -459,7 +459,8 @@ const viewportRenderer = createViewportRenderer({
   onZoom: scale => { zoomLbl.textContent = scale.toFixed(2) + 'x'; },
   onViewChange: view => {
     if (linkViewEnabled) saveViewStateForSize(view.width, view.height, view);
-  }
+  },
+  onDataChange: () => updateHistogram()
 });
 
 // ���� Message bus ������������������������������������������������������������������������������������������������������������������������
@@ -861,12 +862,12 @@ function renderPreview(imgData) {
     pixelBar.style.display = 'block';
     pixelBar.textContent = '';
     pixelOverlayCv.style.display = 'none';
-    histPanel.style.display = 'none';
-    histogramView = null;
+    viewportRenderer.setHeatmap(displayImage.channels === 1 && heatmapEnabled);
     pv.loaded = false;
     const key = resolutionKeyFromSize(displayImage.width, displayImage.height);
     const initialView = linkViewEnabled && key ? viewStateByResolution[key] : null;
     viewportRenderer.setImage(displayImage, initialView);
+    updateHistogram();
     return;
   }
   previewEmpty.style.display = 'none';
@@ -1349,7 +1350,12 @@ ctxHeatmap.addEventListener('click', () => {
   heatmapEnabled = !heatmapEnabled;
   ctxHeatmap.classList.toggle('checked', heatmapEnabled);
   const img = images.find(i => i.id === selectedId);
-  if (img) renderPreview(img);
+  if (img && currentViewportImage()) {
+    viewportRenderer.setHeatmap(heatmapEnabled);
+    updateHistogram();
+  } else if (img) {
+    renderPreview(img);
+  }
   hideContextMenu();
 });
 window.addEventListener('click', () => hideContextMenu());
@@ -1394,15 +1400,20 @@ document.getElementById('btnClear').addEventListener('click',   () => vscode.pos
 function updateHistogram() {
   const img = images.find(i => i.id === selectedId);
   const singleCh = img && !img.isFile && img.channels === 1;
-  if (!histogramEnabled || !pv.loaded || !singleCh) {
+  if (!histogramEnabled || !singleCh) {
     histPanel.style.display = 'none';
     histogramView = null;
     return;
   }
-  const d = decoded.get(img.id);
-  if (!d) { histPanel.style.display = 'none'; histogramView = null; return; }
 
   let bins = histCache.get(img.id);
+  const viewportImage = currentViewportImage();
+  if (!bins && viewportImage) {
+    bins = viewportRenderer.getHistogramBins();
+    if (bins) histCache.set(img.id, bins);
+  }
+  const d = decoded.get(img.id);
+  if (!bins && !d) { histPanel.style.display = 'none'; histogramView = null; return; }
   if (!bins) {
     bins = new Uint32Array(256);
     const raw = getRawData(img);

@@ -64,6 +64,12 @@
         "title": "Visualize with Image Watch",
         "category": "Image Watch",
         "icon": "$(zoom-in)"
+      },
+      {
+        "command": "image-watch-vscode.refreshDebugVariables",
+        "title": "Refresh Image Watch Debug Variables",
+        "category": "Image Watch",
+        "icon": "$(refresh)"
       }
     ],
     "keybindings": [
@@ -84,7 +90,7 @@
       "debug/variables/context": [
         {
           "command": "image-watch-vscode.visualizeDebugVariable",
-          "when": "debugState == stopped && variableEvaluateNamePresent && ((debugType =~ /cpp|gdb|lldb/i && variableType =~ /cv::Mat/i) || (debugType =~ /python|debugpy/i && variableType =~ /ndarray|numpy|tensor|torch|PIL|Image\\.Image/i))",
+          "when": "debugState == stopped && ((debugType =~ /cpp|gdb|lldb/i && variableType =~ /cv::Mat/i) || (debugType =~ /python|debugpy/i && variableType =~ /ndarray|numpy|tensor|torch|PIL|Image\\.Image/i))",
           "group": "inline@10"
         }
       ],
@@ -93,6 +99,13 @@
           "command": "image-watch-vscode.addToWatch",
           "when": "debugState == stopped",
           "group": "navigation@50"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "image-watch-vscode.refreshDebugVariables",
+          "when": "view == image-watch-vscode.debugVariables",
+          "group": "navigation@1"
         }
       ],
       "editor/context": [
@@ -107,7 +120,18 @@
         { "command": "image-watch-vscode.clearImages" },
         { "command": "image-watch-vscode.addToWatch" },
         { "command": "image-watch-vscode.refresh" },
-        { "command": "image-watch-vscode.visualizeDebugVariable", "when": "false" }
+        { "command": "image-watch-vscode.visualizeDebugVariable", "when": "false" },
+        { "command": "image-watch-vscode.refreshDebugVariables", "when": "inDebugMode" }
+      ]
+    },
+    "views": {
+      "debug": [
+        {
+          "id": "image-watch-vscode.debugVariables",
+          "name": "Image Watch Variables",
+          "when": "inDebugMode",
+          "icon": "$(eye)"
+        }
       ]
     },
     "configuration": {

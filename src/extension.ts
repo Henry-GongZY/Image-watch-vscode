@@ -8,10 +8,16 @@ import {
     updateDebugSessionState
 } from './debug/sessionState';
 import { parseDebugVariableSelection } from './debug/debugVariableContext';
+import { DebugVariablesView } from './debug/debugVariablesView';
 import { ImageWatchPanel } from './imageWatchPanel';
 
 export function activate(context: vscode.ExtensionContext) {
     const autoOpenedSessions = new Set<string>();
+    const debugVariablesView = new DebugVariablesView();
+    context.subscriptions.push(
+        debugVariablesView,
+        vscode.window.registerTreeDataProvider('image-watch-vscode.debugVariables', debugVariablesView)
+    );
     const activeSession = vscode.debug.activeDebugSession;
     const activeStackItem = vscode.debug.activeStackItem;
     if (activeSession) {
@@ -38,6 +44,13 @@ export function activate(context: vscode.ExtensionContext) {
         await ImageWatchPanel.currentPanel?.refreshWatchList();
     });
 
+    const refreshDebugVariablesCommand = vscode.commands.registerCommand(
+        'image-watch-vscode.refreshDebugVariables',
+        async () => {
+            await debugVariablesView.refresh();
+        }
+    );
+
     const visualizeDebugVariableCommand = vscode.commands.registerCommand(
         'image-watch-vscode.visualizeDebugVariable',
         async (menuContext: unknown) => {
@@ -62,6 +75,7 @@ export function activate(context: vscode.ExtensionContext) {
         clearImagesCommand,
         addToWatchCommand,
         refreshCommand,
+        refreshDebugVariablesCommand,
         visualizeDebugVariableCommand
     );
 
@@ -97,6 +111,7 @@ export function activate(context: vscode.ExtensionContext) {
             // frame; the panel coalesces repeated step events while a DAP read
             // is already in progress.
             if (isActiveFrame && isDebugSessionStopped(session.id)) {
+                await debugVariablesView.refresh(session);
                 await ImageWatchPanel.currentPanel?.syncDebugSession(
                     session,
                     getDebugSessionStopSequence(session.id)
@@ -110,6 +125,7 @@ export function activate(context: vscode.ExtensionContext) {
             autoOpenedSessions.delete(session.id);
             stopDebugSession(session.id);
             ImageWatchPanel.currentPanel?.onDebugStop(session.id);
+            void debugVariablesView.refresh(vscode.debug.activeDebugSession);
         })
     );
 }

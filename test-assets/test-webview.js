@@ -11,3 +11,10 @@ if (scriptStart < '<script>'.length || scriptEnd <= scriptStart) {
 new Function(html.slice(scriptStart, scriptEnd));
 console.log('\n[Webview] generated script syntax');
 console.log('  PASS: generated Webview script parses successfully');
+
+if (!html.includes('viewportRenderer.setHeatmap') ||
+    !html.includes('viewportRenderer.getHistogramBins') ||
+    !html.includes('state.histogramBins = histogramFromPacked')) {
+    throw new Error('Viewport grayscale visualization hooks are missing.');
+}
+console.log('  PASS: grayscale heatmap and histogram are wired to the lazy viewport renderer');

@@ -82,10 +82,34 @@ test('preserves nested evaluateName expressions selected from the debug variable
     assertEqual(selected.type, 'cv::Mat');
 });
 
-test('rejects debug variables without a debugger-provided evaluateName', () => {
+test('falls back to a top-level debug variable name when evaluateName is absent', () => {
+    const selected = parseDebugVariableSelection({
+        sessionId: 'cpp-session',
+        container: { name: 'Locals', variablesReference: 1 },
+        variable: { name: 'bgr_image', type: 'cv::Mat' }
+    });
+    assert(selected);
+    assertEqual(selected.expression, 'bgr_image');
+});
+
+test('reconstructs a nested member when the parent has evaluateName', () => {
+    const selected = parseDebugVariableSelection({
+        sessionId: 'cpp-session',
+        container: {
+            name: 'pipeline',
+            type: 'DebugPipeline',
+            evaluateName: 'pipeline'
+        },
+        variable: { name: 'image', type: 'cv::Mat' }
+    });
+    assert(selected);
+    assertEqual(selected.expression, 'pipeline.image');
+});
+
+test('rejects unsupported debug variables without a debugger-provided evaluateName', () => {
     assertEqual(parseDebugVariableSelection({
         sessionId: 'python-session',
-        variable: { name: 'image', type: 'numpy.ndarray' }
+        variable: { name: 'value', type: 'int' }
     }), null);
 });
 
@@ -101,9 +125,26 @@ test('contributes an inline zoom action for supported debug variables', () => {
     assert(menu);
     assert(menu.group.startsWith('inline'));
     assert(menu.when.includes('debugState == stopped'));
-    assert(menu.when.includes('variableEvaluateNamePresent'));
+    assert(!menu.when.includes('variableEvaluateNamePresent'));
     assert(menu.when.includes('cv::Mat'));
     assert(menu.when.includes('ndarray'));
+});
+
+test('contributes a persistent Image Watch debug variables view', () => {
+    const view = manifest.contributes.views.debug.find(
+        item => item.id === 'image-watch-vscode.debugVariables'
+    );
+    const refresh = manifest.contributes.commands.find(
+        item => item.command === 'image-watch-vscode.refreshDebugVariables'
+    );
+    const viewMenu = manifest.contributes.menus['view/title'].find(
+        item => item.command === 'image-watch-vscode.refreshDebugVariables'
+    );
+    assert(view);
+    assertEqual(view.name, 'Image Watch Variables');
+    assert(refresh);
+    assert(viewMenu);
+    assertEqual(viewMenu.when, 'view == image-watch-vscode.debugVariables');
 });
 
 function image(id, name, source) {

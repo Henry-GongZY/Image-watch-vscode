@@ -1,0 +1,143 @@
+import * as vscode from 'vscode';
+import { DapClient } from './dapClient';
+import { isDebugSessionStopped } from './sessionState';
+import { DapScope, DapVariable } from './types';
+
+const SUPPORTED_IMAGE_TYPE = /cv::Mat|ndarray|numpy|tensor|torch|PIL|Image\.Image/i;
+const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const MAX_CHILDREN = 256;
+
+interface DebugVariableNode {
+    sessionId: string;
+    variable: DapVariable;
+    expression: string;
+    container?: DapVariable | DapScope;
+    scopeName?: string;
+}
+
+/**
+ * A compact, persistent alternative to the native debug variable action bar.
+ * VS Code hides the native action bar when a row is not hovered, while TreeItem
+ * icons remain visible for every row.
+ */
+export class DebugVariablesView implements vscode.TreeDataProvider<DebugVariableNode> {
+    private readonly changeEmitter = new vscode.EventEmitter<DebugVariableNode | undefined | null | void>();
+    private readonly roots: DebugVariableNode[] = [];
+    private currentSession?: vscode.DebugSession;
+    private refreshGeneration = 0;
+
+    public readonly onDidChangeTreeData = this.changeEmitter.event;
+
+    public dispose(): void {
+        this.changeEmitter.dispose();
+    }
+
+    public async refresh(session = vscode.debug.activeDebugSession): Promise<void> {
+        const generation = ++this.refreshGeneration;
+        this.currentSession = session;
+        this.roots.length = 0;
+        this.changeEmitter.fire(undefined);
+
+        if (!session || !isDebugSessionStopped(session.id)) { return; }
+
+        try {
+            const dap = new DapClient(session);
+            const frameId = await dap.getActiveFrameId();
+            if (frameId === null || generation !== this.refreshGeneration ||
+                !isDebugSessionStopped(session.id)) { return; }
+
+            const scopes = await dap.getScopes(frameId);
+            for (const scope of scopes) {
+                if (!scope.variablesReference || scope.expensive) { continue; }
+                const variables = await dap.getVariables(scope.variablesReference, MAX_CHILDREN);
+                for (const variable of variables) {
+                    if (generation !== this.refreshGeneration) { return; }
+                    if (this.isDisplayable(variable)) {
+                        this.roots.push({
+                            sessionId: session.id,
+                            variable,
+                            expression: this.expressionFor(variable),
+                            container: scope,
+                            scopeName: scope.name
+                        });
+                    }
+                }
+            }
+            this.changeEmitter.fire(undefined);
+        } catch {
+            // The native Variables view remains authoritative when an adapter
+            // does not support one of the optional DAP requests.
+        }
+    }
+
+    public getTreeItem(node: DebugVariableNode): vscode.TreeItem {
+        const supported = this.isSupportedImage(node.variable);
+        const item = new vscode.TreeItem(
+            node.variable.name,
+            node.variable.variablesReference && !supported
+                ? vscode.TreeItemCollapsibleState.Collapsed
+                : vscode.TreeItemCollapsibleState.None
+        );
+        item.description = node.variable.type ?? node.variable.value ?? '';
+        item.tooltip = supported
+            ? `Visualize ${node.expression} with Image Watch`
+            : `${node.scopeName ? `${node.scopeName}: ` : ''}${node.expression}`;
+        item.iconPath = new vscode.ThemeIcon(supported ? 'zoom-in' : 'symbol-namespace');
+        if (supported) {
+            item.command = {
+                command: 'image-watch-vscode.visualizeDebugVariable',
+                title: 'Visualize with Image Watch',
+                arguments: [{
+                    sessionId: node.sessionId,
+                    variable: { ...node.variable, evaluateName: node.expression },
+                    container: node.container
+                }]
+            };
+        }
+        return item;
+    }
+
+    public async getChildren(node?: DebugVariableNode): Promise<DebugVariableNode[]> {
+        if (!node) { return this.roots; }
+        if (!node.variable.variablesReference || this.isSupportedImage(node.variable)) { return []; }
+        const session = this.currentSession;
+        if (!session || session.id !== node.sessionId || !isDebugSessionStopped(session.id)) { return []; }
+
+        try {
+            const variables = await new DapClient(session).getVariables(node.variable.variablesReference, MAX_CHILDREN);
+            return variables
+                .filter(variable => this.isDisplayable(variable))
+                .map(variable => ({
+                    sessionId: node.sessionId,
+                    variable,
+                    expression: this.childExpression(node.expression, node.variable, variable),
+                    container: node.variable,
+                    scopeName: node.scopeName
+                }));
+        } catch {
+            return [];
+        }
+    }
+
+    private isDisplayable(variable: DapVariable): boolean {
+        return this.isSupportedImage(variable) ||
+            (variable.variablesReference > 0 && IDENTIFIER.test(variable.name));
+    }
+
+    private isSupportedImage(variable: DapVariable): boolean {
+        return SUPPORTED_IMAGE_TYPE.test(variable.type ?? '');
+    }
+
+    private expressionFor(variable: DapVariable): string {
+        return variable.evaluateName?.trim() || variable.name;
+    }
+
+    private childExpression(parentExpression: string, parent: DapVariable, child: DapVariable): string {
+        if (child.evaluateName?.trim()) { return child.evaluateName.trim(); }
+        if (/^\[\d+\]$/.test(child.name)) { return `${parentExpression}${child.name}`; }
+        const accessor = /\*\s*(?:const|volatile)?\s*$/.test(parent.type ?? '') ? '->' : '.';
+        return IDENTIFIER.test(child.name)
+            ? `${parentExpression}${accessor}${child.name}`
+            : `${parentExpression}[${JSON.stringify(child.name)}]`;
+    }
+}

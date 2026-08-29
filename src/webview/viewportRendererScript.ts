@@ -32,7 +32,9 @@ function createViewportRenderer(options) {
     hoverPendingKey: '',
     hoverKey: '',
     hoverX: 0,
-    hoverY: 0
+    hoverY: 0,
+    heatmap: false,
+    histogramBins: null
   };
   const TILE_SIZE = 256;
   const MAX_TILES = 64;
@@ -127,8 +129,26 @@ function createViewportRenderer(options) {
     const ctx = output.getContext('2d');
     const pixels = ctx.createImageData(width, height);
     fillRgba(pixels.data, raw, state.image.channels, state.image.channelOrder, state.image.dtype);
+    if (state.heatmap && state.image.channels === 1) {
+      for (let index = 0; index < pixels.data.length; index += 4) {
+        const lutIndex = pixels.data[index] * 3;
+        pixels.data[index] = JET[lutIndex];
+        pixels.data[index + 1] = JET[lutIndex + 1];
+        pixels.data[index + 2] = JET[lutIndex + 2];
+      }
+    }
     ctx.putImageData(pixels, 0, 0);
     return output;
+  }
+
+  function histogramFromPacked(raw, width, height) {
+    if (!state.image || state.image.channels !== 1) return null;
+    const bins = new Uint32Array(256);
+    const count = width * height;
+    for (let index = 0; index < count; index++) {
+      bins[sampleToDisplayByte(raw, index, state.image.dtype)]++;
+    }
+    return bins;
   }
 
   function requestRegion(region, callback, purpose) {
@@ -146,7 +166,9 @@ function createViewportRenderer(options) {
     requestRegion({ x: 0, y: 0, width, height, stepX: step, stepY: step }, (raw, message) => {
       state.overviewPending = false;
       state.overview = canvasFromPacked(raw, message.width, message.height);
+      state.histogramBins = histogramFromPacked(raw, message.width, message.height);
       scheduleDraw();
+      options.onDataChange?.();
     }, 'overview');
   }
 
@@ -243,6 +265,17 @@ function createViewportRenderer(options) {
       }
     }
     ctx.putImageData(pixels, 0, 0);
+    state.histogramBins = histogramFromPacked(state.raw, state.image.width, state.image.height);
+    if (state.heatmap && state.image.channels === 1) {
+      const colored = ctx.getImageData(0, 0, width, height);
+      for (let index = 0; index < colored.data.length; index += 4) {
+        const lutIndex = colored.data[index] * 3;
+        colored.data[index] = JET[lutIndex];
+        colored.data[index + 1] = JET[lutIndex + 1];
+        colored.data[index + 2] = JET[lutIndex + 2];
+      }
+      ctx.putImageData(colored, 0, 0);
+    }
     return output;
   }
 
@@ -364,11 +397,30 @@ function createViewportRenderer(options) {
     state.loaded = true;
     if (!setViewState(initialView)) fit();
     if (!state.raw) requestOverview();
+    options.onDataChange?.();
+  }
+
+  function setHeatmap(enabled) {
+    const next = !!enabled;
+    if (state.heatmap === next) return;
+    state.heatmap = next;
+    state.tiles.clear();
+    state.overview = state.raw ? makeOverviewFromRaw() : null;
+    if (!state.raw) {
+      state.overviewPending = false;
+      requestOverview();
+    }
+    scheduleDraw();
+  }
+
+  function getHistogramBins() {
+    return state.histogramBins;
   }
 
   function clear() {
     if (state.frame) cancelAnimationFrame(state.frame);
     state.frame = 0; state.image = null; state.raw = null; state.overview = null; state.loaded = false;
+    state.histogramBins = null;
     state.tiles.clear(); state.pending.clear(); state.dragging = false; state.hoverKey = '';
     state.overviewPending = false; state.hoverPendingKey = '';
     pixelBar.textContent = ''; tooltip.style.display = 'none';
@@ -464,7 +516,9 @@ function createViewportRenderer(options) {
     handlePan,
     handleMouseUp,
     handleHover,
-    handleRegionMessage
+    handleRegionMessage,
+    setHeatmap,
+    getHistogramBins
   };
 }
 
