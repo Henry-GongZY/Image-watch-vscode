@@ -169,6 +169,10 @@ export class ImageWatchPanel {
     }
 
     public async addWatchExpression(expression: string): Promise<void> {
+        // A debug-variable visualizer adds a watch item from outside the
+        // Webview. Switch tabs immediately so the newly-added item is visible
+        // while its value is being evaluated.
+        this.panel.webview.postMessage({ type: 'switchTab', tab: 'watch' });
         await this.addToWatchList(expression);
     }
 

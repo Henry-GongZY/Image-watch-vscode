@@ -14,7 +14,12 @@ console.log('  PASS: generated Webview script parses successfully');
 
 if (!html.includes('viewportRenderer.setHeatmap') ||
     !html.includes('viewportRenderer.getHistogramBins') ||
-    !html.includes('state.histogramBins = histogramFromPacked')) {
+    !html.includes('state.histogramBins = histogramFromPacked') ||
+    !html.includes("m.type === 'switchTab' && m.tab === 'watch'")) {
     throw new Error('Viewport grayscale visualization hooks are missing.');
 }
 console.log('  PASS: grayscale heatmap and histogram are wired to the lazy viewport renderer');
+if (!html.includes("switchTab('watch')")) {
+    throw new Error('Watch tab switch hook is missing.');
+}
+console.log('  PASS: external watch additions switch the Image Watch panel to Watch');

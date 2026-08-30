@@ -467,6 +467,7 @@ const viewportRenderer = createViewportRenderer({
 window.addEventListener('message', ev => {
   const m = ev.data;
   if (m.type === 'updateImages')    { applyImageUpdate(m.images); }
+  if (m.type === 'switchTab' && m.tab === 'watch') { switchTab('watch'); }
   if (m.type === 'status')          { statusTxt.textContent = m.message; }
   if (m.type === 'imageRegion' || m.type === 'imageRegionError') {
     if (!handleThumbnailMessage(m)) { viewportRenderer.handleRegionMessage(m); }
