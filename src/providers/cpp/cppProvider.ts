@@ -7,6 +7,7 @@ import { OpenCvMatExtractor } from './openCvMatExtractor';
 
 const DEBUGGER_RETURN_VALUE_NAME = /(?:\s+returned$|^<?\s*return(?:[_ ]value| value)?\s*>?\s*$)/i;
 const CPP_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const OPENCV_MAT_TYPE = /GpuMat|cv::.*Mat/i;
 
 export class CppVisualizationProvider implements DebugVisualizationProvider {
     public readonly id = 'cpp';
@@ -39,16 +40,31 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
         return results;
     }
 
-    public async extractExpression(expression: string, context: ExtractionContext): Promise<VisualizationItem | null> {
+    public async extractExpression(
+        expression: string,
+        context: ExtractionContext,
+        typeHint?: string
+    ): Promise<VisualizationItem | null> {
         try {
             const evaluated = await context.dap.evaluate(expression, context.frameId, 'watch');
             return await this.extractTarget({
                 expression,
-                type: evaluated.type,
+                // cppvsdbg can omit `type` for an object evaluation. Preserve
+                // the type supplied by the VARIABLES action so a GpuMat is not
+                // mistaken for a host cv::Mat.
+                type: evaluated.type || typeHint,
                 variablesReference: evaluated.variablesReference
             }, context);
         } catch {
-            return null;
+            return typeHint
+                ? await this.extractTarget({ expression, type: typeHint }, context)
+                : null;
+        }
+    }
+
+    public async disposeSession(sessionId: string): Promise<void> {
+        for (const extractor of this.extractors) {
+            await extractor.disposeSession?.(sessionId);
         }
     }
 
@@ -67,7 +83,7 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
         if (!this.isSourceLevelVariableName(variable.name)) { return false; }
         const name = variable.name.toLowerCase();
         const type = (variable.type ?? '').toLowerCase();
-        return type.includes('cv::mat') || type.includes('opencv') ||
+        return OPENCV_MAT_TYPE.test(variable.type ?? '') || type.includes('opencv') ||
             /^(img|image|mat|frame|mask|gray|rgb|bgr|depth)$/.test(name) ||
             /_(img|image|mat|frame)$/.test(name);
     }

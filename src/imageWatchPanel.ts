@@ -37,6 +37,7 @@ export class ImageWatchPanel {
     private pendingWatchRefresh = false;
     private pendingDebugSync?: { session: vscode.DebugSession; sequence: number };
     private readonly syncedStopSequences = new Map<string, number>();
+    private readonly watchTypeHints = new Map<string, string>();
 
     private constructor(private readonly panel: vscode.WebviewPanel) {
         this.panel.webview.html = getWebviewHtml();
@@ -47,7 +48,11 @@ export class ImageWatchPanel {
                 vscode.window.showErrorMessage(`Image Watch: ${String(error)}`);
             }
         });
-        this.panel.onDidDispose(() => { ImageWatchPanel.currentPanel = undefined; });
+        this.panel.onDidDispose(() => {
+            const session = vscode.debug.activeDebugSession;
+            if (session) { void this.visualizationService.disposeSession(session.id); }
+            ImageWatchPanel.currentPanel = undefined;
+        });
     }
 
     public static createOrShow(): void {
@@ -100,7 +105,8 @@ export class ImageWatchPanel {
                         const item = await this.visualizationService.extractExpression(
                             expression,
                             session,
-                            watchFingerprints.get(expression)
+                            watchFingerprints.get(expression),
+                            this.watchTypeHints.get(expression)
                         );
                         if (!this.isDebugSyncCurrent(session, sequence)) { return; }
                         if (item) {
@@ -144,6 +150,8 @@ export class ImageWatchPanel {
         this.syncedStopSequences.delete(sessionId);
         if (this.pendingDebugSync?.session.id === sessionId) { this.pendingDebugSync = undefined; }
         this.pendingWatchRefresh = false;
+        this.watchTypeHints.clear();
+        void this.visualizationService.disposeSession(sessionId);
         if (this.store.clearDebugItems()) { this.postItems(); }
     }
 
@@ -168,12 +176,12 @@ export class ImageWatchPanel {
         await this.syncDebugSession(session, 0, true);
     }
 
-    public async addWatchExpression(expression: string): Promise<void> {
+    public async addWatchExpression(expression: string, typeHint?: string): Promise<void> {
         // A debug-variable visualizer adds a watch item from outside the
         // Webview. Switch tabs immediately so the newly-added item is visible
         // while its value is being evaluated.
         this.panel.webview.postMessage({ type: 'switchTab', tab: 'watch' });
-        await this.addToWatchList(expression);
+        await this.addToWatchList(expression, typeHint);
     }
 
     public async refreshWatchList(): Promise<void> {
@@ -202,7 +210,12 @@ export class ImageWatchPanel {
 
                 for (const expression of expressions) {
                     try {
-                        const item = await this.visualizationService.extractExpression(expression, session);
+                        const item = await this.visualizationService.extractExpression(
+                            expression,
+                            session,
+                            undefined,
+                            this.watchTypeHints.get(expression)
+                        );
                         if (!item) {
                             this.store.setWatchStatus(
                                 expression,
@@ -337,9 +350,10 @@ export class ImageWatchPanel {
         this.panel.webview.postMessage({ type: 'imageRegionError', requestId, imageId, message });
     }
 
-    private async addToWatchList(expression: string): Promise<void> {
+    private async addToWatchList(expression: string, typeHint?: string): Promise<void> {
         const normalized = expression.trim();
         if (!normalized) { return; }
+        if (typeHint?.trim()) { this.watchTypeHints.set(normalized, typeHint.trim()); }
         this.store.addWatchExpression(normalized);
 
         const session = vscode.debug.activeDebugSession;
@@ -368,7 +382,12 @@ export class ImageWatchPanel {
         this.postStatus(`Fetching ${normalized}...`);
         await this.runDebugOperation(async () => {
             try {
-                const item = await this.visualizationService.extractExpression(normalized, session);
+                const item = await this.visualizationService.extractExpression(
+                    normalized,
+                    session,
+                    undefined,
+                    this.watchTypeHints.get(normalized)
+                );
                 if (item) {
                     this.store.upsert(item, `watch:${normalized}`);
                 } else {

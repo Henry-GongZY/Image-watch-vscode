@@ -1,6 +1,6 @@
 # Image Watch for VS Code
 
-Inspect image-like values while a debugger is paused. The extension currently supports common image files, camera RAW files through LibRaw, NumPy arrays, Pillow images, PyTorch tensors, and OpenCV `cv::Mat` values exposed by compatible C++ debug adapters.
+Inspect image-like values while a debugger is paused. The extension currently supports common image files, camera RAW files through LibRaw, NumPy arrays, Pillow images, PyTorch tensors, and OpenCV `cv::Mat`/`cv::cuda::GpuMat` values exposed by compatible C++ debug adapters.
 
 ## Features
 
@@ -30,13 +30,17 @@ Press `F5` in VS Code to start an Extension Development Host.
 
 Use the `Image Watch: Python sample` launch configuration to inspect deterministic NumPy arrays, optional Pillow/PyTorch values, non-contiguous layouts, virtual `16000 x 16000` arrays, and nested values under `debug_pipeline` and `debug_image_registry` from [main.py](examples/python/main.py). The sample pauses after all values are initialized. Run `python examples/python/main.py --no-break` for a non-interactive smoke test.
 
-The [C++ OpenCV sample](examples/cpp/README.md) covers continuous and strided `cv::Mat` values with one, three, and four channels. On Windows, the included task uses the MSVC CMake generator and the OpenCV package at `C:\opencv`; update `OpenCV_DIR` in `.vscode/tasks.json` when OpenCV is installed elsewhere. Start it with the `Image Watch: C++ sample (MSVC)` launch configuration.
+The [C++ OpenCV sample](examples/cpp/README.md) covers continuous and strided `cv::Mat` values with one, three, and four channels, plus an optional CUDA `cv::cuda::GpuMat`. On Windows, the included task uses the MSVC CMake generator and the CUDA-enabled OpenCV installation at `C:\Program Files\OpenCV`; update `OpenCV_DIR` in `.vscode/tasks.json` when OpenCV is installed elsewhere. Start it with the `Image Watch: C++ sample (MSVC)` launch configuration.
 
 ## Architecture
 
 Debugger access, container extraction, data transformation, state management, and rendering are separate layers. See [docs/architecture.md](docs/architecture.md) for the module boundaries and the process for adding new containers or runtimes.
 
-The domain protocol already reserves a point-cloud visualization type. Planned extractors include `cv::GpuMat`, Eigen, LibTorch, PCL/Open3D, and additional PyTorch tensor layouts. A Rust provider can be added later without changing the panel or existing renderers.
+The domain protocol already reserves a point-cloud visualization type. Planned extractors include Eigen, LibTorch, PCL/Open3D, and additional PyTorch tensor layouts. A Rust provider can be added later without changing the panel or existing renderers. CUDA images are staged with `GpuMat::download` into a temporary host `cv::Mat` owned by the debuggee, so the debugger's `readMemory` request never targets device memory directly.
+
+`cv::cuda::GpuMat` support depends on the C++ adapter allowing side-effecting expression evaluation while paused. Image Watch evaluates a temporary `cv::Mat`, calls `GpuMat::download`, and then reads the temporary host buffer. If `cppvsdbg` rejects any of those calls, expose a host copy in the debuggee before the breakpoint (for example, `cv::Mat gpu_host_image; gpu_image.download(gpu_host_image);`) and visualize that `cv::Mat` instead. The extension log records the rejected expression.
+
+> **Current limitation:** The `cv::cuda::GpuMat` debugging path is temporarily untested end-to-end on the target machine. Treat it as experimental until the required OpenCV/CUDA symbols and debugger-side expression evaluation have been verified.
 
 ## License
 

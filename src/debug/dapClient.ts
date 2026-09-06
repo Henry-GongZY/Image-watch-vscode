@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { isDebugSessionStopped } from './sessionState';
 import { DapEvaluateResult, DapReadMemoryResult, DapScope, DapVariable } from './types';
+import { imageWatchLog, imageWatchWarn } from './logger';
 
 export type EvaluationContext = 'watch' | 'hover' | 'repl' | 'clipboard';
 
@@ -33,7 +34,8 @@ export class DapClient {
         label: string,
         timeoutMs = DEFAULT_DAP_REQUEST_TIMEOUT_MS
     ): Promise<T> {
-        console.log(`[Image Watch] DAP ${label} -> ${command}`, JSON.stringify(args).slice(0, 500));
+        const requestStarted = Date.now();
+        imageWatchLog(`[Image Watch][DAP] ${label} -> ${command}`, args);
 
         // DAP adapters generally process one request at a time while stopped.
         // Keep the underlying request in the queue even if the UI-facing timeout
@@ -45,6 +47,10 @@ export class DapClient {
         return await previous.then(async () => {
             if (STOPPED_ONLY_COMMANDS.has(command) && !isDebugSessionStopped(this.session.id)) {
                 release();
+                imageWatchWarn(`[Image Watch][DAP] ${label} blocked: target is running`, {
+                    command,
+                    elapsedMs: Date.now() - requestStarted
+                });
                 throw new DapTargetRunningError(command);
             }
             // Defer invocation so synchronous adapter errors still enter the
@@ -56,9 +62,11 @@ export class DapClient {
                 timer = setTimeout(() => reject(new DapRequestTimeoutError(command, timeoutMs)), timeoutMs);
             });
             try {
-                return await Promise.race([request, timeout]);
+                const response = await Promise.race([request, timeout]);
+                imageWatchLog(`[Image Watch][DAP] ${label} <- ${command} (${Date.now() - requestStarted} ms)`, response);
+                return response;
             } catch (error) {
-                console.log(`[Image Watch] DAP ${label} failed`, error);
+                imageWatchWarn(`[Image Watch][DAP] ${label} failed (${Date.now() - requestStarted} ms)`, error);
                 throw error;
             } finally {
                 if (timer) { clearTimeout(timer); }
@@ -102,6 +110,18 @@ export class DapClient {
         };
         const response = await this.request<{ variables?: DapVariable[] }>('variables', args, 'variables');
         return response.variables ?? [];
+    }
+
+    public async getLoadedModules(): Promise<string[]> {
+        const response = await this.request<{
+            modules?: Array<{ name?: string; path?: string }>;
+        }>('modules', { startModule: 0, moduleCount: 1000 }, 'modules');
+        return (response.modules ?? []).map(module => {
+            if (module.name?.trim()) { return module.name.trim(); }
+            const path = module.path ?? '';
+            const separator = Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/'));
+            return separator >= 0 ? path.slice(separator + 1) : path;
+        }).filter(Boolean);
     }
 
     public async evaluate(expression: string, frameId: number, context: EvaluationContext = 'watch'): Promise<DapEvaluateResult> {

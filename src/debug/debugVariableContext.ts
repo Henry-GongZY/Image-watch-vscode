@@ -54,7 +54,7 @@ function variableExpression(
 }
 
 function isSupportedImageType(type: string): boolean {
-    return /cv::Mat|ndarray|numpy|tensor|torch|PIL|Image\.Image/i.test(type);
+    return /GpuMat|cv::.*Mat|ndarray|numpy|tensor|torch|PIL|Image\.Image/i.test(type);
 }
 
 function parentTypeIsDictionary(type: unknown): boolean {

@@ -3,7 +3,7 @@ import { DapClient } from './dapClient';
 import { isDebugSessionStopped } from './sessionState';
 import { DapScope, DapVariable } from './types';
 
-const SUPPORTED_IMAGE_TYPE = /cv::Mat|ndarray|numpy|tensor|torch|PIL|Image\.Image/i;
+const SUPPORTED_IMAGE_TYPE = /GpuMat|cv::.*Mat|ndarray|numpy|tensor|torch|PIL|Image\.Image/i;
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_CHILDREN = 256;
 

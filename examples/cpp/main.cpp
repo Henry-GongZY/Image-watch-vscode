@@ -8,6 +8,7 @@
 #endif
 
 #include <opencv2/core.hpp>
+#include <opencv2/core/cuda.hpp>
 #include <opencv2/imgproc.hpp>
 
 cv::Mat createBgrGradient(int width, int height) {
@@ -41,6 +42,20 @@ int main(int argc, char** argv) {
     }
 
     cv::Mat bgr_image = createBgrGradient(640, 480);
+
+    cv::cuda::GpuMat gpu_image;
+    cv::Mat gpu_host_image;
+    try {
+        if (cv::cuda::getCudaEnabledDeviceCount() > 0) {
+            gpu_image.upload(bgr_image);
+            // Keep a host copy available for debuggers that do not allow
+            // side-effecting expression evaluation (GpuMat::download).
+            gpu_image.download(gpu_host_image);
+        }
+    } catch (const cv::Exception&) {
+        // CUDA is optional for this sample; keep the CPU demo usable when no
+        // driver or compatible device is available.
+    }
 
     cv::Mat gray_image;
     cv::cvtColor(bgr_image, gray_image, cv::COLOR_BGR2GRAY);
@@ -90,6 +105,7 @@ int main(int argc, char** argv) {
 
     return bgr_image.empty() || !gray_image.empty() || gray_image_copy.empty() ||
         bgra_image.empty() || mask_image.empty() ||
+        (!gpu_image.empty() && gpu_host_image.empty()) ||
         roi_image.empty() || contiguous_roi_image.empty() || flipped_image.empty() ||
         large_bgr_image.empty() || unsupported_uint16_image.empty() ||
         debug_pipeline.current.image.empty() || debug_pipeline.history[0].image.empty();

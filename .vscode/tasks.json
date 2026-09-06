@@ -33,7 +33,7 @@
         "-B", "${workspaceFolder}/examples/cpp/build-msvc",
         "-G", "Visual Studio 18 2026",
         "-A", "x64",
-        "-DOpenCV_DIR=C:/opencv/build/x64/vc16/lib"
+        "-DOpenCV_DIR=C:/Program Files/OpenCV"
       ],
       "problemMatcher": []
     },

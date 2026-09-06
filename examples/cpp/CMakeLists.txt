@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 
 project(image_watch_cpp_sample LANGUAGES CXX)
 
-find_package(OpenCV QUIET COMPONENTS core imgproc)
+find_package(OpenCV QUIET COMPONENTS core imgproc cudaarithm)
 
 if(OpenCV_FOUND)
     message(STATUS "Building the sample with system OpenCV")

@@ -32,13 +32,14 @@ export class VisualizationService {
     public async extractExpression(
         expression: string,
         session: vscode.DebugSession,
-        previousContentFingerprint?: string
+        previousContentFingerprint?: string,
+        typeHint?: string
     ): Promise<VisualizationItem | null> {
         const previous = previousContentFingerprint
             ? new Map([[expression, previousContentFingerprint]])
             : undefined;
         const prepared = await this.prepare(session, 'watch', previous);
-        return await prepared.provider.extractExpression(expression, prepared.context);
+        return await prepared.provider.extractExpression(expression, prepared.context, typeHint);
     }
 
     public async readImageRegion(
@@ -58,6 +59,12 @@ export class VisualizationService {
             image.channels,
             image.dtype
         );
+    }
+
+    public async disposeSession(sessionId: string): Promise<void> {
+        for (const provider of this.registry.list()) {
+            await provider.disposeSession?.(sessionId);
+        }
     }
 
     private async prepare(

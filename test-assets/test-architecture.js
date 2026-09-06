@@ -92,6 +92,15 @@ test('falls back to a top-level debug variable name when evaluateName is absent'
     assertEqual(selected.expression, 'bgr_image');
 });
 
+test('accepts a top-level cv::cuda::GpuMat variable', () => {
+    const selected = parseDebugVariableSelection({
+        sessionId: 'cpp-session',
+        variable: { name: 'gpu_image', type: 'cv::cuda::GpuMat' }
+    });
+    assert(selected);
+    assertEqual(selected.expression, 'gpu_image');
+});
+
 test('reconstructs a nested member when the parent has evaluateName', () => {
     const selected = parseDebugVariableSelection({
         sessionId: 'cpp-session',
@@ -126,7 +135,8 @@ test('contributes an inline zoom action for supported debug variables', () => {
     assert(menu.group.startsWith('inline'));
     assert(menu.when.includes('debugState == stopped'));
     assert(!menu.when.includes('variableEvaluateNamePresent'));
-    assert(menu.when.includes('cv::Mat'));
+    assert(menu.when.includes('cv::.*Mat'));
+    assert(menu.when.includes('GpuMat'));
     assert(menu.when.includes('ndarray'));
 });
 

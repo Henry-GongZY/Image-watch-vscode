@@ -44,7 +44,7 @@
       "environment": [
         {
           "name": "PATH",
-          "value": "C:\\opencv\\build\\x64\\vc16\\bin;${env:PATH}"
+          "value": "C:\\Program Files\\OpenCV\\x64\\vc17\\bin;C:\\Users\\Henrygongzy\\Desktop\\Projects\\Tools\\opencv_build_cuda\\cudnn_pkg\\nvidia\\cudnn\\bin;C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.6\\bin;${env:PATH}"
         }
       ],
       "preLaunchTask": "Build C++ sample"

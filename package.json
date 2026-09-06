@@ -90,7 +90,7 @@
       "debug/variables/context": [
         {
           "command": "image-watch-vscode.visualizeDebugVariable",
-          "when": "debugState == stopped && ((debugType =~ /cpp|gdb|lldb/i && variableType =~ /cv::Mat/i) || (debugType =~ /python|debugpy/i && variableType =~ /ndarray|numpy|tensor|torch|PIL|Image\\.Image/i))",
+          "when": "debugState == stopped && ((debugType =~ /cpp|gdb|lldb/i && variableType =~ /GpuMat|cv::.*Mat/i) || (debugType =~ /python|debugpy/i && variableType =~ /ndarray|numpy|tensor|torch|PIL|Image\\.Image/i))",
           "group": "inline@10"
         }
       ],

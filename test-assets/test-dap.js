@@ -308,6 +308,108 @@ addTest('keeps C++ Mat scans lazy and never expands the data pointer', async () 
     assertEqual(readCalls[0].count, 5763, 'sampled row span should remain bounded');
 });
 
+addTest('stages cv::cuda::GpuMat through fastMalloc and cudaMemcpy2D', async () => {
+    const evaluateCalls = [];
+    const readCalls = [];
+    const raw = Buffer.from([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+    const dap = {
+        session: { id: 'gpu-session', type: 'cppvsdbg' },
+        async getLoadedModules() {
+            return ['opencv_world4140d.dll', 'cudart64_12.dll'];
+        },
+        async getVariables(reference) {
+            assertEqual(reference, 91);
+            return [
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'flags', value: '16', variablesReference: 0 },
+                { name: 'channels', value: '3', variablesReference: 0 },
+                { name: 'step', value: '6', variablesReference: 0 },
+                { name: 'data', value: '0xDEADBEEF', variablesReference: 0, memoryReference: 'gpu-device' }
+            ];
+        },
+        async evaluate(expression) {
+            evaluateCalls.push(expression);
+            if (expression.includes('cv::fastMalloc')) { return { result: '0x7000' }; }
+            if (expression.includes('(long long)gpu_image.data')) { return { result: '0xDEADBEEF' }; }
+            if (expression.includes('(long long)gpu_image.step')) { return { result: '6' }; }
+            if (expression.includes('cudaMemcpy2D')) { return { result: '0' }; }
+            if (expression.includes('cv::fastFree')) { return { result: 'true' }; }
+            throw new Error(`unexpected evaluate: ${expression}`);
+        },
+        async readMemory(memoryReference, count, offset = 0) {
+            readCalls.push({ memoryReference, count, offset });
+            return { data: raw.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const extractor = new OpenCvMatExtractor();
+    const context = makeContext(dap);
+    context.source = 'scan';
+    const target = { expression: 'gpu_image', type: 'cv::cuda::GpuMat', variablesReference: 91 };
+    const first = await extractor.extract(target, context);
+    assert(first);
+    assertEqual(first.dataSource.memoryReference, '0x7000');
+    assert(!readCalls.some(call => call.memoryReference === 'gpu-device'), 'device pointer must never be read');
+    assertEqual(evaluateCalls.filter(expression => expression.includes('cv::fastMalloc')).length, 1);
+    assertEqual(evaluateCalls.filter(expression => expression.includes('cudaMemcpy2D')).length, 1);
+
+    const second = await extractor.extract(target, context);
+    assert(second);
+    assertEqual(evaluateCalls.filter(expression => expression.includes('cv::fastMalloc')).length, 1,
+        'host staging should be reused');
+    assertEqual(evaluateCalls.filter(expression => expression.includes('cudaMemcpy2D')).length, 2,
+        'each extraction should refresh host contents');
+    await extractor.disposeSession('gpu-session');
+    assert(evaluateCalls.some(expression => expression.includes('cv::fastFree')),
+        'session disposal should release the host buffer');
+});
+
+addTest('falls back to GpuMat::download with an external host buffer', async () => {
+    const evaluateCalls = [];
+    const dap = {
+        session: { id: 'gpu-download-session', type: 'cppvsdbg' },
+        async getLoadedModules() {
+            return ['opencv_world4140d.dll'];
+        },
+        async getVariables(reference) {
+            assertEqual(reference, 91);
+            return [
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'flags', value: '16', variablesReference: 0 },
+                { name: 'step', value: '6', variablesReference: 0 },
+                { name: 'data', value: '0xDEADBEEF', variablesReference: 0, memoryReference: 'gpu-device' }
+            ];
+        },
+        async evaluate(expression) {
+            evaluateCalls.push(expression);
+            if (expression.includes('cv::fastMalloc')) { return { result: '0x7000' }; }
+            if (expression.includes('(long long)gpu_image.data')) { return { result: '0xDEADBEEF' }; }
+            if (expression.includes('(long long)gpu_image.step')) { return { result: '6' }; }
+            if (expression.includes('cudaMemcpy2D')) { throw new Error('CUDA symbol unavailable'); }
+            if (expression.includes('.download(')) { return { result: 'true' }; }
+            if (expression.includes('cv::fastFree')) { return { result: 'true' }; }
+            throw new Error(`unexpected evaluate: ${expression}`);
+        },
+        async readMemory(memoryReference, count) {
+            return { data: Buffer.alloc(count, 7).toString('base64') };
+        }
+    };
+    const extractor = new OpenCvMatExtractor();
+    const context = makeContext(dap);
+    context.source = 'scan';
+    const item = await extractor.extract(
+        { expression: 'gpu_image', type: 'class cv::cuda::GpuMat &', variablesReference: 91 },
+        context
+    );
+    assert(item);
+    assertEqual(item.dataSource.memoryReference, '0x7000');
+    assert(evaluateCalls.some(expression => expression.includes('.download(')),
+        'external host buffer should be passed to GpuMat::download');
+    assert(!evaluateCalls.some(expression => expression.startsWith('new cv::Mat(')),
+        'legacy heap cv::Mat staging must not be used');
+});
+
 addTest('reads cv::Mat row stride from MatStep.buf instead of its pointer summary', async () => {
     const variableReferences = [];
     const dap = {

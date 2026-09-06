@@ -10,8 +10,12 @@ import {
 import { parseDebugVariableSelection } from './debug/debugVariableContext';
 import { DebugVariablesView } from './debug/debugVariablesView';
 import { ImageWatchPanel } from './imageWatchPanel';
+import { setImageWatchOutputChannel } from './debug/logger';
 
 export function activate(context: vscode.ExtensionContext) {
+    const outputChannel = vscode.window.createOutputChannel('Image Watch');
+    setImageWatchOutputChannel(outputChannel);
+    context.subscriptions.push(outputChannel);
     const autoOpenedSessions = new Set<string>();
     const debugVariablesView = new DebugVariablesView();
     context.subscriptions.push(
@@ -66,7 +70,7 @@ export function activate(context: vscode.ExtensionContext) {
             }
 
             ImageWatchPanel.createOrShow();
-            await ImageWatchPanel.currentPanel?.addWatchExpression(selection.expression);
+            await ImageWatchPanel.currentPanel?.addWatchExpression(selection.expression, selection.type);
         }
     );
 
