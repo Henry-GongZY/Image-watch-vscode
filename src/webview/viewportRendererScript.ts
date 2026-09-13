@@ -27,8 +27,18 @@ function createViewportRenderer(options) {
     ly: 0,
     frame: 0,
     tiles: new Map(),
+    tileQueue: [],
+    visibleKeys: new Set(),
     pending: new Map(),
     overviewPending: false,
+    queueFrame: 0,
+    queueBusy: false,
+    renderSerial: 0,
+    viewEpoch: 0,
+    frameSnapshot: null,
+    frameBuffer: null,
+    frameBufferContext: null,
+    hasRenderedFrame: false,
     hoverPendingKey: '',
     hoverKey: '',
     hoverX: 0,
@@ -37,9 +47,14 @@ function createViewportRenderer(options) {
     histogramBins: null
   };
   const TILE_SIZE = 256;
-  const MAX_TILES = 64;
+  const MAX_TILES = 72;
   const MAX_PENDING_TILES = 4;
   const MIN_VISIBLE_PX = 48;
+
+  if (typeof document !== 'undefined') {
+    state.frameBuffer = document.createElement('canvas');
+    state.frameBufferContext = state.frameBuffer.getContext('2d');
+  }
 
   function isActive(image) {
     return !!image && !!state.image && image.id === state.image.id &&
@@ -53,12 +68,94 @@ function createViewportRenderer(options) {
   function resizeCanvas() {
     const viewport = size();
     const prepared = prepareHiDpiCanvas(canvas, viewport.width, viewport.height);
+    if (state.frameBuffer && (state.frameBuffer.width !== viewport.width || state.frameBuffer.height !== viewport.height)) {
+      state.frameBuffer.width = viewport.width;
+      state.frameBuffer.height = viewport.height;
+      state.frameSnapshot = null;
+      state.hasRenderedFrame = false;
+    }
     return { width: viewport.width, height: viewport.height, context: prepared.context, dpr: prepared.dpr };
   }
 
-  function drawTile(ctx, tile, dpr) {
-    const destination = alignedTileDestination(tile, state.scale, state.ox, state.oy, dpr);
-    ctx.drawImage(tile.canvas, destination.x, destination.y, destination.width, destination.height);
+  function drawTileEntry(ctx, entry, targetLevel, tileX, tileY, drawWidth, drawHeight, dpr) {
+    const targetScale = 2 ** targetLevel;
+    const targetWorldSize = TILE_SIZE * targetScale;
+    const targetX = tileX * targetWorldSize;
+    const targetY = tileY * targetWorldSize;
+    const targetWidth = drawWidth * targetScale;
+    const targetHeight = drawHeight * targetScale;
+    const ratio = Math.max(1, dpr || 1);
+    const left = Math.round((state.ox + targetX * state.scale) * ratio) / ratio;
+    const top = Math.round((state.oy + targetY * state.scale) * ratio) / ratio;
+    const right = Math.round((state.ox + (targetX + targetWidth) * state.scale) * ratio) / ratio;
+    const bottom = Math.round((state.oy + (targetY + targetHeight) * state.scale) * ratio) / ratio;
+    const destinationWidth = right - left;
+    const destinationHeight = bottom - top;
+    if (destinationWidth <= 0 || destinationHeight <= 0 || !entry.canvas) return;
+    if (entry.level === targetLevel) {
+      ctx.drawImage(entry.canvas, 0, 0, entry.width || drawWidth, entry.height || drawHeight,
+        left, top, destinationWidth, destinationHeight);
+      return;
+    }
+
+    const sourceWorldSize = TILE_SIZE * (2 ** entry.level);
+    const sourceX = entry.tileX * sourceWorldSize;
+    const sourceY = entry.tileY * sourceWorldSize;
+    const sx = ((targetX - sourceX) / sourceWorldSize) * TILE_SIZE;
+    const sy = ((targetY - sourceY) / sourceWorldSize) * TILE_SIZE;
+    const sw = (targetWidth / sourceWorldSize) * TILE_SIZE;
+    const sh = (targetHeight / sourceWorldSize) * TILE_SIZE;
+    ctx.drawImage(entry.canvas, sx, sy, sw, sh,
+      left, top, destinationWidth, destinationHeight);
+  }
+
+  function drawOverview(ctx) {
+    if (!state.overview || !state.image) return false;
+    const previousSmoothing = ctx.imageSmoothingEnabled;
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(state.overview, state.ox, state.oy,
+      state.image.width * state.scale, state.image.height * state.scale);
+    ctx.imageSmoothingEnabled = previousSmoothing;
+    return true;
+  }
+
+  function drawFrameSnapshot(ctx) {
+    const snapshot = state.frameSnapshot;
+    if (!snapshot || !snapshot.canvas.width || !snapshot.scale) return false;
+    const ratio = state.scale / snapshot.scale;
+    ctx.save();
+    ctx.translate(state.ox - snapshot.ox * ratio, state.oy - snapshot.oy * ratio);
+    ctx.scale(ratio, ratio);
+    const previousSmoothing = ctx.imageSmoothingEnabled;
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(snapshot.canvas, 0, 0, snapshot.width, snapshot.height);
+    ctx.imageSmoothingEnabled = previousSmoothing;
+    ctx.restore();
+    return true;
+  }
+
+  function captureFrameSnapshot(width, height) {
+    if (!state.hasRenderedFrame || !state.frameBufferContext || !width || !height || !canvas.width || !canvas.height) return;
+    state.frameBufferContext.setTransform(1, 0, 0, 1, 0, 0);
+    state.frameBufferContext.clearRect(0, 0, width, height);
+    state.frameBufferContext.drawImage(canvas, 0, 0, canvas.width, canvas.height, 0, 0, width, height);
+    state.frameSnapshot = {
+      canvas: state.frameBuffer,
+      width,
+      height,
+      ox: state.ox,
+      oy: state.oy,
+      scale: state.scale
+    };
+  }
+
+  function beginViewChange() {
+    if (!state.frameSnapshot && state.hasRenderedFrame) {
+      const viewport = size();
+      captureFrameSnapshot(viewport.width, viewport.height);
+    }
+    state.viewEpoch++;
+    state.renderSerial++;
   }
 
   function clampPan() {
@@ -94,7 +191,10 @@ function createViewportRenderer(options) {
   function setViewState(view) {
     if (!state.image || !view || !Number.isFinite(view.scale) || view.scale <= 0 ||
         !Number.isFinite(view.ox) || !Number.isFinite(view.oy)) return false;
-    state.scale = Math.min(128, view.scale);
+    const nextScale = Math.min(128, view.scale);
+    const changed = state.scale !== nextScale || state.ox !== view.ox || state.oy !== view.oy;
+    if (changed) beginViewChange();
+    state.scale = nextScale;
     state.ox = view.ox; state.oy = view.oy;
     clampPan(); notifyViewChange(); scheduleDraw();
     return true;
@@ -103,9 +203,13 @@ function createViewportRenderer(options) {
   function fit() {
     if (!state.image) return;
     const viewport = size();
-    state.scale = Math.min(viewport.width / state.image.width, viewport.height / state.image.height);
-    state.ox = (viewport.width - state.image.width * state.scale) / 2;
-    state.oy = (viewport.height - state.image.height * state.scale) / 2;
+    const nextScale = Math.min(viewport.width / state.image.width, viewport.height / state.image.height);
+    const nextOx = (viewport.width - state.image.width * nextScale) / 2;
+    const nextOy = (viewport.height - state.image.height * nextScale) / 2;
+    if (state.scale !== nextScale || state.ox !== nextOx || state.oy !== nextOy) beginViewChange();
+    state.scale = nextScale;
+    state.ox = nextOx;
+    state.oy = nextOy;
     clampPan();
     notifyViewChange(); scheduleDraw();
   }
@@ -172,24 +276,27 @@ function createViewportRenderer(options) {
     }, 'overview');
   }
 
-  function tileKey(tileX, tileY) { return tileX + ':' + tileY; }
+  function tileKey(level, tileX, tileY) { return level + ':' + tileX + ':' + tileY; }
 
-  function cacheTile(tileX, tileY, raw, width, height) {
-    const key = tileKey(tileX, tileY);
-    const tile = {
-      canvas: canvasFromPacked(raw, width, height),
-      raw, left: tileX * TILE_SIZE, top: tileY * TILE_SIZE,
-      width, height, usedAt: Date.now()
-    };
-    state.tiles.set(key, tile);
+  function cacheTile(entry, raw, width, height) {
+    entry.canvas = canvasFromPacked(raw, width, height);
+    entry.raw = raw;
+    entry.width = width;
+    entry.height = height;
+    entry.status = 'ready';
+    entry.usedAt = Date.now();
     if (state.tiles.size > MAX_TILES) {
       let oldestKey = null, oldestTime = Infinity;
       for (const [candidateKey, candidate] of state.tiles) {
-        if (candidate.usedAt < oldestTime) { oldestKey = candidateKey; oldestTime = candidate.usedAt; }
+        if (candidate.status === 'ready' && !state.visibleKeys.has(candidate.key) &&
+            candidate.usedAt < oldestTime) {
+          oldestKey = candidateKey;
+          oldestTime = candidate.usedAt;
+        }
       }
       if (oldestKey) state.tiles.delete(oldestKey);
     }
-    return tile;
+    return entry;
   }
 
   function makeRawTile(tileX, tileY) {
@@ -197,6 +304,12 @@ function createViewportRenderer(options) {
     const top = tileY * TILE_SIZE;
     const width = Math.min(TILE_SIZE, state.image.width - left);
     const height = Math.min(TILE_SIZE, state.image.height - top);
+    const key = tileKey(0, tileX, tileY);
+    const existing = state.tiles.get(key);
+    if (existing?.status === 'ready') {
+      existing.usedAt = Date.now();
+      return existing;
+    }
     const raw = new Uint8Array(width * height * state.image.channels * (state.image.dtype === 'uint16' ? 2 : 1));
     const bytesPerSample = state.image.dtype === 'uint16' ? 2 : 1;
     for (let y = 0; y < height; y++) {
@@ -205,33 +318,133 @@ function createViewportRenderer(options) {
       const rowBytes = width * state.image.channels * bytesPerSample;
       raw.set(state.raw.subarray(sourceStart, sourceStart + rowBytes), targetStart);
     }
-    return cacheTile(tileX, tileY, raw, width, height);
+    const entry = existing ?? {
+      key,
+      level: 0,
+      tileX,
+      tileY,
+      status: 'queued',
+      usedAt: Date.now(),
+      requestedAt: state.renderSerial,
+      priority: 0,
+      canvas: null,
+      raw: null
+    };
+    state.tiles.set(key, entry);
+    return cacheTile(entry, raw, width, height);
   }
 
-  function requestTile(tileX, tileY) {
-    if (!state.image) return;
-    const key = tileKey(tileX, tileY);
-    if (state.tiles.has(key) || Array.from(state.pending.values()).some(item => item.tileKey === key)) return;
-    const pendingTiles = Array.from(state.pending.values()).filter(item => item.tileKey).length;
-    if (pendingTiles >= MAX_PENDING_TILES) return;
-    const left = tileX * TILE_SIZE;
-    const top = tileY * TILE_SIZE;
-    if (left >= state.image.width || top >= state.image.height) return;
-    const width = Math.min(TILE_SIZE, state.image.width - left);
-    const height = Math.min(TILE_SIZE, state.image.height - top);
-    const requestId = options.requestRegion(state.image, { x: left, y: top, width, height });
-    if (requestId) state.pending.set(requestId, { imageId: state.image.id, tileKey: key, callback: (raw, message) => {
-      cacheTile(tileX, tileY, raw, message.width, message.height);
-      scheduleDraw();
-    }});
+  function requestTile(level, tileX, tileY, priority = Number.POSITIVE_INFINITY) {
+    if (!state.image) return null;
+    const key = tileKey(level, tileX, tileY);
+    const existing = state.tiles.get(key);
+    if (existing) {
+      existing.usedAt = Date.now();
+      if (existing.status === 'error' && existing.errorEpoch !== state.viewEpoch) {
+        existing.status = 'queued';
+        existing.requestedAt = state.renderSerial;
+        existing.priority = priority;
+        state.tileQueue.push(existing);
+        scheduleTileWork();
+      } else if (existing.status === 'queued') {
+        existing.requestedAt = state.renderSerial;
+        existing.priority = Math.min(existing.priority, priority);
+      }
+      return existing;
+    }
+    const scale = 2 ** level;
+    const left = tileX * TILE_SIZE * scale;
+    const top = tileY * TILE_SIZE * scale;
+    if (left >= state.image.width || top >= state.image.height) return null;
+    const entry = {
+      key,
+      level,
+      tileX,
+      tileY,
+      status: 'queued',
+      usedAt: Date.now(),
+      requestedAt: state.renderSerial,
+      priority,
+      errorEpoch: -1,
+      canvas: null,
+      raw: null
+    };
+    state.tiles.set(key, entry);
+    state.tileQueue.push(entry);
+    scheduleTileWork();
+    return entry;
+  }
+
+  function scheduleTileWork() {
+    if (state.queueFrame) return;
+    state.queueFrame = requestAnimationFrame(processTileWork);
+  }
+
+  function processTileWork() {
+    state.queueFrame = 0;
+    if (state.queueBusy || !state.image) return;
+    state.queueBusy = true;
+    state.tileQueue.sort((a, b) => a.priority - b.priority || b.requestedAt - a.requestedAt);
+    let pendingTiles = Array.from(state.pending.values()).filter(item => item.tileEntry).length;
+    while (state.tileQueue.length && pendingTiles < MAX_PENDING_TILES) {
+      const entry = state.tileQueue.shift();
+      if (entry.status !== 'queued' || state.tiles.get(entry.key) !== entry) continue;
+      if (!state.visibleKeys.has(entry.key)) {
+        state.tiles.delete(entry.key);
+        continue;
+      }
+
+      const scale = 2 ** entry.level;
+      const left = entry.tileX * TILE_SIZE * scale;
+      const top = entry.tileY * TILE_SIZE * scale;
+      const width = Math.min(TILE_SIZE, Math.ceil((state.image.width - left) / scale));
+      const height = Math.min(TILE_SIZE, Math.ceil((state.image.height - top) / scale));
+      const requestId = options.requestRegion(state.image, {
+        x: left, y: top, width, height, stepX: scale, stepY: scale
+      });
+      if (!requestId) {
+        entry.status = 'error';
+        entry.errorEpoch = state.viewEpoch;
+        continue;
+      }
+      entry.status = 'loading';
+      state.pending.set(requestId, {
+        imageId: state.image.id,
+        viewEpoch: state.viewEpoch,
+        tileEntry: entry
+      });
+      pendingTiles++;
+    }
+    state.queueBusy = false;
+    if (state.tileQueue.length && pendingTiles < MAX_PENDING_TILES) scheduleTileWork();
   }
 
   function readSample(x, y, channel) {
     if (state.raw) return sampleValue(state.raw, (y * state.image.width + x) * state.image.channels + channel, state.image.dtype);
-    const tile = state.tiles.get(tileKey(Math.floor(x / TILE_SIZE), Math.floor(y / TILE_SIZE)));
-    if (!tile || x < tile.left || y < tile.top || x >= tile.left + tile.width || y >= tile.top + tile.height) return null;
-    const pixelIndex = (y - tile.top) * tile.width + (x - tile.left);
+    const tileX = Math.floor(x / TILE_SIZE);
+    const tileY = Math.floor(y / TILE_SIZE);
+    const tile = state.tiles.get(tileKey(0, tileX, tileY));
+    if (!tile || tile.status !== 'ready') return null;
+    const left = tileX * TILE_SIZE;
+    const top = tileY * TILE_SIZE;
+    if (x < left || y < top || x >= left + tile.width || y >= top + tile.height) return null;
+    const pixelIndex = (y - top) * tile.width + (x - left);
     return readPackedSample(tile.raw, state.image, pixelIndex, channel);
+  }
+
+  function cachedFallbackTile(targetLevel, tileX, tileY) {
+    for (let level = targetLevel + 1; level <= 8; level++) {
+      const divisor = 2 ** (level - targetLevel);
+      const entry = state.tiles.get(tileKey(level, Math.floor(tileX / divisor), Math.floor(tileY / divisor)));
+      if (entry?.status === 'ready') return entry;
+    }
+    return null;
+  }
+
+  function canRequestFallbackTile() {
+    // Strided readMemory regions are row-by-row for native debugger buffers.
+    // Do not turn one viewport tile into hundreds of DAP requests there.
+    return !state.image?.dataSource?.memoryReference;
   }
 
   function displaySample(value) {
@@ -342,31 +555,74 @@ function createViewportRenderer(options) {
     const ctx = viewport.context;
     ctx.clearRect(0, 0, viewport.width, viewport.height);
     if (state.scale < 1) {
-      if (!state.overview) { requestOverview(); return; }
-      ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(state.overview, state.ox, state.oy, state.image.width * state.scale, state.image.height * state.scale);
+      if (state.overview) {
+        drawOverview(ctx);
+      } else {
+        drawFrameSnapshot(ctx);
+        requestOverview();
+      }
+      state.hasRenderedFrame = true;
+      state.frameSnapshot = null;
       return;
     }
+
+    // Keep the last frame visible while DAP tile requests are in flight. The
+    // low-resolution overview fills newly exposed areas and the snapshot keeps
+    // already rendered pixels sharp during a small pan or zoom.
+    drawOverview(ctx);
+    drawFrameSnapshot(ctx);
+
     const rect = visibleRect();
     const tx0 = Math.floor(rect.x0 / TILE_SIZE), ty0 = Math.floor(rect.y0 / TILE_SIZE);
     const tx1 = Math.floor(Math.max(rect.x0, rect.x1 - 1) / TILE_SIZE), ty1 = Math.floor(Math.max(rect.y0, rect.y1 - 1) / TILE_SIZE);
-    ctx.imageSmoothingEnabled = false;
+    const centerX = (tx0 + tx1) / 2;
+    const centerY = (ty0 + ty1) / 2;
+    state.visibleKeys.clear();
+    const targets = [];
     for (let tileY = ty0; tileY <= ty1; tileY++) {
       for (let tileX = tx0; tileX <= tx1; tileX++) {
-        const key = tileKey(tileX, tileY);
-        const tile = state.tiles.get(key);
-        if (tile) {
-          tile.usedAt = Date.now();
-          drawTile(ctx, tile, viewport.dpr);
-        } else if (state.raw) {
-          const rawTile = makeRawTile(tileX, tileY);
-          drawTile(ctx, rawTile, viewport.dpr);
-        } else {
-          requestTile(tileX, tileY);
+        const left = tileX * TILE_SIZE;
+        const top = tileY * TILE_SIZE;
+        const drawWidth = Math.min(TILE_SIZE, state.image.width - left);
+        const drawHeight = Math.min(TILE_SIZE, state.image.height - top);
+        if (drawWidth <= 0 || drawHeight <= 0) continue;
+        const exactKey = tileKey(0, tileX, tileY);
+        state.visibleKeys.add(exactKey);
+        const distance = (tileX - centerX) ** 2 + (tileY - centerY) ** 2;
+        targets.push({ tileX, tileY, drawWidth, drawHeight, distance });
+      }
+    }
+
+    ctx.imageSmoothingEnabled = false;
+    for (const target of targets) {
+      let tile;
+      if (state.raw) {
+        tile = makeRawTile(target.tileX, target.tileY);
+      } else {
+        tile = state.tiles.get(tileKey(0, target.tileX, target.tileY));
+        if (tile?.status !== 'ready') tile = cachedFallbackTile(0, target.tileX, target.tileY);
+      }
+      if (tile?.status === 'ready') {
+        tile.usedAt = Date.now();
+        if (tile.level !== 0) state.visibleKeys.add(tile.key);
+        drawTileEntry(ctx, tile, 0, target.tileX, target.tileY,
+          target.drawWidth, target.drawHeight, viewport.dpr);
+      }
+
+      if (!state.raw) {
+        const exact = requestTile(0, target.tileX, target.tileY, target.distance + 0.5);
+        if (exact) state.visibleKeys.add(exact.key);
+        if (!tile && canRequestFallbackTile()) {
+          const parentX = Math.floor(target.tileX / 2);
+          const parentY = Math.floor(target.tileY / 2);
+          const fallback = requestTile(1, parentX, parentY, target.distance);
+          if (fallback) state.visibleKeys.add(fallback.key);
         }
       }
     }
     drawGrid(ctx, rect);
+    state.hasRenderedFrame = true;
+    state.frameSnapshot = null;
   }
 
   function scheduleDraw() {
@@ -403,7 +659,10 @@ function createViewportRenderer(options) {
   function setHeatmap(enabled) {
     const next = !!enabled;
     if (state.heatmap === next) return;
+    beginViewChange();
     state.heatmap = next;
+    state.tileQueue.length = 0;
+    state.pending.clear();
     state.tiles.clear();
     state.overview = state.raw ? makeOverviewFromRaw() : null;
     if (!state.raw) {
@@ -419,9 +678,13 @@ function createViewportRenderer(options) {
 
   function clear() {
     if (state.frame) cancelAnimationFrame(state.frame);
+    if (state.queueFrame) cancelAnimationFrame(state.queueFrame);
     state.frame = 0; state.image = null; state.raw = null; state.overview = null; state.loaded = false;
     state.histogramBins = null;
-    state.tiles.clear(); state.pending.clear(); state.dragging = false; state.hoverKey = '';
+    state.tiles.clear(); state.tileQueue.length = 0; state.visibleKeys.clear(); state.pending.clear();
+    state.queueFrame = 0; state.queueBusy = false; state.viewEpoch++; state.renderSerial++;
+    state.frameSnapshot = null; state.hasRenderedFrame = false;
+    state.dragging = false; state.hoverKey = '';
     state.overviewPending = false; state.hoverPendingKey = '';
     pixelBar.textContent = ''; tooltip.style.display = 'none';
   }
@@ -433,11 +696,25 @@ function createViewportRenderer(options) {
     if (message.type === 'imageRegionError' || !message.base64Data) {
       if (pending.purpose === 'overview') state.overviewPending = false;
       if (pending.purpose === 'hover') state.hoverPendingKey = '';
-      if (pending.tileKey) pixelBar.textContent = message.message || 'Failed to load image data.';
+      if (pending.tileEntry) {
+        pending.tileEntry.status = 'error';
+        pending.tileEntry.errorEpoch = pending.viewEpoch ?? state.viewEpoch;
+        scheduleDraw();
+        scheduleTileWork();
+      }
+      if (pending.purpose === 'hover') pixelBar.textContent = message.message || 'Failed to load image data.';
       return;
     }
     const raw = b64ToBytes(message.base64Data);
-    pending.callback(raw, message);
+    if (pending.tileEntry) {
+      const entry = pending.tileEntry;
+      if (state.tiles.get(entry.key) !== entry) return;
+      cacheTile(entry, raw, message.width, message.height);
+      scheduleTileWork();
+      scheduleDraw();
+      return;
+    }
+    pending.callback?.(raw, message);
   }
 
   function point(event) {
@@ -450,6 +727,7 @@ function createViewportRenderer(options) {
     event.preventDefault();
     const p = point(event);
     const ix = (p.x - state.ox) / state.scale, iy = (p.y - state.oy) / state.scale;
+    beginViewChange();
     state.scale = Math.max(0.01, Math.min(128, state.scale * (event.deltaY < 0 ? 1.18 : 1 / 1.18)));
     state.ox = p.x - ix * state.scale; state.oy = p.y - iy * state.scale;
     clampPan(); notifyViewChange(); scheduleDraw();
@@ -464,6 +742,7 @@ function createViewportRenderer(options) {
 
   function handlePan(event) {
     if (!state.dragging) return false;
+    beginViewChange();
     state.ox += event.clientX - state.lx; state.oy += event.clientY - state.ly;
     state.lx = event.clientX; state.ly = event.clientY;
     clampPan(); notifyViewChange(); scheduleDraw();
