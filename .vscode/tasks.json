@@ -30,11 +30,19 @@
       "command": "cmake",
       "args": [
         "-S", "${workspaceFolder}/examples/cpp",
-        "-B", "${workspaceFolder}/examples/cpp/build-msvc",
-        "-G", "Visual Studio 18 2026",
-        "-A", "x64",
-        "-DOpenCV_DIR=C:/Program Files/OpenCV"
+        "-B", "${workspaceFolder}/examples/cpp/build-macos",
+        "-DCMAKE_BUILD_TYPE=Debug",
+        "-DOpenCV_DIR=/opt/homebrew/opt/opencv/lib/cmake/opencv5"
       ],
+      "windows": {
+        "args": [
+          "-S", "${workspaceFolder}/examples/cpp",
+          "-B", "${workspaceFolder}/examples/cpp/build-msvc",
+          "-G", "Visual Studio 18 2026",
+          "-A", "x64",
+          "-DOpenCV_DIR=C:/Program Files/OpenCV"
+        ]
+      },
       "problemMatcher": []
     },
     {
@@ -42,14 +50,22 @@
       "type": "process",
       "command": "cmake",
       "args": [
-        "--build", "${workspaceFolder}/examples/cpp/build-msvc",
-        "--config", "Debug",
+        "--build", "${workspaceFolder}/examples/cpp/build-macos",
         "--target", "image_watch_cpp_sample",
         "--parallel"
       ],
+      "windows": {
+        "args": [
+          "--build", "${workspaceFolder}/examples/cpp/build-msvc",
+          "--config", "Debug",
+          "--target", "image_watch_cpp_sample",
+          "--parallel"
+        ],
+        "problemMatcher": "$msCompile"
+      },
       "dependsOn": "Configure C++ sample",
       "dependsOrder": "sequence",
-      "problemMatcher": "$msCompile"
+      "problemMatcher": "$gcc"
     }
   ]
 }

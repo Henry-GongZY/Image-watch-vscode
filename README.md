@@ -32,7 +32,7 @@ Press `F5` in VS Code to start an Extension Development Host.
 
 Use the `Image Watch: Python sample` launch configuration to inspect deterministic NumPy arrays, optional Pillow/PyTorch values, non-contiguous layouts, virtual `16000 x 16000` arrays, and nested values under `debug_pipeline` and `debug_image_registry` from [main.py](examples/python/main.py). The sample pauses after all values are initialized. Run `python examples/python/main.py --no-break` for a non-interactive smoke test.
 
-The [C++ OpenCV sample](examples/cpp/README.md) covers continuous and strided `cv::Mat` values with one, three, and four channels, plus an optional CUDA `cv::cuda::GpuMat`. On Windows, the included task uses the MSVC CMake generator and the CUDA-enabled OpenCV installation at `C:\Program Files\OpenCV`; update `OpenCV_DIR` in `.vscode/tasks.json` when OpenCV is installed elsewhere. Start it with the `Image Watch: C++ sample (MSVC)` launch configuration.
+The [C++ OpenCV sample](examples/cpp/README.md) covers continuous and strided `cv::Mat` values with one, three, and four channels, plus an optional CUDA `cv::cuda::GpuMat`. The included VS Code tasks build with LLDB on macOS and MSVC on Windows; start it with the `Image Watch: C++ sample` launch configuration. On Windows, the default OpenCV installation is `C:\Program Files\OpenCV`; update `OpenCV_DIR` in `.vscode/tasks.json` when OpenCV is installed elsewhere.
 
 ## Architecture
 

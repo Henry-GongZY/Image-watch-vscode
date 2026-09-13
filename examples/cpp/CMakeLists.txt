@@ -2,7 +2,9 @@ cmake_minimum_required(VERSION 3.16)
 
 project(image_watch_cpp_sample LANGUAGES CXX)
 
-find_package(OpenCV QUIET COMPONENTS core imgproc cudaarithm)
+# CUDA support is optional. Homebrew's macOS build provides the core CUDA
+# interfaces but does not ship the separate cudaarithm component.
+find_package(OpenCV QUIET COMPONENTS core imgproc)
 
 if(OpenCV_FOUND)
     message(STATUS "Building the sample with system OpenCV")

@@ -35,18 +35,35 @@
       "justMyCode": true
     },
     {
-      "name": "Image Watch: C++ sample (MSVC)",
-      "type": "cppvsdbg",
+      "name": "Image Watch: C++ sample",
+      "type": "cppdbg",
       "request": "launch",
-      "program": "${workspaceFolder}/examples/cpp/build-msvc/Debug/image_watch_cpp_sample.exe",
+      "program": "${workspaceFolder}/examples/cpp/build-macos/image_watch_cpp_sample",
       "cwd": "${workspaceFolder}",
       "externalConsole": false,
-      "environment": [
-        {
-          "name": "PATH",
-          "value": "C:\\Program Files\\OpenCV\\x64\\vc17\\bin;C:\\Users\\Henrygongzy\\Desktop\\Projects\\Tools\\opencv_build_cuda\\cudnn_pkg\\nvidia\\cudnn\\bin;C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.6\\bin;${env:PATH}"
-        }
-      ],
+      "osx": {
+        "MIMode": "lldb",
+        "environment": [
+          {
+            "name": "OpenCV_DIR",
+            "value": "/opt/homebrew/opt/opencv/lib/cmake/opencv5"
+          },
+          {
+            "name": "DYLD_LIBRARY_PATH",
+            "value": "/opt/homebrew/opt/opencv/lib:/usr/local/opt/opencv/lib:${env:DYLD_LIBRARY_PATH}"
+          }
+        ]
+      },
+      "windows": {
+        "type": "cppvsdbg",
+        "program": "${workspaceFolder}/examples/cpp/build-msvc/Debug/image_watch_cpp_sample.exe",
+        "environment": [
+          {
+            "name": "PATH",
+            "value": "C:\\Program Files\\OpenCV\\x64\\vc17\\bin;${env:PATH}"
+          }
+        ]
+      },
       "preLaunchTask": "Build C++ sample"
     }
   ]
