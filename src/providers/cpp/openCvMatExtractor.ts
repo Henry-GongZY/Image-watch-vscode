@@ -19,6 +19,12 @@ interface MatMetadata {
     depth: number;
 }
 
+interface MatFlagsMetadata {
+    channels: number;
+    depth: number;
+    elementBytes: number;
+}
+
 interface GpuMatStaging {
     pointer: string;
     memoryReference: string;
@@ -441,10 +447,12 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         const flags = this.childInteger(children, ['flags']);
         let channels = this.childInteger(children, ['channels', 'channels()']);
         let elementBytes = this.childInteger(children, ['elemsize1()', 'elemsize1']);
-        const depth = flags >= 0 ? flags & 7 : 0;
-        if (flags >= 0) {
-            if (!channels) { channels = ((flags & 0x0fff) >> 3) + 1; }
-            if (!elementBytes) { elementBytes = this.bytesForDepth(flags & 7); }
+        let depth = 0;
+        const flagsMetadata = this.decodeMatFlags(flags);
+        if (flagsMetadata) {
+            depth = flagsMetadata.depth;
+            if (!channels) { channels = flagsMetadata.channels; }
+            if (!elementBytes) { elementBytes = flagsMetadata.elementBytes; }
         }
         if (context.source !== 'scan') {
             height ||= await this.evaluateInteger(`${expression}.rows`, context);
@@ -465,6 +473,26 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         rowStride ||= rowBytes;
         if (rowStride < rowBytes) { return null; }
         return { width, height, channels, elementBytes, rowStride, depth };
+    }
+
+    private decodeMatFlags(flags: number): MatFlagsMetadata | null {
+        // OpenCV 4 stores the channel count after three depth bits. OpenCV 5
+        // expanded the depth enum and moved the channel bits to bit five.
+        // Prefer the newer layout, but reject candidates that would describe
+        // an unsupported channel count or depth so OpenCV 4 remains valid.
+        const layouts = [
+            { channelShift: 5, depthMask: 0x1f },
+            { channelShift: 3, depthMask: 0x07 }
+        ];
+        for (const layout of layouts) {
+            const channels = ((flags >> layout.channelShift) & 0x7f) + 1;
+            const depth = flags & layout.depthMask;
+            const elementBytes = this.bytesForDepth(depth);
+            if (channels >= 1 && channels <= 4 && elementBytes > 0) {
+                return { channels, depth, elementBytes };
+            }
+        }
+        return null;
     }
 
     private async readRowStride(children: readonly DapVariable[], context: ExtractionContext): Promise<number> {

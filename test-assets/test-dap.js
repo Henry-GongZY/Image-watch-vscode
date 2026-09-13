@@ -448,9 +448,42 @@ addTest('reads cv::Mat row stride from MatStep.buf instead of its pointer summar
     );
 
     assert(item);
+    assertEqual(item.channels, 3, 'OpenCV 4 flags should decode three channels');
     assertEqual(item.dataSource.rowStride, 8);
     assertEqual(variableReferences.join(','), '42,77,78');
     assert(!variableReferences.includes(999), 'data pointer children must never be expanded');
+});
+
+addTest('decodes OpenCV 5 cv::Mat flags with the expanded depth layout', async () => {
+    const dap = {
+        session: { type: 'cppdbg' },
+        async getVariables(reference) {
+            assertEqual(reference, 42);
+            return [
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                // OpenCV 5 CV_8UC3: 0x42ff4040, with CV_CN_SHIFT == 5.
+                { name: 'flags', value: '1124024384', variablesReference: 0 },
+                { name: 'step', value: '6', variablesReference: 0 },
+                { name: 'data', value: '0x1000', variablesReference: 0, memoryReference: 'mat-data' }
+            ];
+        },
+        async readMemory(_memoryReference, count) {
+            return { data: Buffer.alloc(count, 1).toString('base64') };
+        }
+    };
+    const context = makeContext(dap);
+    context.source = 'scan';
+    const item = await new OpenCvMatExtractor().extract(
+        { expression: 'bgr_image', type: 'cv::Mat', variablesReference: 42 },
+        context
+    );
+
+    assert(item);
+    assertEqual(item.channels, 3);
+    assertEqual(item.width, 2);
+    assertEqual(item.height, 2);
+    assertEqual(item.dataSource.rowStride, 6);
 });
 
 addTest('reads native C++ Mat regions using row stride and byte offset', async () => {
