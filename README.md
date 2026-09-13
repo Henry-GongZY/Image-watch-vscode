@@ -12,7 +12,7 @@ Inspect image-like values while a debugger is paused. The extension currently su
 - Open from the debug toolbar or with `Ctrl+Shift+I`
 - Zoom, pan, inspect pixels, link same-sized views, show grayscale histograms, and apply a heatmap
 - Optional automatic scan at the first breakpoint of a debug session
-- Package and install the local extension with `./pack.ps1`
+- Package and install the local extension with `./pack.ps1` on Windows or `./pack.sh` on macOS
 
 ## Development
 
@@ -23,6 +23,8 @@ npm run lint
 npm test
 ./pack.ps1
 ```
+
+On macOS, run the same commands from a shell and use `./pack.sh` for the last step. Make sure the VS Code `code` CLI is available in `PATH` (in VS Code, run `Shell Command: Install 'code' command in PATH` if needed).
 
 Press `F5` in VS Code to start an Extension Development Host.
 
