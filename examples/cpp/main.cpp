@@ -10,6 +10,9 @@
 #include <opencv2/core.hpp>
 #include <opencv2/core/cuda.hpp>
 #include <opencv2/imgproc.hpp>
+#if __has_include(<opencv2/cudawarping.hpp>)
+#include <opencv2/cudawarping.hpp>
+#endif
 
 cv::Mat createBgrGradient(int width, int height) {
     cv::Mat image(height, width, CV_8UC3);
@@ -79,7 +82,7 @@ int main(int argc, char** argv) {
     cv::flip(bgr_image, flipped_image, 1);
 
     cv::Mat large_bgr_image;
-    cv::resize(bgr_image, large_bgr_image, cv::Size(2048, 2048), 0.0, 0.0, cv::INTER_LINEAR);
+    cv::resize(bgr_image, large_bgr_image, cv::Size(20000, 20000), 0.0, 0.0, cv::INTER_LINEAR);
 
     cv::Mat unsupported_uint16_image(480, 640, CV_16UC1);
     for (int y = 0; y < unsupported_uint16_image.rows; ++y) {

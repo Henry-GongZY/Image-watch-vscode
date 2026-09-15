@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
-import { VisualizationItem, VisualizationSource } from '../core/visualization';
+import { ImageVisualization, VisualizationItem, VisualizationSource } from '../core/visualization';
 import { DapClient } from '../debug/dapClient';
+import type { ImageRegion } from '../debug/imageRegion';
 import { DapVariable } from '../debug/types';
 
 export interface ExtractionTarget {
@@ -22,6 +23,11 @@ export interface ContainerExtractor {
     readonly id: string;
     canExtract(target: ExtractionTarget): boolean;
     extract(target: ExtractionTarget, context: ExtractionContext): Promise<VisualizationItem | null>;
+    readImageRegion?(
+        image: ImageVisualization,
+        session: vscode.DebugSession,
+        region: ImageRegion
+    ): Promise<Uint8Array | null>;
     /** Release any debugger-side resources retained by this extractor. */
     disposeSession?(sessionId: string): Promise<void>;
 }
@@ -35,5 +41,10 @@ export interface DebugVisualizationProvider {
         context: ExtractionContext,
         typeHint?: string
     ): Promise<VisualizationItem | null>;
+    readImageRegion?(
+        image: ImageVisualization,
+        session: vscode.DebugSession,
+        region: ImageRegion
+    ): Promise<Uint8Array | null>;
     disposeSession?(sessionId: string): Promise<void>;
 }

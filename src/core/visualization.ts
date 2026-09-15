@@ -22,6 +22,19 @@ export interface VisualizationBase {
 
 export type ChannelOrder = 'gray' | 'rgb' | 'bgr' | 'rgba' | 'bgra' | 'unknown';
 
+export interface NativeImageBuffer {
+    kind: 'opencv-cpu' | 'opencv-gpu';
+    stagingKey: string;
+    /** Set after a native staging buffer has been allocated. */
+    memoryReference?: string;
+    capacityBytes?: number;
+    rowStride?: number;
+    thumbnailWidth?: number;
+    thumbnailHeight?: number;
+    thumbnailStepX?: number;
+    thumbnailStepY?: number;
+}
+
 export interface DapImageDataSource {
     kind: 'dap';
     expression: string;
@@ -33,6 +46,8 @@ export interface DapImageDataSource {
     byteOffset?: number;
     rowStride?: number;
     elementBytes?: number;
+    /** Optional debugger-side native buffer that is refreshed per region. */
+    nativeBuffer?: NativeImageBuffer;
 }
 
 export interface FileImageDataSource {

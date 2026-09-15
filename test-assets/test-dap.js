@@ -61,6 +61,22 @@ function makeContext(dap) {
     };
 }
 
+function makeDebugSession(dap) {
+    return {
+        id: dap.session.id,
+        type: dap.session.type,
+        async customRequest(command, args) {
+            if (command === 'readMemory') {
+                return await dap.readMemory(args.memoryReference, args.count, args.offset);
+            }
+            if (command === 'evaluate') {
+                return await dap.evaluate(args.expression, args.frameId, args.context);
+            }
+            throw new Error(`unexpected debug session request: ${command}`);
+        }
+    };
+}
+
 function makeDap(raw, useMemoryReference) {
     const evaluateCalls = [];
     const readCalls = [];
@@ -308,10 +324,123 @@ addTest('keeps C++ Mat scans lazy and never expands the data pointer', async () 
     assertEqual(readCalls[0].count, 5763, 'sampled row span should remain bounded');
 });
 
-addTest('stages cv::cuda::GpuMat through fastMalloc and cudaMemcpy2D', async () => {
+addTest('accepts 20000x20000 CPU cv::Mat values without a full-image read', async () => {
+    const readCalls = [];
+    const width = 20000;
+    const height = 20000;
+    const channels = 3;
+    const rowStride = width * channels;
+    const dap = {
+        session: { type: 'cppdbg' },
+        async getVariables(reference) {
+            assertEqual(reference, 42);
+            return [
+                { name: 'rows', value: String(height), variablesReference: 0 },
+                { name: 'cols', value: String(width), variablesReference: 0 },
+                { name: 'channels', value: String(channels), variablesReference: 0 },
+                { name: 'step', value: String(rowStride), variablesReference: 0 },
+                { name: 'data', value: '0x1000', variablesReference: 0, memoryReference: 'large-mat-data' }
+            ];
+        },
+        async readMemory(memoryReference, count, offset = 0) {
+            readCalls.push({ memoryReference, count, offset });
+            return { data: Buffer.alloc(count, 7).toString('base64') };
+        },
+        async evaluate() {
+            throw new Error('large scan should not evaluate C++ methods');
+        }
+    };
+
+    const context = makeContext(dap);
+    context.source = 'scan';
+    const item = await new OpenCvMatExtractor().extract(
+        { expression: 'large_cpu_image', type: 'cv::Mat', variablesReference: 42 },
+        context
+    );
+
+    assert(item);
+    assertEqual(item.encoding, 'dap');
+    assertEqual(item.width, width);
+    assertEqual(item.height, height);
+    assertEqual(item.dataSource.byteLength, width * height * channels);
+    assertEqual(readCalls.length, 8, 'fingerprint should read only sampled rows');
+    assert(readCalls.every(call => call.count < 256 * 1024), 'fingerprint reads must remain bounded');
+});
+
+addTest('creates and reuses a native CPU thumbnail for 20000x20000 cv::Mat values', async () => {
     const evaluateCalls = [];
     const readCalls = [];
-    const raw = Buffer.from([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+    const width = 20000;
+    const height = 20000;
+    const channels = 3;
+    const dap = {
+        session: { id: 'cpu-thumbnail-session', type: 'cppdbg' },
+        async getVariables(reference) {
+            assertEqual(reference, 42);
+            return [
+                { name: 'rows', value: String(height), variablesReference: 0 },
+                { name: 'cols', value: String(width), variablesReference: 0 },
+                { name: 'channels', value: String(channels), variablesReference: 0 },
+                { name: 'step', value: String(width * channels), variablesReference: 0 },
+                { name: 'data', value: '0x1000', variablesReference: 0, memoryReference: 'large-mat-data' }
+            ];
+        },
+        async getLoadedModules() {
+            return ['libopencv_core.dylib', 'libopencv_imgproc.dylib'];
+        },
+        async evaluate(expression) {
+            evaluateCalls.push(expression);
+            if (expression.includes('cv::fastMalloc')) { return { result: '0x7200' }; }
+            if (expression.includes('cv::resize')) { return { result: 'true' }; }
+            if (expression.includes('cv::fastFree')) { return { result: 'true' }; }
+            throw new Error(`unexpected evaluate: ${expression}`);
+        },
+        async readMemory(memoryReference, count, offset = 0) {
+            readCalls.push({ memoryReference, count, offset });
+            return { data: Buffer.alloc(count, 5).toString('base64') };
+        }
+    };
+
+    const extractor = new OpenCvMatExtractor();
+    const context = makeContext(dap);
+    context.source = 'scan';
+    const item = await extractor.extract(
+        { expression: 'large_cpu_image', type: 'cv::Mat', variablesReference: 42 },
+        context
+    );
+    assert(item);
+    assertEqual(item.dataSource.nativeBuffer.kind, 'opencv-cpu');
+    assert(readCalls.length > 0 && readCalls.length <= 4,
+        'large CPU fingerprint should reuse the bounded native thumbnail');
+    const beforeOverview = readCalls.length;
+    pauseDebugSession(dap.session.id);
+    const session = makeDebugSession(dap);
+    const overview = await extractor.readImageRegion(item, session,
+        { x: 0, y: 0, width: 1000, height: 1000, stepX: 20, stepY: 20 });
+    assert(overview);
+    assertEqual(overview.length, 1000 * 1000 * channels);
+    assert(evaluateCalls.some(expression => expression.includes('cv::resize')),
+        'CPU overview should be generated in the debuggee');
+    assert(!evaluateCalls.some(expression => expression.includes('cv::Mat(20000, 20000')),
+        'CPU overview must never allocate a full-size staging Mat');
+    const afterOverview = readCalls.length;
+    assertEqual(afterOverview, beforeOverview, 'overview should reuse the cached native buffer');
+
+    const overviewAgain = await extractor.readImageRegion(item, session,
+        { x: 0, y: 0, width: 1000, height: 1000, stepX: 20, stepY: 20 });
+    assert(overviewAgain);
+    assertEqual(readCalls.length, afterOverview, 'cached native thumbnail should avoid a second DAP transfer');
+
+    const sidebar = await extractor.readImageRegion(item, session,
+        { x: 0, y: 0, width: 64, height: 48, stepX: 313, stepY: 313 });
+    assert(sidebar);
+    assertEqual(readCalls.length, afterOverview, 'sidebar thumbnail should reuse the overview cache');
+    await extractor.disposeSession(dap.session.id);
+});
+
+addTest('stages cv::cuda::GpuMat through a bounded native thumbnail buffer', async () => {
+    const evaluateCalls = [];
+    const readCalls = [];
     const dap = {
         session: { id: 'gpu-session', type: 'cppvsdbg' },
         async getLoadedModules() {
@@ -331,15 +460,14 @@ addTest('stages cv::cuda::GpuMat through fastMalloc and cudaMemcpy2D', async () 
         async evaluate(expression) {
             evaluateCalls.push(expression);
             if (expression.includes('cv::fastMalloc')) { return { result: '0x7000' }; }
-            if (expression.includes('(long long)gpu_image.data')) { return { result: '0xDEADBEEF' }; }
-            if (expression.includes('(long long)gpu_image.step')) { return { result: '6' }; }
-            if (expression.includes('cudaMemcpy2D')) { return { result: '0' }; }
+            if (expression.includes('cv::cuda::resize')) { return { result: 'true' }; }
+            if (expression.includes('.download(')) { return { result: 'true' }; }
             if (expression.includes('cv::fastFree')) { return { result: 'true' }; }
             throw new Error(`unexpected evaluate: ${expression}`);
         },
         async readMemory(memoryReference, count, offset = 0) {
             readCalls.push({ memoryReference, count, offset });
-            return { data: raw.subarray(offset, offset + count).toString('base64') };
+            return { data: Buffer.alloc(count, 7).toString('base64') };
         }
     };
     const extractor = new OpenCvMatExtractor();
@@ -348,50 +476,54 @@ addTest('stages cv::cuda::GpuMat through fastMalloc and cudaMemcpy2D', async () 
     const target = { expression: 'gpu_image', type: 'cv::cuda::GpuMat', variablesReference: 91 };
     const first = await extractor.extract(target, context);
     assert(first);
-    assertEqual(first.dataSource.memoryReference, '0x7000');
-    assert(!readCalls.some(call => call.memoryReference === 'gpu-device'), 'device pointer must never be read');
+    assertEqual(first.dataSource.nativeBuffer.kind, 'opencv-gpu');
+    assertEqual(first.dataSource.nativeBuffer.capacityBytes, 1024 * 1024 * 4);
+    assertEqual(first.dataSource.nativeBuffer.thumbnailWidth, 2);
+    assertEqual(first.dataSource.nativeBuffer.thumbnailHeight, 2);
+    assertEqual(first.dataSource.nativeBuffer.thumbnailStepX, 1);
+    assert(!evaluateCalls.some(expression => expression.includes('cudaMemcpy2D')),
+        'GPU staging should use portable OpenCV native operations');
     assertEqual(evaluateCalls.filter(expression => expression.includes('cv::fastMalloc')).length, 1);
-    assertEqual(evaluateCalls.filter(expression => expression.includes('cudaMemcpy2D')).length, 1);
+    assertEqual(evaluateCalls.filter(expression => expression.includes('.download(')).length, 1);
 
     const second = await extractor.extract(target, context);
     assert(second);
     assertEqual(evaluateCalls.filter(expression => expression.includes('cv::fastMalloc')).length, 1,
         'host staging should be reused');
-    assertEqual(evaluateCalls.filter(expression => expression.includes('cudaMemcpy2D')).length, 2,
+    assertEqual(evaluateCalls.filter(expression => expression.includes('.download(')).length, 2,
         'each extraction should refresh host contents');
     await extractor.disposeSession('gpu-session');
     assert(evaluateCalls.some(expression => expression.includes('cv::fastFree')),
         'session disposal should release the host buffer');
 });
 
-addTest('falls back to GpuMat::download with an external host buffer', async () => {
+addTest('refreshes only the requested GPU tile through the shared buffer', async () => {
     const evaluateCalls = [];
+    const readCalls = [];
     const dap = {
-        session: { id: 'gpu-download-session', type: 'cppvsdbg' },
+        session: { id: 'gpu-tile-session', type: 'cppvsdbg' },
         async getLoadedModules() {
             return ['opencv_world4140d.dll'];
         },
         async getVariables(reference) {
             assertEqual(reference, 91);
             return [
-                { name: 'rows', value: '2', variablesReference: 0 },
-                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'rows', value: '2048', variablesReference: 0 },
+                { name: 'cols', value: '2048', variablesReference: 0 },
                 { name: 'flags', value: '16', variablesReference: 0 },
-                { name: 'step', value: '6', variablesReference: 0 },
+                { name: 'step', value: String(2048 * 3), variablesReference: 0 },
                 { name: 'data', value: '0xDEADBEEF', variablesReference: 0, memoryReference: 'gpu-device' }
             ];
         },
         async evaluate(expression) {
             evaluateCalls.push(expression);
             if (expression.includes('cv::fastMalloc')) { return { result: '0x7000' }; }
-            if (expression.includes('(long long)gpu_image.data')) { return { result: '0xDEADBEEF' }; }
-            if (expression.includes('(long long)gpu_image.step')) { return { result: '6' }; }
-            if (expression.includes('cudaMemcpy2D')) { throw new Error('CUDA symbol unavailable'); }
             if (expression.includes('.download(')) { return { result: 'true' }; }
             if (expression.includes('cv::fastFree')) { return { result: 'true' }; }
             throw new Error(`unexpected evaluate: ${expression}`);
         },
-        async readMemory(memoryReference, count) {
+        async readMemory(memoryReference, count, offset = 0) {
+            readCalls.push({ memoryReference, count, offset });
             return { data: Buffer.alloc(count, 7).toString('base64') };
         }
     };
@@ -399,15 +531,83 @@ addTest('falls back to GpuMat::download with an external host buffer', async () 
     const context = makeContext(dap);
     context.source = 'scan';
     const item = await extractor.extract(
-        { expression: 'gpu_image', type: 'class cv::cuda::GpuMat &', variablesReference: 91 },
+        { expression: 'gpu_image', type: 'cv::cuda::GpuMat', variablesReference: 91 },
         context
     );
     assert(item);
     assertEqual(item.dataSource.memoryReference, '0x7000');
-    assert(evaluateCalls.some(expression => expression.includes('.download(')),
-        'external host buffer should be passed to GpuMat::download');
+    const beforeTileReads = readCalls.length;
+    pauseDebugSession(dap.session.id);
+    const tile = await extractor.readImageRegion(item, makeDebugSession(dap),
+        { x: 512, y: 768, width: 256, height: 256 });
+    assert(tile);
+    assertEqual(tile.length, 256 * 256 * 3);
+    assert(evaluateCalls.some(expression => expression.includes('rowRange(768, 1024)') &&
+        expression.includes('colRange(512, 768)')), 'tile download should use the requested ROI');
+    assert(readCalls.length > beforeTileReads, 'tile data should be read back from the shared buffer');
     assert(!evaluateCalls.some(expression => expression.startsWith('new cv::Mat(')),
         'legacy heap cv::Mat staging must not be used');
+});
+
+addTest('creates a native thumbnail for a 20000x20000 GPU image without full staging', async () => {
+    const evaluateCalls = [];
+    const readCalls = [];
+    const width = 20000;
+    const height = 20000;
+    const dap = {
+        session: { id: 'large-gpu-session', type: 'cppdbg' },
+        async getLoadedModules() { return ['libopencv_core.dylib', 'libopencv_cudawarping.dylib']; },
+        async getVariables(reference) {
+            assertEqual(reference, 91);
+            return [
+                { name: 'rows', value: String(height), variablesReference: 0 },
+                { name: 'cols', value: String(width), variablesReference: 0 },
+                { name: 'flags', value: '16', variablesReference: 0 },
+                { name: 'channels', value: '3', variablesReference: 0 },
+                { name: 'step', value: String(width * 3), variablesReference: 0 },
+                { name: 'data', value: '0xDEADBEEF', variablesReference: 0, memoryReference: 'gpu-device' }
+            ];
+        },
+        async evaluate(expression) {
+            evaluateCalls.push(expression);
+            if (expression.includes('cv::fastMalloc')) { return { result: '0x7100' }; }
+            if (expression.includes('cv::cuda::resize')) { return { result: 'true' }; }
+            if (expression.includes('.download(')) { return { result: 'true' }; }
+            if (expression.includes('cv::fastFree')) { return { result: 'true' }; }
+            throw new Error(`unexpected evaluate: ${expression}`);
+        },
+        async readMemory(memoryReference, count, offset = 0) {
+            readCalls.push({ memoryReference, count, offset });
+            return { data: Buffer.alloc(count, 9).toString('base64') };
+        }
+    };
+
+    const extractor = new OpenCvMatExtractor();
+    const context = makeContext(dap);
+    context.source = 'scan';
+    const item = await extractor.extract(
+        { expression: 'large_gpu_image', type: 'cv::cuda::GpuMat', variablesReference: 91 },
+        context
+    );
+    assert(item);
+    assertEqual(item.width, width);
+    assertEqual(item.height, height);
+    assertEqual(item.dataSource.byteLength, width * height * 3);
+    assertEqual(item.dataSource.nativeBuffer.capacityBytes, 1024 * 1024 * 4);
+    assertEqual(item.dataSource.nativeBuffer.thumbnailWidth, 1000);
+    assertEqual(item.dataSource.nativeBuffer.thumbnailHeight, 1000);
+    assertEqual(item.dataSource.nativeBuffer.thumbnailStepX, 20);
+    assert(evaluateCalls.some(expression => expression.includes('cv::cuda::resize')));
+    assert(!evaluateCalls.some(expression => expression.includes('cv::Mat(20000, 20000')),
+        'large GPU images must never be downloaded in full');
+    pauseDebugSession(dap.session.id);
+    const thumbnail = await extractor.readImageRegion(item, makeDebugSession(dap),
+        { x: 0, y: 0, width: 1000, height: 1000, stepX: 20, stepY: 20 });
+    assert(thumbnail);
+    assertEqual(thumbnail.length, 1000 * 1000 * 3);
+    assert(readCalls.every(call => call.memoryReference === '0x7100'),
+        'GPU reads must use the native shared host buffer');
+    await extractor.disposeSession('large-gpu-session');
 });
 
 addTest('reads cv::Mat row stride from MatStep.buf instead of its pointer summary', async () => {

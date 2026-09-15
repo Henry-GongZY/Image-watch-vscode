@@ -1,14 +1,19 @@
+import { createHash } from 'crypto';
 import { DapImageDataSource, ImageVisualization } from '../../core/visualization';
 import { isValidImageSize } from '../../core/imageLayout';
 import { fingerprintDapImage } from '../../debug/imageFingerprint';
 import { DapClient } from '../../debug/dapClient';
+import { ImageRegion, readDapImageRegion } from '../../debug/imageRegion';
 import { DapVariable } from '../../debug/types';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
 import { imageWatchLog, imageWatchWarn } from '../../debug/logger';
 
-const MAX_DEBUG_IMAGE_BYTES = 64 * 1024 * 1024;
 const CUDA_EVALUATE_ERRORS = /(Operator|Cannot evaluate|No type information|no symbol|undefined|error C|no instance|argument list|cannot be invoked|invalid|ambiguous|not found)/i;
+const GPU_BUFFER_WIDTH = 1024;
+const GPU_BUFFER_HEIGHT = 1024;
+const GPU_BUFFER_CHANNELS = 4;
+const GPU_BUFFER_BYTES = GPU_BUFFER_WIDTH * GPU_BUFFER_HEIGHT * GPU_BUFFER_CHANNELS;
 
 interface MatMetadata {
     width: number;
@@ -25,10 +30,10 @@ interface MatFlagsMetadata {
     elementBytes: number;
 }
 
-interface GpuMatStaging {
+interface NativeMatStaging {
     pointer: string;
     memoryReference: string;
-    deviceMemoryReference?: string;
+    capacityBytes: number;
     ownsBuffer: boolean;
     allocationModule?: string;
     dap: DapClient;
@@ -37,12 +42,20 @@ interface GpuMatStaging {
     height: number;
     channels: number;
     rowStride: number;
+    thumbnailWidth: number;
+    thumbnailHeight: number;
+    thumbnailStepX: number;
+    thumbnailStepY: number;
+    bufferChannels: number;
+    lock: Promise<void>;
+    thumbnailBytes?: Uint8Array;
 }
 
 export class OpenCvMatExtractor implements ContainerExtractor {
     public readonly id = 'opencv-mat';
-    private readonly gpuStaging = new Map<string, GpuMatStaging>();
-    private readonly gpuModuleCache = new Map<string, { allocModule?: string; cudaCopyModule?: string }>();
+    private readonly gpuStaging = new Map<string, NativeMatStaging>();
+    private readonly cpuStaging = new Map<string, NativeMatStaging>();
+    private readonly gpuModuleCache = new Map<string, { allocModule?: string; loadedModules?: string[] }>();
 
     public canExtract(target: ExtractionTarget): boolean {
         if (!target.type) { return true; }
@@ -68,8 +81,8 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             const byteCount = metadata.width * metadata.height * metadata.channels;
             this.trace(gpu, `metadata width=${metadata.width} height=${metadata.height} channels=${metadata.channels} ` +
                 `depth=${metadata.depth} elementBytes=${metadata.elementBytes} rowStride=${metadata.rowStride} byteCount=${byteCount}`);
-            if (!Number.isSafeInteger(byteCount) || byteCount <= 0 || byteCount > MAX_DEBUG_IMAGE_BYTES) {
-                this.trace(gpu, `extract skipped: byteCount outside limit (${byteCount})`);
+            if (!Number.isSafeInteger(byteCount) || byteCount <= 0) {
+                this.trace(gpu, `extract skipped: byteCount outside safe range (${byteCount})`);
                 return null;
             }
 
@@ -77,20 +90,52 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             const dataChild = this.findDataChild(children);
             let memoryReference: string | undefined;
             let rowStride = metadata.rowStride;
+            let staging: NativeMatStaging | null = null;
+            let nativeBuffer: NonNullable<DapImageDataSource['nativeBuffer']> | undefined;
             if (isGpu) {
-                const staging = await this.ensureGpuStaging(target.expression, metadata, context);
+                staging = await this.ensureGpuStaging(target.expression, metadata, context);
                 if (!staging) {
                     this.trace(true, 'extract skipped: GPU staging unavailable');
                     return null;
                 }
                 memoryReference = staging.memoryReference;
                 rowStride = staging.rowStride;
+                nativeBuffer = {
+                    kind: 'opencv-gpu',
+                    stagingKey: `${context.dap.session.id}:${target.expression}`,
+                    memoryReference: staging.memoryReference,
+                    capacityBytes: staging.capacityBytes,
+                    rowStride: staging.rowStride,
+                    thumbnailWidth: staging.thumbnailWidth,
+                    thumbnailHeight: staging.thumbnailHeight,
+                    thumbnailStepX: staging.thumbnailStepX,
+                    thumbnailStepY: staging.thumbnailStepY
+                };
             } else {
                 memoryReference = dataChild?.memoryReference ?? target.variable?.memoryReference;
                 if (!memoryReference) { memoryReference = this.pointerResult(dataChild?.value); }
                 if (!memoryReference && context.source !== 'scan') {
                     const pointer = await context.dap.evaluate(`${target.expression}.data`, context.frameId, 'watch');
                     memoryReference = pointer.memoryReference ?? this.pointerResult(pointer.result);
+                }
+                // Keep CPU Mat extraction lazy. The marker lets the first
+                // sampled viewport request promote itself to a native,
+                // bounded thumbnail without doing that work for variables
+                // that the user never opens.
+                nativeBuffer = {
+                    kind: 'opencv-cpu',
+                    stagingKey: `${context.dap.session.id}:${target.expression}`
+                };
+                const previousCpuStaging = this.cpuStaging.get(nativeBuffer.stagingKey);
+                if (previousCpuStaging) {
+                    // A watch refresh can happen without a new debug session.
+                    // Retain the allocation, but force the next overview to
+                    // refresh its contents for the new stopped frame/value.
+                    previousCpuStaging.thumbnailWidth = 0;
+                    previousCpuStaging.thumbnailHeight = 0;
+                    previousCpuStaging.thumbnailStepX = 0;
+                    previousCpuStaging.thumbnailStepY = 0;
+                    previousCpuStaging.thumbnailBytes = undefined;
                 }
             }
             if (!memoryReference || /^0x0+$/i.test(memoryReference)) {
@@ -105,16 +150,43 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 byteLength: byteCount,
                 memoryReference,
                 rowStride,
-                elementBytes: metadata.elementBytes
+                elementBytes: metadata.elementBytes,
+                nativeBuffer
             };
-            const contentFingerprint = await fingerprintDapImage(context.dap, {
-                width: metadata.width,
-                height: metadata.height,
-                channels: metadata.channels,
-                dtype: 'uint8',
-                channelOrder: metadata.channels === 1 ? 'gray' : (metadata.channels === 4 ? 'bgra' : 'bgr'),
-                dataSource
-            });
+            let contentFingerprint: string | null = null;
+            if (isGpu) {
+                contentFingerprint = await this.fingerprintNativeThumbnail(
+                    context.dap, staging!, metadata, target.expression);
+            } else if (Math.max(metadata.width, metadata.height) > GPU_BUFFER_WIDTH) {
+                // For very large CPU Mats, the thumbnail is needed by the UI
+                // immediately after extraction anyway. Generate it once here
+                // so fingerprinting and the first overview share the same
+                // packed bytes instead of doing sampled DAP reads followed by
+                // a second native resize/read sequence.
+                const cpuImage = {
+                    name: target.expression,
+                    width: metadata.width,
+                    height: metadata.height,
+                    channels: metadata.channels,
+                    dtype: 'uint8' as const,
+                    dataSource
+                } as Pick<ImageVisualization, 'name' | 'width' | 'height' | 'channels' | 'dtype' | 'dataSource'>;
+                staging = await this.ensureCpuStaging(cpuImage, nativeBuffer!, context.dap);
+                if (staging) {
+                    contentFingerprint = await this.fingerprintNativeThumbnail(
+                        context.dap, staging, metadata, target.expression);
+                }
+            }
+            if (!contentFingerprint) {
+                contentFingerprint = await fingerprintDapImage(context.dap, {
+                    width: metadata.width,
+                    height: metadata.height,
+                    channels: metadata.channels,
+                    dtype: 'uint8',
+                    channelOrder: metadata.channels === 1 ? 'gray' : (metadata.channels === 4 ? 'bgra' : 'bgr'),
+                    dataSource
+                });
+            }
             this.trace(gpu, `fingerprint ${contentFingerprint ? 'ok' : 'failed'} (${Date.now() - started} ms)`);
             if (!contentFingerprint) { return null; }
 
@@ -151,45 +223,381 @@ export class OpenCvMatExtractor implements ContainerExtractor {
     }
 
     public async disposeSession(sessionId: string): Promise<void> {
-        const entries = Array.from(this.gpuStaging.entries())
-            .filter(([key]) => key.startsWith(`${sessionId}:`));
+        const entries = [
+            ...Array.from(this.gpuStaging.entries()),
+            ...Array.from(this.cpuStaging.entries())
+        ].filter(([key]) => key.startsWith(`${sessionId}:`));
         for (const [key, staging] of entries) {
             this.gpuStaging.delete(key);
+            this.cpuStaging.delete(key);
             await this.releaseGpuStaging(staging);
         }
         this.gpuModuleCache.delete(sessionId);
+    }
+
+    public async readImageRegion(
+        image: ImageVisualization,
+        session: import('vscode').DebugSession,
+        region: ImageRegion
+    ): Promise<Uint8Array | null> {
+        const source = image.dataSource?.nativeBuffer;
+        if (!source || (source.kind !== 'opencv-gpu' && source.kind !== 'opencv-cpu')) { return null; }
+        const isGpu = source.kind === 'opencv-gpu';
+        const dap = new DapClient(session);
+        const stepX = region.stepX ?? 1;
+        const stepY = region.stepY ?? 1;
+
+        // Exact CPU tiles can be read directly from the Mat's original host
+        // memory. This avoids allocating/evaluating a staging buffer merely
+        // because the user zoomed before the overview finished loading.
+        if (!isGpu && stepX === 1 && stepY === 1 && image.dataSource) {
+            const direct = await readDapImageRegion(dap, image.dataSource, region, image.channels, image.dtype);
+            if (direct) { return direct; }
+        }
+
+        let staging = (isGpu ? this.gpuStaging : this.cpuStaging).get(source.stagingKey);
+        if (!staging && !isGpu) {
+            staging = (await this.ensureCpuStaging(image, source, dap)) ?? undefined;
+        }
+        if (!staging || (isGpu && staging.memoryReference !== source.memoryReference) ||
+            !Number.isInteger(region.x) || !Number.isInteger(region.y) ||
+            !Number.isInteger(region.width) || !Number.isInteger(region.height) ||
+            region.x < 0 || region.y < 0 || region.width <= 0 || region.height <= 0) {
+            return null;
+        }
+        const lastX = region.x + (region.width - 1) * stepX;
+        const lastY = region.y + (region.height - 1) * stepY;
+        if (!Number.isInteger(stepX) || !Number.isInteger(stepY) || stepX <= 0 || stepY <= 0 ||
+            lastX >= staging.width || lastY >= staging.height) {
+            return null;
+        }
+
+        const context = { dap, frameId: staging.frameId } as ExtractionContext;
+        return await this.withGpuLock(staging, async () => {
+            const thumbnail = stepX === source.thumbnailStepX && stepY === source.thumbnailStepY &&
+                region.x === 0 && region.y === 0 &&
+                region.width === source.thumbnailWidth && region.height === source.thumbnailHeight;
+            if (thumbnail) {
+                return await this.readSharedBuffer(staging, dap, region.width, region.height, image.channels, image.dtype);
+            }
+
+            if (stepX !== 1 || stepY !== 1 || region.width > GPU_BUFFER_WIDTH || region.height > GPU_BUFFER_HEIGHT) {
+                return await this.readResampledThumbnail(staging, dap, image, region);
+            }
+
+            if (!isGpu && image.dataSource) {
+                return await readDapImageRegion(dap, image.dataSource, region, image.channels, image.dtype);
+            }
+
+            const typeCode = (image.channels - 1) << 3;
+            const copied = await this.downloadGpuRegion(
+                image.dataSource!.expression,
+                staging.pointer,
+                region.x,
+                region.y,
+                region.width,
+                region.height,
+                typeCode,
+                staging.rowStride,
+                context
+            );
+            if (!copied) { return null; }
+            return await this.readSharedBuffer(staging, dap, region.width, region.height, image.channels, image.dtype);
+        });
+    }
+
+    private async readResampledThumbnail(
+        staging: NativeMatStaging,
+        dap: DapClient,
+        image: ImageVisualization,
+        region: ImageRegion
+    ): Promise<Uint8Array | null> {
+        if (!staging.thumbnailWidth || !staging.thumbnailHeight || !staging.thumbnailStepX ||
+            !staging.thumbnailStepY) { return null; }
+        const thumbnail = await this.readSharedBuffer(
+            staging, dap, staging.thumbnailWidth, staging.thumbnailHeight, image.channels, image.dtype);
+        if (!thumbnail) { return null; }
+        const sampleBytes = image.channels * (image.dtype === 'uint16' ? 2 : 1);
+        const output = new Uint8Array(region.width * region.height * sampleBytes);
+        for (let y = 0; y < region.height; y++) {
+            const sourceY = Math.min(staging.thumbnailHeight - 1,
+                Math.floor((region.y + y * (region.stepY ?? 1)) / staging.thumbnailStepY));
+            for (let x = 0; x < region.width; x++) {
+                const sourceX = Math.min(staging.thumbnailWidth - 1,
+                    Math.floor((region.x + x * (region.stepX ?? 1)) / staging.thumbnailStepX));
+                const sourceStart = (sourceY * staging.thumbnailWidth + sourceX) * sampleBytes;
+                const targetStart = (y * region.width + x) * sampleBytes;
+                output.set(thumbnail.subarray(sourceStart, sourceStart + sampleBytes), targetStart);
+            }
+        }
+        return output;
+    }
+
+    private async readSharedBuffer(
+        staging: NativeMatStaging,
+        dap: DapClient,
+        width: number,
+        height: number,
+        channels: number,
+        dtype: ImageVisualization['dtype']
+    ): Promise<Uint8Array | null> {
+        if (width === staging.thumbnailWidth && height === staging.thumbnailHeight && staging.thumbnailBytes) {
+            return staging.thumbnailBytes;
+        }
+        const source: DapImageDataSource = {
+            kind: 'dap',
+            expression: 'native shared image buffer',
+            frameId: staging.frameId,
+            byteLength: width * height * channels,
+            memoryReference: staging.memoryReference,
+            rowStride: staging.rowStride,
+            elementBytes: dtype === 'uint16' ? 2 : 1
+        };
+        const bytes = await readDapImageRegion(dap, source, { x: 0, y: 0, width, height }, channels, dtype);
+        if (bytes && width === staging.thumbnailWidth && height === staging.thumbnailHeight) {
+            // The fingerprint, sidebar thumbnail and main overview all use
+            // this same bounded buffer. Keep one packed copy in the extension
+            // so only the first consumer pays the DAP transfer cost.
+            staging.thumbnailBytes = bytes;
+        }
+        return bytes;
+    }
+
+    private async ensureCpuStaging(
+        image: Pick<ImageVisualization, 'name' | 'width' | 'height' | 'channels' | 'dtype' | 'dataSource'>,
+        source: NonNullable<DapImageDataSource['nativeBuffer']>,
+        dap: DapClient
+    ): Promise<NativeMatStaging | null> {
+        const key = source.stagingKey;
+        let staging = this.cpuStaging.get(key);
+        const rowStride = GPU_BUFFER_WIDTH * image.channels * (image.dataSource?.elementBytes ?? 1);
+        if (staging && staging.bufferChannels !== image.channels) {
+            this.cpuStaging.delete(key);
+            await this.releaseGpuStaging(staging);
+            staging = undefined;
+        }
+        if (!staging) {
+            const context = { dap, frameId: image.dataSource?.frameId ?? 0 } as ExtractionContext;
+            const allocation = await this.allocateGpuHostBuffer(GPU_BUFFER_BYTES, context);
+            if (!allocation) { return null; }
+            staging = {
+                pointer: allocation.pointer,
+                memoryReference: allocation.pointer,
+                capacityBytes: GPU_BUFFER_BYTES,
+                ownsBuffer: true,
+                allocationModule: allocation.module,
+                dap,
+                frameId: image.dataSource?.frameId ?? 0,
+                width: image.width,
+                height: image.height,
+                channels: image.channels,
+                rowStride,
+                thumbnailWidth: 0,
+                thumbnailHeight: 0,
+                thumbnailStepX: 0,
+                thumbnailStepY: 0,
+                bufferChannels: image.channels,
+                lock: Promise.resolve()
+            };
+            this.cpuStaging.set(key, staging);
+        }
+
+        const requestedFrameId = image.dataSource?.frameId ?? staging.frameId;
+        const sameFrame = staging.frameId === requestedFrameId;
+        const sameShape = staging.width === image.width && staging.height === image.height &&
+            staging.channels === image.channels;
+        staging.dap = dap;
+        if (sameFrame && sameShape && staging.thumbnailWidth > 0 && staging.thumbnailHeight > 0) {
+            source.memoryReference = staging.memoryReference;
+            source.capacityBytes = staging.capacityBytes;
+            source.rowStride = staging.rowStride;
+            source.thumbnailWidth = staging.thumbnailWidth;
+            source.thumbnailHeight = staging.thumbnailHeight;
+            source.thumbnailStepX = staging.thumbnailStepX;
+            source.thumbnailStepY = staging.thumbnailStepY;
+            return staging;
+        }
+        const context = { dap, frameId: staging.frameId } as ExtractionContext;
+        try {
+            const refreshed = await this.withGpuLock(staging, async () => {
+                // A sidebar thumbnail and the main overview can arrive in the
+                // same event-loop turn. Recheck after acquiring the lock so
+                // the second request does not resize the same Mat again.
+                if (staging!.frameId === requestedFrameId &&
+                    staging!.width === image.width && staging!.height === image.height &&
+                    staging!.channels === image.channels &&
+                    staging!.thumbnailWidth > 0 && staging!.thumbnailHeight > 0) {
+                    return true;
+                }
+                staging!.frameId = requestedFrameId;
+                staging!.width = image.width;
+                staging!.height = image.height;
+                staging!.channels = image.channels;
+                staging!.rowStride = rowStride;
+                return await this.refreshCpuThumbnail(
+                    staging!, image.dataSource!.expression, image, { ...context, frameId: requestedFrameId });
+            });
+            if (!refreshed) { throw new Error('cv::resize rejected by the C++ debug adapter'); }
+            source.memoryReference = staging.memoryReference;
+            source.capacityBytes = staging.capacityBytes;
+            source.rowStride = staging.rowStride;
+            source.thumbnailWidth = staging.thumbnailWidth;
+            source.thumbnailHeight = staging.thumbnailHeight;
+            source.thumbnailStepX = staging.thumbnailStepX;
+            source.thumbnailStepY = staging.thumbnailStepY;
+            return staging;
+        } catch (error) {
+            this.traceNative(`CPU thumbnail unavailable for ${image.name}`, error);
+            this.cpuStaging.delete(key);
+            await this.releaseGpuStaging(staging);
+            return null;
+        }
+    }
+
+    private async refreshCpuThumbnail(
+        staging: NativeMatStaging,
+        expression: string,
+        image: Pick<ImageVisualization, 'width' | 'height' | 'channels'>,
+        context: ExtractionContext
+    ): Promise<boolean> {
+        const step = Math.max(1, Math.ceil(Math.max(image.width, image.height) / GPU_BUFFER_WIDTH));
+        const width = Math.ceil(image.width / step);
+        const height = Math.ceil(image.height / step);
+        if (width > GPU_BUFFER_WIDTH || height > GPU_BUFFER_HEIGHT) { return false; }
+        const typeCode = (image.channels - 1) << 3;
+        const output = `cv::Mat(${height}, ${width}, ${typeCode}, (void*)${staging.pointer}, (size_t)${staging.rowStride})`;
+        const resizeExpression = `([&]() -> bool { cv::resize((${expression}), ${output}, ` +
+            `cv::Size(${width}, ${height}), 0.0, 0.0, cv::INTER_AREA); return true; })()`;
+        try {
+            const result = await this.evaluateSideEffect(resizeExpression, context);
+            const text = String(result.result ?? '').trim();
+            const success = !CUDA_EVALUATE_ERRORS.test(text) && text !== '';
+            if (success) {
+                staging.thumbnailWidth = width;
+                staging.thumbnailHeight = height;
+                staging.thumbnailStepX = step;
+                staging.thumbnailStepY = step;
+                staging.thumbnailBytes = undefined;
+            }
+            return success;
+        } catch {
+            return false;
+        }
+    }
+
+    private async downloadGpuRegion(
+        expression: string,
+        hostPointer: string,
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+        typeCode: number,
+        rowStride: number,
+        context: ExtractionContext
+    ): Promise<boolean> {
+        const matExpression = `cv::Mat(${height}, ${width}, ${typeCode}, (void*)${hostPointer}, (size_t)${rowStride})`;
+        const roiExpression = `(${expression}).rowRange(${y}, ${y + height}).colRange(${x}, ${x + width})`;
+        const started = Date.now();
+        this.trace(true, `GpuMat ROI download x=${x} y=${y} width=${width} height=${height}`);
+        try {
+            const result = await this.evaluateSideEffect(`(${roiExpression}).download(${matExpression})`, context);
+            const text = String(result.result ?? '').trim();
+            const success = !CUDA_EVALUATE_ERRORS.test(text) && text !== '';
+            this.trace(true, `GpuMat ROI download ${success ? 'accepted' : 'rejected'} (${Date.now() - started} ms)`, result);
+            return success;
+        } catch (error) {
+            this.trace(true, `GpuMat ROI download failed (${Date.now() - started} ms)`, error);
+            return false;
+        }
+    }
+
+    private async resizeGpuToHost(
+        expression: string,
+        hostPointer: string,
+        width: number,
+        height: number,
+        typeCode: number,
+        rowStride: number,
+        context: ExtractionContext
+    ): Promise<boolean> {
+        const output = `cv::Mat(${height}, ${width}, ${typeCode}, (void*)${hostPointer}, (size_t)${rowStride})`;
+        const resizeExpression = `([&]() -> bool { cv::cuda::GpuMat resized; ` +
+            `cv::cuda::resize((${expression}), resized, cv::Size(${width}, ${height}), ` +
+            `0.0, 0.0, cv::INTER_AREA); resized.download(${output}); return true; })()`;
+        const started = Date.now();
+        this.trace(true, `native GPU thumbnail resize width=${width} height=${height}`);
+        try {
+            const result = await this.evaluateSideEffect(resizeExpression, context);
+            const text = String(result.result ?? '').trim();
+            const success = !CUDA_EVALUATE_ERRORS.test(text) && text !== '';
+            this.trace(true, `native GPU thumbnail resize ${success ? 'accepted' : 'rejected'} ` +
+                `(${Date.now() - started} ms)`, result);
+            return success;
+        } catch (error) {
+            this.trace(true, `native GPU thumbnail resize failed (${Date.now() - started} ms)`, error);
+            return false;
+        }
+    }
+
+    private async fingerprintNativeThumbnail(
+        dap: DapClient,
+        staging: NativeMatStaging,
+        metadata: MatMetadata,
+        expression: string
+    ): Promise<string | null> {
+        const thumbnail = await this.readSharedBuffer(
+            staging, dap, staging.thumbnailWidth, staging.thumbnailHeight, metadata.channels, 'uint8');
+        if (!thumbnail) { return null; }
+        const hash = createHash('sha256');
+        hash.update(`${metadata.width}x${metadata.height}:${metadata.channels}:uint8:` +
+            `${metadata.channels === 1 ? 'gray' : (metadata.channels === 4 ? 'bgra' : 'bgr')}:`);
+        hash.update(thumbnail);
+        this.trace(true, `fingerprinted native thumbnail for ${expression}`);
+        return hash.digest('hex').slice(0, 24);
+    }
+
+    private async withGpuLock<T>(staging: NativeMatStaging, operation: () => Promise<T>): Promise<T> {
+        const previous = staging.lock;
+        let release!: () => void;
+        staging.lock = new Promise<void>(resolve => { release = resolve; });
+        await previous;
+        try {
+            return await operation();
+        } finally {
+            release();
+        }
     }
 
     private async ensureGpuStaging(
         expression: string,
         metadata: MatMetadata,
         context: ExtractionContext
-    ): Promise<GpuMatStaging | null> {
+    ): Promise<NativeMatStaging | null> {
         const started = Date.now();
         const key = `${context.dap.session.id}:${expression}`;
-        const rowStride = metadata.width * metadata.channels;
+        const rowStride = GPU_BUFFER_WIDTH * metadata.channels * metadata.elementBytes;
         let staging = this.gpuStaging.get(key);
-        const shapeChanged = staging && (staging.width !== metadata.width ||
-            staging.height !== metadata.height || staging.channels !== metadata.channels);
+        const shapeChanged = staging && staging.bufferChannels !== metadata.channels;
         if (shapeChanged && staging) {
-            this.trace(true, `staging shape changed; releasing old buffer key=${key}`);
+            this.trace(true, `shared buffer channel count changed; releasing old buffer key=${key}`);
             await this.releaseGpuStaging(staging);
             this.gpuStaging.delete(key);
             staging = undefined;
         }
 
         if (!staging) {
-            const totalBytes = metadata.width * metadata.height * metadata.channels * metadata.elementBytes;
-            this.trace(true, `staging allocate start bytes=${totalBytes}`);
-            const allocation = await this.allocateGpuHostBuffer(totalBytes, context);
+            this.trace(true, `shared buffer allocate start bytes=${GPU_BUFFER_BYTES}`);
+            const allocation = await this.allocateGpuHostBuffer(GPU_BUFFER_BYTES, context);
             if (!allocation) {
-                this.trace(true, `staging allocate failed (${Date.now() - started} ms)`);
+                this.trace(true, `shared buffer allocate failed (${Date.now() - started} ms)`);
                 return null;
             }
-            this.trace(true, `staging allocate ok pointer=${allocation.pointer} module=${allocation.module ?? '<unqualified>'}`);
+            this.trace(true, `shared buffer allocate ok pointer=${allocation.pointer} module=${allocation.module ?? '<unqualified>'}`);
             staging = {
                 pointer: allocation.pointer,
                 memoryReference: allocation.pointer,
+                capacityBytes: GPU_BUFFER_BYTES,
                 ownsBuffer: true,
                 allocationModule: allocation.module,
                 dap: context.dap,
@@ -197,54 +605,67 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 width: metadata.width,
                 height: metadata.height,
                 channels: metadata.channels,
-                rowStride
+                rowStride,
+                thumbnailWidth: 0,
+                thumbnailHeight: 0,
+                thumbnailStepX: 0,
+                thumbnailStepY: 0,
+                bufferChannels: metadata.channels,
+                lock: Promise.resolve()
             };
             this.gpuStaging.set(key, staging);
         }
 
         staging.dap = context.dap;
         staging.frameId = context.frameId;
+        staging.width = metadata.width;
+        staging.height = metadata.height;
+        staging.channels = metadata.channels;
+        staging.rowStride = rowStride;
         try {
-            this.trace(true, `device metadata resolve start expression=${expression}`);
-            const device = await this.resolveGpuDeviceBuffer(expression, context);
-            if (!device) { throw new Error('GpuMat device pointer is unavailable.'); }
-            this.trace(true, `device metadata resolve ok pointer=${device.pointer} step=${device.step}`);
-            staging.deviceMemoryReference = device.pointer;
-
-            this.trace(true, 'cuda host copy start');
-            if (await this.copyGpuToHost(staging.pointer, device.pointer, device.step, metadata, context)) {
-                this.trace(true, `cuda host copy ok (${Date.now() - started} ms)`);
-                staging.memoryReference = staging.pointer;
-                staging.ownsBuffer = true;
-                return staging;
+            const refreshed = await this.withGpuLock(staging, () =>
+                this.refreshGpuThumbnail(staging!, expression, metadata, context));
+            if (!refreshed) {
+                throw new Error('cv::cuda::resize/GpuMat::download could not create the native thumbnail buffer.');
             }
-            this.trace(true, 'cuda host copy unavailable; download fallback start');
-            if (await this.downloadGpuToHost(expression, staging.pointer, metadata, context)) {
-                this.trace(true, `GpuMat::download ok (${Date.now() - started} ms)`);
-                staging.memoryReference = staging.pointer;
-                staging.ownsBuffer = true;
-                return staging;
-            }
-
-            // Only CUDA-aware debuggers can normally read a device pointer.
-            if (await this.canReadDeviceMemory(device.pointer, context)) {
-                this.trace(true, `device readMemory fallback available (${Date.now() - started} ms)`);
-                await this.releaseGpuStaging(staging);
-                this.gpuStaging.delete(key);
-                staging.memoryReference = device.pointer;
-                staging.ownsBuffer = false;
-                return staging;
-            }
-            throw new Error('cudaMemcpy2D/cudaMemcpy and GpuMat::download() were unavailable.');
+            this.trace(true, `native thumbnail ready ${staging.thumbnailWidth}x${staging.thumbnailHeight} ` +
+                `step=${staging.thumbnailStepX} (${Date.now() - started} ms)`);
+            return staging;
         } catch (error) {
-            this.trace(true, `staging failed (${Date.now() - started} ms)`, error);
+            this.trace(true, `shared buffer refresh failed (${Date.now() - started} ms)`, error);
             this.gpuStaging.delete(key);
             await this.releaseGpuStaging(staging);
             throw error;
         }
     }
 
-    private async releaseGpuStaging(staging: GpuMatStaging): Promise<void> {
+    private async refreshGpuThumbnail(
+        staging: NativeMatStaging,
+        expression: string,
+        metadata: MatMetadata,
+        context: ExtractionContext
+    ): Promise<boolean> {
+        const step = Math.max(1, Math.ceil(Math.max(metadata.width, metadata.height) / GPU_BUFFER_WIDTH));
+        const width = Math.ceil(metadata.width / step);
+        const height = Math.ceil(metadata.height / step);
+        if (width > GPU_BUFFER_WIDTH || height > GPU_BUFFER_HEIGHT) { return false; }
+
+        const typeCode = ((metadata.channels - 1) << 3) | metadata.depth;
+        const success = step === 1
+            ? await this.downloadGpuRegion(expression, staging.pointer, 0, 0, width, height,
+                typeCode, staging.rowStride, context)
+            : await this.resizeGpuToHost(expression, staging.pointer, width, height,
+                typeCode, staging.rowStride, context);
+        if (!success) { return false; }
+        staging.thumbnailWidth = width;
+        staging.thumbnailHeight = height;
+        staging.thumbnailStepX = step;
+        staging.thumbnailStepY = step;
+        staging.thumbnailBytes = undefined;
+        return true;
+    }
+
+    private async releaseGpuStaging(staging: NativeMatStaging): Promise<void> {
         if (!staging.ownsBuffer) { return; }
         const context = { dap: staging.dap, frameId: staging.frameId } as ExtractionContext;
         const module = staging.allocationModule ? `{,,${staging.allocationModule}}` : '';
@@ -264,13 +685,17 @@ export class OpenCvMatExtractor implements ContainerExtractor {
     ): Promise<{ pointer: string; module?: string } | null> {
         const sessionId = context.dap.session.id;
         const cached = this.gpuModuleCache.get(sessionId) ?? {};
-        const modulesStarted = Date.now();
-        this.trace(true, 'getLoadedModules start');
-        const modules = await context.dap.getLoadedModules().catch(error => {
-            this.trace(true, 'getLoadedModules failed', error);
-            return [];
-        });
-        this.trace(true, `getLoadedModules ok count=${modules.length} (${Date.now() - modulesStarted} ms)`, modules);
+        let modules = cached.loadedModules;
+        if (!modules) {
+            const modulesStarted = Date.now();
+            this.trace(true, 'getLoadedModules start');
+            modules = await Promise.resolve().then(() => context.dap.getLoadedModules()).catch(error => {
+                this.trace(true, 'getLoadedModules failed', error);
+                return [];
+            });
+            this.gpuModuleCache.set(sessionId, { ...cached, loadedModules: modules });
+            this.trace(true, `getLoadedModules ok count=${modules.length} (${Date.now() - modulesStarted} ms)`, modules);
+        }
         const opencvModules = modules.filter(module => /^opencv_/i.test(module));
         const candidates = [cached.allocModule, '', ...opencvModules]
             .filter((module, index, all) => module !== undefined && all.indexOf(module) === index);
@@ -286,7 +711,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 const pointer = this.pointerFromEvaluate(result);
                 if (pointer && !/^0x0+$/i.test(pointer)) {
                     this.trace(true, `fastMalloc success module=${module || '<unqualified>'} pointer=${pointer} (${Date.now() - attemptStarted} ms)`);
-                    this.gpuModuleCache.set(sessionId, { ...cached, allocModule: module });
+                    this.gpuModuleCache.set(sessionId, { ...cached, loadedModules: modules, allocModule: module });
                     return { pointer, module };
                 }
                 this.trace(true, `fastMalloc returned unusable result module=${module || '<unqualified>'} (${Date.now() - attemptStarted} ms)`, result);
@@ -297,125 +722,6 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         }
         this.trace(true, 'fastMalloc exhausted all candidates');
         return null;
-    }
-
-    private async resolveGpuDeviceBuffer(
-        expression: string,
-        context: ExtractionContext
-    ): Promise<{ pointer: string; step: number } | null> {
-        const started = Date.now();
-        try {
-            const [data, step] = await Promise.all([
-                context.dap.evaluate(`(long long)${expression}.data`, context.frameId, 'repl'),
-                context.dap.evaluate(`(long long)${expression}.step`, context.frameId, 'repl')
-            ]);
-            const pointer = this.pointerFromEvaluate(data);
-            const stride = this.parseInteger(step.result);
-            const resolved = pointer && stride && stride > 0 ? { pointer, step: stride } : null;
-            this.trace(true, `device pointer parse ${resolved ? 'ok' : 'failed'} (${Date.now() - started} ms)`, {
-                dataResult: data.result,
-                dataMemoryReference: data.memoryReference,
-                stepResult: step.result,
-                pointer,
-                stride
-            });
-            return resolved;
-        } catch (error) {
-            this.trace(true, `device pointer evaluate failed (${Date.now() - started} ms)`, error);
-            return null;
-        }
-    }
-
-    private async copyGpuToHost(
-        hostPointer: string,
-        devicePointer: string,
-        deviceStep: number,
-        metadata: MatMetadata,
-        context: ExtractionContext
-    ): Promise<boolean> {
-        const sessionId = context.dap.session.id;
-        const cached = this.gpuModuleCache.get(sessionId) ?? {};
-        const modules = await context.dap.getLoadedModules().catch(error => {
-            this.trace(true, 'CUDA getLoadedModules failed', error);
-            return [];
-        });
-        const cudaModules = modules.filter(module => {
-            const lower = module.toLowerCase();
-            return /cudart|cublas|cusolver|cufft|nvrtc|nvcuda|cudnn/.test(lower) ||
-                /\.exe$/i.test(lower) || /^opencv_/i.test(module);
-        });
-        const candidates = [cached.cudaCopyModule, ...cudaModules, '']
-            .filter((module, index, all) => module !== undefined && all.indexOf(module) === index);
-        const widthBytes = metadata.width * metadata.channels * metadata.elementBytes;
-        const totalBytes = widthBytes * metadata.height;
-        const fptr2d = '(int(__cdecl*)(void*,unsigned __int64,const void*,unsigned __int64,unsigned __int64,unsigned __int64,int))';
-        const fptr1d = '(int(__cdecl*)(void*,const void*,unsigned __int64,int))';
-
-        for (const module of candidates) {
-            const contextOperator = module ? `{,,${module}}` : '';
-            const expressions = [
-                `(${fptr2d}(${contextOperator}cudaMemcpy2D))((void*)${hostPointer}, (unsigned __int64)${widthBytes}, (const void*)${devicePointer}, (unsigned __int64)${deviceStep}, (unsigned __int64)${widthBytes}, (unsigned __int64)${metadata.height}, 2)`
-            ];
-            if (deviceStep === widthBytes) {
-                expressions.push(`(${fptr1d}(${contextOperator}cudaMemcpy))((void*)${hostPointer}, (const void*)${devicePointer}, (unsigned __int64)${totalBytes}, 2)`);
-            }
-            for (const expression of expressions) {
-                const attemptStarted = Date.now();
-                this.trace(true, `CUDA copy attempt module=${module || '<unqualified>'} kind=${expression.includes('cudaMemcpy2D') ? 'cudaMemcpy2D' : 'cudaMemcpy'}`);
-                try {
-                    const result = await this.evaluateSideEffect(expression, context);
-                    const text = String(result.result ?? '').trim();
-                    if (!CUDA_EVALUATE_ERRORS.test(text) && (/^0\b/.test(text) || /cudaSuccess/i.test(text))) {
-                        this.trace(true, `CUDA copy success module=${module || '<unqualified>'} result=${text} (${Date.now() - attemptStarted} ms)`);
-                        this.gpuModuleCache.set(sessionId, { ...cached, cudaCopyModule: module });
-                        return true;
-                    }
-                    this.trace(true, `CUDA copy rejected module=${module || '<unqualified>'} result=${text} (${Date.now() - attemptStarted} ms)`, result);
-                } catch (error) {
-                    this.trace(true, `CUDA copy failed module=${module || '<unqualified>'} (${Date.now() - attemptStarted} ms)`, error);
-                    // Probe the next CUDA symbol/module combination.
-                }
-            }
-        }
-        this.trace(true, 'CUDA copy exhausted all candidates');
-        return false;
-    }
-
-    private async downloadGpuToHost(
-        expression: string,
-        hostPointer: string,
-        metadata: MatMetadata,
-        context: ExtractionContext
-    ): Promise<boolean> {
-        const typeCode = ((metadata.channels - 1) << 3) | metadata.depth;
-        const rowBytes = metadata.width * metadata.channels * metadata.elementBytes;
-        const matExpression = `cv::Mat(${metadata.height}, ${metadata.width}, ${typeCode}, (void*)${hostPointer}, (unsigned __int64)${rowBytes})`;
-        const started = Date.now();
-        this.trace(true, `GpuMat::download attempt expression=${expression} rows=${metadata.height} cols=${metadata.width} rowBytes=${rowBytes}`);
-        try {
-            const result = await this.evaluateSideEffect(`(${expression}).download(${matExpression})`, context);
-            const text = String(result.result ?? '').trim();
-            const success = !CUDA_EVALUATE_ERRORS.test(text) && text !== '';
-            this.trace(true, `GpuMat::download ${success ? 'accepted' : 'rejected'} result=${text} (${Date.now() - started} ms)`, result);
-            return success;
-        } catch (error) {
-            this.trace(true, `GpuMat::download failed (${Date.now() - started} ms)`, error);
-            return false;
-        }
-    }
-
-    private async canReadDeviceMemory(pointer: string, context: ExtractionContext): Promise<boolean> {
-        const started = Date.now();
-        this.trace(true, `device readMemory fallback start pointer=${pointer}`);
-        try {
-            const result = await context.dap.readMemory(pointer, 1);
-            const success = Boolean(result.data);
-            this.trace(true, `device readMemory fallback ${success ? 'accepted' : 'rejected'} (${Date.now() - started} ms)`, result);
-            return success;
-        } catch (error) {
-            this.trace(true, `device readMemory fallback failed (${Date.now() - started} ms)`, error);
-            return false;
-        }
     }
 
     private async evaluateSideEffect(
@@ -608,6 +914,14 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             imageWatchLog(`[Image Watch][GpuMat] ${message}`);
         } else {
             imageWatchWarn(`[Image Watch][GpuMat] ${message}`, details);
+        }
+    }
+
+    private traceNative(message: string, details?: unknown): void {
+        if (details === undefined) {
+            imageWatchLog(`[Image Watch][OpenCV native] ${message}`);
+        } else {
+            imageWatchWarn(`[Image Watch][OpenCV native] ${message}`, details);
         }
     }
 }

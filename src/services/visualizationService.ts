@@ -51,6 +51,15 @@ export class VisualizationService {
         if (!isDebugSessionStopped(session.id)) {
             throw new NoActiveFrameError('Pause the debugger before reading image data.');
         }
+        if (image.dataSource.nativeBuffer) {
+            const provider = this.registry.find(session);
+            const nativeBytes = await provider?.readImageRegion?.(image, session, region);
+            if (nativeBytes) { return nativeBytes; }
+            // CPU cv::Mat native thumbnailing is an opportunistic fast path.
+            // If an adapter does not permit side-effecting cv::resize, retain
+            // the original lazy DAP memory path instead of failing the view.
+            if (image.dataSource.nativeBuffer.kind !== 'opencv-cpu') { return null; }
+        }
         const dap = new DapClient(session);
         return await readDapImageRegion(
             dap,

@@ -63,7 +63,10 @@ export class DapClient {
             });
             try {
                 const response = await Promise.race([request, timeout]);
-                imageWatchLog(`[Image Watch][DAP] ${label} <- ${command} (${Date.now() - requestStarted} ms)`, response);
+                imageWatchLog(
+                    `[Image Watch][DAP] ${label} <- ${command} (${Date.now() - requestStarted} ms)`,
+                    DapClient.summarizeDapResponse(command, response)
+                );
                 return response;
             } catch (error) {
                 imageWatchWarn(`[Image Watch][DAP] ${label} failed (${Date.now() - requestStarted} ms)`, error);
@@ -73,6 +76,16 @@ export class DapClient {
                 request.then(release, release);
             }
         });
+    }
+
+    private static summarizeDapResponse(command: string, response: unknown): unknown {
+        if (command !== 'readMemory' || !response || typeof response !== 'object') { return response; }
+        const value = response as { data?: unknown };
+        if (typeof value.data !== 'string') { return response; }
+        return {
+            ...value,
+            data: `<base64 ${value.data.length} chars>`
+        };
     }
 
     public async getActiveFrameId(): Promise<number | null> {

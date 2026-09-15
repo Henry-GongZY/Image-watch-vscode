@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
-import { VisualizationItem } from '../../core/visualization';
+import { ImageVisualization, VisualizationItem } from '../../core/visualization';
+import type { ImageRegion } from '../../debug/imageRegion';
 import { DapVariable } from '../../debug/types';
 import { ContainerExtractor, DebugVisualizationProvider, ExtractionContext, ExtractionTarget } from '../types';
 import { isCppDebugSession } from './cppDialect';
@@ -66,6 +67,18 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
         for (const extractor of this.extractors) {
             await extractor.disposeSession?.(sessionId);
         }
+    }
+
+    public async readImageRegion(
+        image: ImageVisualization,
+        session: vscode.DebugSession,
+        region: ImageRegion
+    ): Promise<Uint8Array | null> {
+        for (const extractor of this.extractors) {
+            const bytes = await extractor.readImageRegion?.(image, session, region);
+            if (bytes) { return bytes; }
+        }
+        return null;
     }
 
     private async extractTarget(target: ExtractionTarget, context: ExtractionContext): Promise<VisualizationItem | null> {
