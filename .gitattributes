@@ -1,0 +1,2 @@
+examples/cpp/*.cpp linguist-detectable=true
+examples/python/*.py linguist-detectable=true
