@@ -1,5 +1,9 @@
 export function getImageRendererHelpersScript(): string {
     return /* js */`
+function binaryPixels(message) {
+  return message.pixelData instanceof ArrayBuffer ? new Uint8Array(message.pixelData) : null;
+}
+
 function prepareHiDpiCanvas(canvas, width, height) {
   const displayWidth = Math.max(1, Math.round(width));
   const displayHeight = Math.max(1, Math.round(height));

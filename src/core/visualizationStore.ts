@@ -195,13 +195,14 @@ export class VisualizationStore {
         if (!isImageVisualization(current) || !isImageVisualization(incoming)) {
             return { ...incoming, id: current.id };
         }
-        if (this.sameVisibleContent(current, incoming) && current.encoding === 'base64' &&
+        if (this.sameVisibleContent(current, incoming) && (current.encoding === 'base64' || current.encoding === 'raw') &&
             incoming.encoding === 'dap' && !incoming.base64Data) {
             return {
                 ...incoming,
                 id: current.id,
                 encoding: current.encoding,
                 base64Data: current.base64Data,
+                pixelData: current.pixelData,
                 dataSource: incoming.dataSource
             };
         }

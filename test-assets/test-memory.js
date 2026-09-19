@@ -1,0 +1,290 @@
+const assert = require('node:assert/strict');
+const vscode = require('./vscode-stub');
+const { exactArrayBuffer } = require('../out/core/binary');
+const { VisualizationStore } = require('../out/core/visualizationStore');
+const { VisualizationService } = require('../out/services/visualizationService');
+const { ProviderRegistry } = require('../out/providers/providerRegistry');
+const { OpenCvMatExtractor } = require('../out/providers/cpp/openCvMatExtractor');
+const { ImageWatchPanel } = require('../out/imageWatchPanel');
+const { pauseDebugSession, startDebugSession, stopDebugSession, updateDebugSessionState } = require('../out/debug/sessionState');
+const { flushNativeCleanup, discardNativeCleanup } = require('../out/debug/nativeResourceCleanup');
+const { DapRequestTimeoutError } = require('../out/debug/dapClient');
+const { getImageRendererHelpersScript } = require('../out/webview/imageRendererScript');
+const { getViewportRendererScript } = require('../out/webview/viewportRendererScript');
+const { getWebviewHtml } = require('../out/webviewTemplate');
+
+const tests = [];
+const test = (name, run) => tests.push({ name, run });
+const tick = () => new Promise(resolve => setImmediate(resolve));
+function deferred() {
+    let resolve, reject;
+    const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+    return { promise, resolve, reject };
+}
+function image(id = 'image') {
+    return {
+        id, name: id, kind: 'image', source: 'watch', encoding: 'dap', isFile: false,
+        width: 2, height: 2, channels: 3, dtype: 'uint8', channelOrder: 'rgb',
+        contentFingerprint: 'content',
+        dataSource: { expression: id, frameId: 7, byteLength: 12,
+            nativeBuffer: { kind: 'opencv-gpu', stagingKey: id } }
+    };
+}
+const region = { x: 0, y: 0, width: 2, height: 2 };
+function service(read, retain = async () => {}) {
+    return new VisualizationService(new ProviderRegistry([{
+        supports: () => true, readImageRegion: read, retainNativeBuffers: retain
+    }]));
+}
+function nativeFixture(id) {
+    pauseDebugSession(id);
+    const frees = [];
+    const extractor = new OpenCvMatExtractor();
+    const staging = {
+        pointer: '0x7000', ownsBuffer: true, lock: Promise.resolve(),
+        thumbnailBytes: new Uint8Array(12), frameId: 7,
+        dap: { session: { id }, getActiveFrameId: async () => 99,
+            evaluate: async (expression, frameId) => { frees.push({ expression, frameId }); return { result: '' }; } }
+    };
+    extractor.gpuStaging.set('image', staging);
+    return { extractor, staging, frees };
+}
+function panelFixture(svc, sessionId) {
+    const messages = [];
+    let close;
+    const panel = new ImageWatchPanel({
+        webview: { onDidReceiveMessage() {}, postMessage(message) { messages.push(message); return Promise.resolve(true); } },
+        onDidDispose(callback) { close = callback; }
+    });
+    panel.visualizationService = svc;
+    vscode.debug.activeDebugSession = { id: sessionId };
+    pauseDebugSession(sessionId);
+    return { panel, messages, close };
+}
+
+test('binary transport reuses full buffers and isolates subarray/pool bytes', () => {
+    const owned = new Uint8Array([1, 2, 3, 4]);
+    assert.equal(exactArrayBuffer(owned), owned.buffer);
+    const sliced = exactArrayBuffer(owned.subarray(1, 3));
+    assert.deepEqual([...new Uint8Array(sliced)], [2, 3]);
+    assert.notEqual(sliced, owned.buffer);
+    const pooled = Buffer.from([5, 6, 7]);
+    assert.equal(exactArrayBuffer(pooled).byteLength, 3);
+});
+
+test('unchanged refresh preserves the binary payload without copying', () => {
+    const store = new VisualizationStore();
+    const original = { ...image(), encoding: 'raw', pixelData: new ArrayBuffer(12) };
+    store.upsert(original, 'watch:image');
+    store.reconcileItem('watch:image', { ...image('new-id'), name: 'image', watchStatus: 'normal' });
+    assert.equal(store.list()[0].encoding, 'raw');
+    assert.equal(store.list()[0].pixelData, original.pixelData);
+});
+
+test('concurrent identical regions share one read, later reads are fresh', async () => {
+    const wait = deferred();
+    let calls = 0;
+    const svc = service(() => { calls++; return wait.promise; });
+    const session = { id: 'dedup' };
+    pauseDebugSession(session.id);
+    const img = image();
+    const first = svc.readImageRegion(img, session, region);
+    const second = svc.readImageRegion(img, session, { ...region, stepX: 1, stepY: 1 });
+    assert.equal(calls, 1);
+    const pixels = new Uint8Array(12);
+    wait.resolve(pixels);
+    assert.equal(await first, pixels);
+    assert.equal(await second, pixels);
+    await svc.readImageRegion(img, session, region);
+    assert.equal(calls, 2);
+});
+
+test('deduplication isolates regions, image generations, stops and sessions', async () => {
+    const wait = deferred();
+    let calls = 0;
+    const svc = service(() => { calls++; return wait.promise; });
+    const session = { id: 'generations' };
+    const otherSession = { id: 'other-session' };
+    pauseDebugSession(session.id);
+    pauseDebugSession(otherSession.id);
+    const img = image();
+    const reads = [svc.readImageRegion(img, session, region),
+        svc.readImageRegion(img, session, { ...region, width: 1 }),
+        svc.readImageRegion({ ...img }, session, region),
+        svc.readImageRegion(img, otherSession, region)];
+    updateDebugSessionState(session.id, { type: 'event', event: 'stopped' });
+    reads.push(svc.readImageRegion(img, session, region));
+    assert.equal(calls, 5);
+    wait.resolve(new Uint8Array(12));
+    await Promise.all(reads);
+});
+
+test('failed shared reads are removed and can be retried', async () => {
+    const wait = deferred();
+    let calls = 0;
+    const svc = service(() => ++calls === 1 ? wait.promise : Promise.resolve(new Uint8Array(12)));
+    const session = { id: 'failure' };
+    pauseDebugSession(session.id);
+    const img = image();
+    const results = Promise.allSettled([svc.readImageRegion(img, session, region), svc.readImageRegion(img, session, region)]);
+    wait.reject(new Error('read failed'));
+    assert((await results).every(result => result.status === 'rejected'));
+    await svc.readImageRegion(img, session, region);
+    assert.equal(calls, 2);
+});
+
+test('native buffers survive shared owners, then release once with a current frame', async () => {
+    const { extractor, staging, frees } = nativeFixture('owners');
+    const svc = service(async () => new Uint8Array(12), keys => extractor.retainNativeBuffers(keys));
+    await svc.retainImages([image(), { ...image(), id: 'scan-image', source: 'scan' }]);
+    await svc.retainImages([image()]);
+    assert.equal(frees.length, 0);
+    await svc.retainImages([]);
+    await svc.retainImages([]);
+    assert.equal(extractor.gpuStaging.size, 0);
+    assert.equal(staging.thumbnailBytes, undefined);
+    assert.equal(frees.length, 1);
+    assert.equal(frees[0].frameId, 99);
+});
+
+test('running-target cleanup is deferred across panel lifetime and released next pause', async () => {
+    const { extractor, staging, frees } = nativeFixture('deferred');
+    startDebugSession('deferred');
+    await extractor.retainNativeBuffers(new Set());
+    assert.equal(staging.thumbnailBytes, undefined);
+    assert.equal(frees.length, 0);
+    pauseDebugSession('deferred');
+    await Promise.all([flushNativeCleanup('deferred'), flushNativeCleanup('deferred')]);
+    assert.equal(frees.length, 1);
+});
+
+test('ended sessions discard deferred pointers', async () => {
+    const { extractor, frees } = nativeFixture('ended');
+    startDebugSession('ended');
+    await extractor.retainNativeBuffers(new Set());
+    stopDebugSession('ended');
+    discardNativeCleanup('ended');
+    pauseDebugSession('ended');
+    await flushNativeCleanup('ended');
+    assert.equal(frees.length, 0);
+});
+
+test('an ambiguous free timeout is never retried or sent in a second context', async () => {
+    const { extractor, staging } = nativeFixture('timeout');
+    let calls = 0;
+    staging.dap.evaluate = async () => { calls++; throw new DapRequestTimeoutError('evaluate', 3); };
+    await extractor.retainNativeBuffers(new Set());
+    await flushNativeCleanup('timeout');
+    assert.equal(calls, 1);
+});
+
+test('panel transports bytes with independent response ids for shared reads', async () => {
+    const wait = deferred();
+    let calls = 0;
+    const fixture = panelFixture(service(() => { calls++; return wait.promise; }), 'panel-binary');
+    fixture.panel.store.upsert(image());
+    const first = fixture.panel.readImageRegion({ ...region, imageId: 'image', requestId: 'first' });
+    const second = fixture.panel.readImageRegion({ ...region, imageId: 'image', requestId: 'second' });
+    assert.equal(calls, 1);
+    const pixels = new Uint8Array(12);
+    wait.resolve(pixels);
+    await Promise.all([first, second]);
+    assert.deepEqual(fixture.messages.map(message => message.requestId), ['first', 'second']);
+    for (const message of fixture.messages) {
+        assert.equal(message.pixelData, pixels.buffer);
+        assert.equal(message.base64Data, undefined);
+    }
+});
+
+test('deleting during a read waits to release and suppresses stale pixel responses', async () => {
+    const { extractor, frees } = nativeFixture('during-read');
+    const wait = deferred();
+    const fixture = panelFixture(service(() => wait.promise, keys => extractor.retainNativeBuffers(keys)), 'during-read');
+    fixture.panel.store.upsert(image());
+    const read = fixture.panel.readImageRegion({ ...region, imageId: 'image', requestId: 'read' });
+    await fixture.panel.handleMessage({ type: 'removeImage', id: 'image' });
+    assert.equal(frees.length, 0);
+    wait.resolve(new Uint8Array(12));
+    await read;
+    await tick();
+    assert.equal(frees.length, 1);
+    assert(!fixture.messages.some(message => message.type === 'imageRegion'));
+});
+
+test('clear and close release buffers, including closing while running', async () => {
+    for (const action of ['clear', 'close']) {
+        const id = 'panel-' + action;
+        const { extractor, frees } = nativeFixture(id);
+        const fixture = panelFixture(service(async () => null, keys => extractor.retainNativeBuffers(keys)), id);
+        fixture.panel.store.upsert(image());
+        if (action === 'close') { startDebugSession(id); fixture.close(); }
+        else fixture.panel.clearImages();
+        await tick();
+        assert.equal(fixture.panel.store.list().length, 0);
+        if (action === 'close') {
+            assert.equal(frees.length, 0);
+            pauseDebugSession(id);
+            await flushNativeCleanup(id);
+        }
+        assert.equal(frees.length, 1);
+    }
+});
+
+test('clearing during extraction cannot resurrect its result', async () => {
+    const wait = deferred();
+    const svc = service(async () => null);
+    svc.extractExpression = () => wait.promise;
+    const { panel } = panelFixture(svc, 'extract-clear');
+    const extraction = panel.addToWatchList('image');
+    panel.clearImages();
+    wait.resolve(image());
+    await extraction;
+    assert.equal(panel.store.list().length, 0);
+});
+
+test('viewport and sidebar consume binary uint16 data without Base64 decoding', () => {
+    const saved = { window: global.window, document: global.document,
+        requestAnimationFrame: global.requestAnimationFrame, cancelAnimationFrame: global.cancelAnimationFrame };
+    const draws = [];
+    global.window = { devicePixelRatio: 1 };
+    global.requestAnimationFrame = () => 1;
+    global.cancelAnimationFrame = () => {};
+    global.document = { createElement: () => ({ getContext: () => ({
+        createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+        putImageData: pixels => draws.push([...pixels.data])
+    }) }) };
+    try {
+        const create = new Function(getImageRendererHelpersScript() + getViewportRendererScript() + ';return createViewportRenderer;')();
+        const renderer = create({ pane: { clientWidth: 100, clientHeight: 100 }, canvas: { style: {} },
+            tooltip: { style: {} }, pixelBar: {}, requestRegion: () => 'overview' });
+        renderer.setImage({ ...image(), channels: 1, dtype: 'uint16', width: 1, height: 1 });
+        renderer.handleRegionMessage({ type: 'imageRegion', requestId: 'overview', imageId: 'image',
+            width: 1, height: 1, pixelData: new Uint8Array([255, 255]).buffer });
+        assert.deepEqual(draws[0], [255, 255, 255, 255]);
+        assert.equal(renderer.getHistogramBins()[255], 1);
+
+        const html = getWebviewHtml();
+        const handler = html.slice(html.indexOf('function handleThumbnailMessage'), html.indexOf('function drawPackedThumbnailForImage'));
+        const makeHandler = new Function('images', getImageRendererHelpersScript() + `
+            const thumbnailPending = new Map([['thumbnail_1', { id: 'image', fingerprint: 'content', width: 1, height: 1, channels: 1, dtype: 'uint16' }]]);
+            const thumbnailQueued = new Set(['image']), thumbnailCache = new Map();
+            let thumbnailActiveCount = 1;
+            function drawPackedThumbnailForImage() {}
+            function pumpThumbnailRequests() {}
+            function requestRawThumbnail() { throw new Error('unexpected retry'); }
+            ${handler}
+            return { handleThumbnailMessage, thumbnailCache };`);
+        const runtime = makeHandler([image()]);
+        const pixelData = new Uint8Array([0, 128]).buffer;
+        assert(runtime.handleThumbnailMessage({ type: 'imageRegion', requestId: 'thumbnail_1', width: 1, height: 1, pixelData }));
+        assert.equal(runtime.thumbnailCache.get('image').bytes.buffer, pixelData);
+    } finally { Object.assign(global, saved); }
+});
+
+(async () => {
+    for (const { name, run } of tests) {
+        await run();
+        console.log('  PASS:', name);
+    }
+    console.log(`\nMemory lifecycle tests: ${tests.length} passed, 0 failed`);
+})().catch(error => { console.error(error); process.exitCode = 1; });

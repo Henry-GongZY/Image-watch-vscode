@@ -30,6 +30,7 @@ export interface ContainerExtractor {
     ): Promise<Uint8Array | null>;
     /** Release any debugger-side resources retained by this extractor. */
     disposeSession?(sessionId: string): Promise<void>;
+    retainNativeBuffers?(keys: ReadonlySet<string>): Promise<void>;
 }
 
 export interface DebugVisualizationProvider {
@@ -47,4 +48,5 @@ export interface DebugVisualizationProvider {
         region: ImageRegion
     ): Promise<Uint8Array | null>;
     disposeSession?(sessionId: string): Promise<void>;
+    retainNativeBuffers?(keys: ReadonlySet<string>): Promise<void>;
 }

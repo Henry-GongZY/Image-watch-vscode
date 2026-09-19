@@ -2,7 +2,9 @@ import { createHash } from 'crypto';
 import { DapImageDataSource, ImageVisualization } from '../../core/visualization';
 import { isValidImageSize } from '../../core/imageLayout';
 import { fingerprintDapImage } from '../../debug/imageFingerprint';
-import { DapClient } from '../../debug/dapClient';
+import { DapClient, DapTargetRunningError } from '../../debug/dapClient';
+import { deferNativeCleanup } from '../../debug/nativeResourceCleanup';
+import { isDebugSessionStopped } from '../../debug/sessionState';
 import { ImageRegion, readDapImageRegion } from '../../debug/imageRegion';
 import { DapVariable } from '../../debug/types';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
@@ -235,6 +237,19 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         this.gpuModuleCache.delete(sessionId);
     }
 
+    public async retainNativeBuffers(keys: ReadonlySet<string>): Promise<void> {
+        const releases: Promise<void>[] = [];
+        for (const buffers of [this.cpuStaging, this.gpuStaging]) {
+            for (const [key, staging] of buffers) {
+                if (keys.has(key)) { continue; }
+                buffers.delete(key);
+                staging.thumbnailBytes = undefined;
+                releases.push(this.releaseGpuStaging(staging));
+            }
+        }
+        await Promise.all(releases);
+    }
+
     public async readImageRegion(
         image: ImageVisualization,
         session: import('vscode').DebugSession,
@@ -259,7 +274,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         if (!staging && !isGpu) {
             staging = (await this.ensureCpuStaging(image, source, dap)) ?? undefined;
         }
-        if (!staging || (isGpu && staging.memoryReference !== source.memoryReference) ||
+        if (!staging || !staging.ownsBuffer || (isGpu && staging.memoryReference !== source.memoryReference) ||
             !Number.isInteger(region.x) || !Number.isInteger(region.y) ||
             !Number.isInteger(region.width) || !Number.isInteger(region.height) ||
             region.x < 0 || region.y < 0 || region.width <= 0 || region.height <= 0) {
@@ -581,8 +596,8 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         const shapeChanged = staging && staging.bufferChannels !== metadata.channels;
         if (shapeChanged && staging) {
             this.trace(true, `shared buffer channel count changed; releasing old buffer key=${key}`);
-            await this.releaseGpuStaging(staging);
             this.gpuStaging.delete(key);
+            await this.releaseGpuStaging(staging);
             staging = undefined;
         }
 
@@ -667,16 +682,26 @@ export class OpenCvMatExtractor implements ContainerExtractor {
 
     private async releaseGpuStaging(staging: NativeMatStaging): Promise<void> {
         if (!staging.ownsBuffer) { return; }
-        const context = { dap: staging.dap, frameId: staging.frameId } as ExtractionContext;
-        const module = staging.allocationModule ? `{,,${staging.allocationModule}}` : '';
-        try {
-            this.trace(true, `staging release start pointer=${staging.pointer}`);
-            await this.evaluateSideEffect(`(void)${module}cv::fastFree((void*)${staging.pointer})`, context);
-            this.trace(true, `staging release ok pointer=${staging.pointer}`);
-        } catch {
-            this.trace(true, `staging release failed pointer=${staging.pointer}`);
-            // Best effort when the target has already resumed or terminated.
-        }
+        staging.ownsBuffer = false;
+        staging.thumbnailBytes = undefined;
+        const sessionId = staging.dap.session.id;
+        await deferNativeCleanup(sessionId, () => this.withGpuLock(staging, async () => {
+            if (!isDebugSessionStopped(sessionId)) { return false; }
+            const module = staging.allocationModule ? `{,,${staging.allocationModule}}` : '';
+            try {
+                // Frame ids can change between deletion and the next pause.
+                const frameId = await staging.dap.getActiveFrameId();
+                if (frameId === null) { return false; }
+                // Never retry a possibly executed free in another evaluation context.
+                await staging.dap.evaluate(`(void)${module}cv::fastFree((void*)${staging.pointer})`, frameId, 'repl');
+                this.trace(true, `staging release ok pointer=${staging.pointer}`);
+            } catch (error) {
+                if (error instanceof DapTargetRunningError) { return false; }
+                // A timeout may mean free already ran: retrying could double-free.
+                this.trace(true, `staging release failed pointer=${staging.pointer}`, error);
+            }
+            return true;
+        }));
     }
 
     private async allocateGpuHostBuffer(

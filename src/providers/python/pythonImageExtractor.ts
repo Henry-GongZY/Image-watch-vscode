@@ -1,4 +1,5 @@
 import { ChannelOrder, DapImageDataSource, ImageVisualization, ScalarType } from '../../core/visualization';
+import { exactArrayBuffer } from '../../core/binary';
 import { ImageLayout, inferImageLayout, isValidBase64ByteLength, isValidImageSize } from '../../core/imageLayout';
 import { fingerprintDapImage } from '../../debug/imageFingerprint';
 import { readMemoryBytes } from '../../debug/memory';
@@ -96,8 +97,8 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
             if (!rawBytes) { return null; }
             return {
                 ...base,
-                encoding: 'base64' as const,
-                base64Data: Buffer.from(rawBytes).toString('base64')
+                encoding: 'raw' as const,
+                pixelData: exactArrayBuffer(rawBytes)
             };
         } catch {
             return null;
@@ -130,7 +131,7 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
         if (!isValidBase64ByteLength(base64Data, expectedBytes)) { return null; }
 
         const rawBytes = Buffer.from(base64Data, 'base64');
-        return rawBytes.length === expectedBytes ? new Uint8Array(rawBytes) : null;
+        return rawBytes.length === expectedBytes ? rawBytes : null;
     }
 
     private applyLayout(arrayExpression: string, layout: ImageLayout): string {

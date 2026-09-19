@@ -1,5 +1,6 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { exactArrayBuffer } from './core/binary';
 import { isImageVisualization } from './core/visualization';
 import { VisualizationStore } from './core/visualizationStore';
 import { ImageRegion } from './debug/imageRegion';
@@ -38,6 +39,8 @@ export class ImageWatchPanel {
     private pendingDebugSync?: { session: vscode.DebugSession; sequence: number };
     private readonly syncedStopSequences = new Map<string, number>();
     private readonly watchTypeHints = new Map<string, string>();
+    private disposed = false;
+    private removalVersion = 0;
 
     private constructor(private readonly panel: vscode.WebviewPanel) {
         this.panel.webview.html = getWebviewHtml();
@@ -49,8 +52,11 @@ export class ImageWatchPanel {
             }
         });
         this.panel.onDidDispose(() => {
-            const session = vscode.debug.activeDebugSession;
-            if (session) { void this.visualizationService.disposeSession(session.id); }
+            this.disposed = true;
+            this.removalVersion++;
+            this.store.clearItems();
+            this.fileImageData.clear();
+            this.reconcileResources();
             ImageWatchPanel.currentPanel = undefined;
         });
     }
@@ -75,6 +81,7 @@ export class ImageWatchPanel {
         sequence = 0,
         announce = false
     ): Promise<void> {
+        if (this.disposed) { return; }
         const lastSynced = this.syncedStopSequences.get(session.id) ?? 0;
         if (sequence > 0 && sequence <= lastSynced) { return; }
         if (!this.isDebugSyncCurrent(session, sequence)) { return; }
@@ -90,12 +97,13 @@ export class ImageWatchPanel {
         // A complete stop sync includes every watch expression. Any refresh
         // queued before this operation is therefore already covered.
         this.pendingWatchRefresh = false;
+        const removalVersion = this.removalVersion;
         await this.runDebugOperation(async () => {
             this.postStatus('Updating images...');
             try {
                 const scanFingerprints = this.store.contentFingerprints('scan');
                 const scanned = await this.visualizationService.scan(session, scanFingerprints);
-                if (!this.isDebugSyncCurrent(session, sequence)) { return; }
+                if (removalVersion !== this.removalVersion || !this.isDebugSyncCurrent(session, sequence)) { return; }
                 let changed = this.store.reconcileSource('scan', scanned);
                 const watchExpressions = this.store.getWatchExpressions();
                 const watchFingerprints = this.store.contentFingerprints('watch');
@@ -108,7 +116,7 @@ export class ImageWatchPanel {
                             watchFingerprints.get(expression),
                             this.watchTypeHints.get(expression)
                         );
-                        if (!this.isDebugSyncCurrent(session, sequence)) { return; }
+                        if (removalVersion !== this.removalVersion || !this.isDebugSyncCurrent(session, sequence)) { return; }
                         if (item) {
                             changed = this.store.reconcileItem(`watch:${expression}`, item) || changed;
                         } else {
@@ -119,7 +127,7 @@ export class ImageWatchPanel {
                             ) || changed;
                         }
                     } catch (error) {
-                        if (!this.isDebugSyncCurrent(session, sequence)) { return; }
+                        if (removalVersion !== this.removalVersion || !this.isDebugSyncCurrent(session, sequence)) { return; }
                         changed = this.store.setWatchStatus(
                             expression,
                             'error',
@@ -147,6 +155,7 @@ export class ImageWatchPanel {
     }
 
     public onDebugStop(sessionId: string): void {
+        this.removalVersion++;
         this.syncedStopSequences.delete(sessionId);
         if (this.pendingDebugSync?.session.id === sessionId) { this.pendingDebugSync = undefined; }
         this.pendingWatchRefresh = false;
@@ -156,6 +165,9 @@ export class ImageWatchPanel {
     }
 
     public clearImages(): void {
+        this.removalVersion++;
+        this.pendingDebugSync = undefined;
+        this.pendingWatchRefresh = false;
         this.store.clearItems();
         this.fileImageData.clear();
         this.postItems();
@@ -185,6 +197,7 @@ export class ImageWatchPanel {
     }
 
     public async refreshWatchList(): Promise<void> {
+        const removalVersion = this.removalVersion;
         if (this.debugOperationActive) {
             this.pendingWatchRefresh = true;
             return;
@@ -216,6 +229,7 @@ export class ImageWatchPanel {
                             undefined,
                             this.watchTypeHints.get(expression)
                         );
+                        if (removalVersion !== this.removalVersion) { return; }
                         if (!item) {
                             this.store.setWatchStatus(
                                 expression,
@@ -226,6 +240,7 @@ export class ImageWatchPanel {
                             this.store.upsert(item, `watch:${expression}`);
                         }
                     } catch (error) {
+                        if (removalVersion !== this.removalVersion) { return; }
                         this.store.setWatchStatus(expression, 'error', this.errorMessage(error));
                     }
                     this.postItems();
@@ -251,6 +266,7 @@ export class ImageWatchPanel {
                 break;
             case 'removeImage':
                 if (typeof message.id === 'string') {
+                    this.removalVersion++;
                     this.store.removeById(message.id);
                     this.fileImageData.remove(message.id);
                     this.postItems();
@@ -283,6 +299,7 @@ export class ImageWatchPanel {
         const rawSource = image && isImageVisualization(image) ? image.rawSource : undefined;
         const session = vscode.debug.activeDebugSession;
         const isFileRaw = !!rawSource && mode === 'raw';
+        const stopSequence = session ? getDebugSessionStopSequence(session.id) : 0;
         if (!requestId || !image || !isImageVisualization(image) || !region ||
             (!isFileRaw && (image.encoding !== 'dap' || !session || !isDebugSessionStopped(session.id)))) {
             this.postImageRegionError(requestId, imageId, 'Image data is no longer available.');
@@ -308,6 +325,12 @@ export class ImageWatchPanel {
                 this.postImageRegionError(requestId, imageId, 'Failed to read the visible image region.');
                 return;
             }
+            const current = this.store.getById(imageId);
+            if (this.disposed || current !== image || (!isFileRaw &&
+                (!isDebugSessionStopped(session!.id) || getDebugSessionStopSequence(session!.id) !== stopSequence))) {
+                this.postImageRegionError(requestId, imageId, 'Image data changed while reading.');
+                return;
+            }
             this.panel.webview.postMessage({
                 type: 'imageRegion',
                 requestId,
@@ -319,10 +342,12 @@ export class ImageWatchPanel {
                 stepX: region.stepX ?? 1,
                 stepY: region.stepY ?? 1,
                 mode,
-                base64Data: Buffer.from(bytes).toString('base64')
+                pixelData: exactArrayBuffer(bytes)
             });
         } catch (error) {
             this.postImageRegionError(requestId, imageId, this.errorMessage(error));
+        } finally {
+            this.reconcileResources();
         }
     }
 
@@ -346,11 +371,12 @@ export class ImageWatchPanel {
     }
 
     private postImageRegionError(requestId: string, imageId: string, message: string): void {
-        if (!requestId) { return; }
+        if (!requestId || this.disposed) { return; }
         this.panel.webview.postMessage({ type: 'imageRegionError', requestId, imageId, message });
     }
 
     private async addToWatchList(expression: string, typeHint?: string): Promise<void> {
+        const removalVersion = this.removalVersion;
         const normalized = expression.trim();
         if (!normalized) { return; }
         if (typeHint?.trim()) { this.watchTypeHints.set(normalized, typeHint.trim()); }
@@ -388,6 +414,7 @@ export class ImageWatchPanel {
                     undefined,
                     this.watchTypeHints.get(normalized)
                 );
+                if (removalVersion !== this.removalVersion) { return; }
                 if (item) {
                     this.store.upsert(item, `watch:${normalized}`);
                 } else {
@@ -399,6 +426,7 @@ export class ImageWatchPanel {
                 }
                 this.postItems();
             } catch (error) {
+                if (removalVersion !== this.removalVersion) { return; }
                 this.store.setWatchStatus(normalized, 'error', this.errorMessage(error));
                 this.postItems();
                 this.showDebugError(error);
@@ -415,11 +443,13 @@ export class ImageWatchPanel {
             await operation();
         } finally {
             this.debugOperationActive = false;
-            if (this.pendingDebugSync) {
+            if (this.disposed) { this.store.clearItems(); }
+            this.reconcileResources();
+            if (!this.disposed && this.pendingDebugSync) {
                 const pending = this.pendingDebugSync;
                 this.pendingDebugSync = undefined;
                 void this.syncDebugSession(pending.session, pending.sequence);
-            } else if (this.pendingWatchRefresh) {
+            } else if (!this.disposed && this.pendingWatchRefresh) {
                 this.pendingWatchRefresh = false;
                 void this.refreshWatchList();
             }
@@ -461,10 +491,20 @@ export class ImageWatchPanel {
     }
 
     private postItems(): void {
+        if (this.disposed) { return; }
+        this.reconcileResources();
         this.panel.webview.postMessage({ type: 'updateImages', images: this.store.list() });
     }
 
+    private reconcileResources(): void {
+        if (this.debugOperationActive) { return; }
+        void this.visualizationService.retainImages(this.store.list()).catch(error => {
+            console.warn('[Image Watch] Failed to release unused native buffers', error);
+        });
+    }
+
     private postStatus(message: string): void {
+        if (this.disposed) { return; }
         this.panel.webview.postMessage({ type: 'status', message });
     }
 

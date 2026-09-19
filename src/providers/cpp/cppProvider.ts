@@ -69,6 +69,10 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
         }
     }
 
+    public async retainNativeBuffers(keys: ReadonlySet<string>): Promise<void> {
+        await Promise.all(this.extractors.map(extractor => extractor.retainNativeBuffers?.(keys)));
+    }
+
     public async readImageRegion(
         image: ImageVisualization,
         session: vscode.DebugSession,

@@ -86,7 +86,7 @@ export async function readDapImageRegion(
         );
         const base64Data = unwrapDebuggerString(dataResult.result);
         const bytes = Buffer.from(base64Data, 'base64');
-        return bytes.length === expectedBytes ? new Uint8Array(bytes) : null;
+        return bytes.length === expectedBytes ? bytes : null;
     } catch {
         return null;
     }

@@ -24,7 +24,7 @@ export async function readMemoryBytes(
         return null;
     }
 
-    const output = new Uint8Array(byteLength);
+    let output: Uint8Array | undefined;
     let offset = 0;
     let preferredChunkSize = Math.min(chunkSize, MAX_MEMORY_REQUEST_BYTES);
     while (offset < byteLength) {
@@ -33,6 +33,8 @@ export async function readMemoryBytes(
         const chunk = response.data ? Buffer.from(response.data, 'base64') : undefined;
         const readable = !!chunk && (response.unreadableBytes ?? 0) === 0 && chunk.length >= count;
         if (readable) {
+            if (offset === 0 && count === byteLength) { return chunk!.subarray(0, count); }
+            output ??= new Uint8Array(byteLength);
             output.set(chunk!.subarray(0, count), offset);
             offset += count;
             continue;
@@ -47,5 +49,5 @@ export async function readMemoryBytes(
         }
         return null;
     }
-    return output;
+    return output ?? null;
 }

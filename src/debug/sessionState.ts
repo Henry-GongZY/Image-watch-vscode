@@ -25,6 +25,10 @@ export function isDebugSessionStopped(sessionId: string): boolean {
     return executionStates.get(sessionId)?.execution === 'stopped';
 }
 
+export function hasDebugSession(sessionId: string): boolean {
+    return executionStates.has(sessionId);
+}
+
 export function getDebugSessionStopSequence(sessionId: string): number {
     return executionStates.get(sessionId)?.stopSequence ?? 0;
 }

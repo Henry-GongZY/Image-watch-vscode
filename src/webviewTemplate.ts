@@ -385,8 +385,7 @@ const histCache = new Map(); // id -> Uint32Array(256)
 let histogramScale = 'linear';
 let histogramView = null;
 
-// Keep one decoded raw buffer for the currently inspected image. The source
-// remains in base64 for transport, but interactive reads must not decode it.
+// Legacy Base64 payloads are decoded once. Binary payloads are viewed directly.
 const rawDataCache = { id: null, base64Data: null, bytes: null };
 let pixelOverlayFrame = 0;
 let lastHoverPixelKey = '';
@@ -792,7 +791,7 @@ function makeRawCanvas(imgData) {
   oc.width = imgData.width; oc.height = imgData.height;
   const ctx = oc.getContext('2d');
   const id2 = ctx.createImageData(imgData.width, imgData.height);
-  fillRgba(id2.data, b64ToU8(imgData.base64Data), imgData.channels, imgData.channelOrder, imgData.dtype);
+  fillRgba(id2.data, getRawData(imgData), imgData.channels, imgData.channelOrder, imgData.dtype);
   ctx.putImageData(id2, 0, 0);
   return oc;
 }
@@ -929,7 +928,7 @@ function renderPreview(imgData) {
 }
 
 function requestRawThumbnail(imgData, canvas) {
-  if (imgData.base64Data || imgData.kind !== 'image' || imgData.encoding !== 'dap' ||
+  if (imgData.base64Data || imgData.pixelData || imgData.kind !== 'image' || imgData.encoding !== 'dap' ||
       !imgData.dataSource || !(imgData.width > 0) || !(imgData.height > 0) ||
       thumbnailCache.has(imgData.id) || thumbnailQueued.has(imgData.id) ||
       Array.from(thumbnailPending.values()).some(entry => entry.id === imgData.id)) {
@@ -984,9 +983,9 @@ function handleThumbnailMessage(message) {
   const currentFingerprint = image?.contentFingerprint;
   const isCurrent = !!image && currentFingerprint === pending.fingerprint;
 
-  if (isCurrent && message.type === 'imageRegion' && message.base64Data &&
+  const bytes = binaryPixels(message);
+  if (isCurrent && message.type === 'imageRegion' && bytes &&
       message.width === pending.width && message.height === pending.height) {
-    const bytes = b64ToU8(message.base64Data);
     const bytesPerSample = pending.dtype === 'uint16' ? 2 : 1;
     const expected = pending.width * pending.height * pending.channels * bytesPerSample;
     if (bytes.length >= expected) {
@@ -1691,6 +1690,7 @@ function b64ToU8(b64) {
 }
 
 function getRawData(img) {
+  if (img && !img.isFile && img.pixelData) return binaryPixels(img);
   if (!img || img.isFile || !img.base64Data) return null;
   if (rawDataCache.id === img.id && rawDataCache.base64Data === img.base64Data && rawDataCache.bytes) {
     return rawDataCache.bytes;

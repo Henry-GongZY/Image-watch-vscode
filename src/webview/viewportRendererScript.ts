@@ -214,13 +214,6 @@ function createViewportRenderer(options) {
     notifyViewChange(); scheduleDraw();
   }
 
-  function b64ToBytes(base64Data) {
-    const binary = atob(base64Data || '');
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-    return bytes;
-  }
-
   function pixelCount(image) { return image.channels; }
 
   function readPackedSample(raw, image, pixelIndex, channel) {
@@ -648,7 +641,7 @@ function createViewportRenderer(options) {
   function setImage(image, initialView) {
     clear();
     state.image = image;
-    state.raw = image.base64Data ? getRawData(image) : null;
+    state.raw = image.pixelData || image.base64Data ? getRawData(image) : null;
     state.overview = state.raw ? makeOverviewFromRaw() : null;
     state.loaded = true;
     if (!setViewState(initialView)) fit();
@@ -693,7 +686,8 @@ function createViewportRenderer(options) {
     const pending = state.pending.get(message.requestId);
     if (!pending || !state.image || pending.imageId !== state.image.id || message.imageId !== state.image.id) return;
     state.pending.delete(message.requestId);
-    if (message.type === 'imageRegionError' || !message.base64Data) {
+    const raw = binaryPixels(message);
+    if (message.type === 'imageRegionError' || !raw) {
       if (pending.purpose === 'overview') state.overviewPending = false;
       if (pending.purpose === 'hover') state.hoverPendingKey = '';
       if (pending.tileEntry) {
@@ -705,7 +699,6 @@ function createViewportRenderer(options) {
       if (pending.purpose === 'hover') pixelBar.textContent = message.message || 'Failed to load image data.';
       return;
     }
-    const raw = b64ToBytes(message.base64Data);
     if (pending.tileEntry) {
       const entry = pending.tileEntry;
       if (state.tiles.get(entry.key) !== entry) return;
@@ -802,7 +795,7 @@ function createViewportRenderer(options) {
 }
 
 function drawRawThumbnail(canvas, image) {
-  if (!image.base64Data) {
+  if (!image.base64Data && !image.pixelData) {
     canvas.width = 64; canvas.height = 48;
     const ctx = canvas.getContext('2d');
     ctx.fillStyle = '#555'; ctx.fillRect(0, 0, canvas.width, canvas.height);

@@ -41,6 +41,13 @@ therefore independent of the panel, debugger providers, and Webview renderer.
 
 Image payloads include scalar type and channel order. This prevents the renderer from assuming that every three-channel value is BGR. Point-cloud payloads use named binary attributes so positions, colors, and intensity can evolve independently.
 
+Eager debugger image payloads use `encoding: 'raw'` and an exact-length
+`pixelData: ArrayBuffer`. Region replies use the same binary field. DAP memory
+responses still arrive as Base64, but pixels are decoded once and sent to the
+Webview without re-encoding. Encoded image files retain their data-URL path.
+Only full, owned ArrayBuffers are passed through directly; sliced or pooled
+buffers are narrowed before transport to avoid exposing unrelated bytes.
+
 ### Debug access
 
 `src/debug/dapClient.ts` owns Debug Adapter Protocol requests, active-frame selection, evaluation, variable enumeration, and memory reads. Extractors receive this abstraction instead of a VS Code panel.
@@ -59,6 +66,24 @@ Debugger-specific C++ syntax belongs in `src/providers/cpp/cppDialect.ts`. Conta
 ### State and coordination
 
 `VisualizationStore` owns stable scan keys, watch expressions, cleanup, and replacement semantics. `ImageWatchPanel` only coordinates commands, file loading, status messages, and the service/store boundary.
+
+`VisualizationService` coalesces concurrent region reads for the same image
+object, debug session, stop sequence, and region. Results are shared only while
+in flight; completed and failed requests are removed rather than cached.
+
+After store changes and completed operations, the panel reconciles native
+buffer ownership against all remaining items. A scan item and a watch item can
+share a staging key; removing one must not free the other's buffer. Cleanup
+waits for in-flight reads and extraction to finish. Deleting, clearing, or
+closing also prevents late extraction results from restoring removed items.
+
+Unused native staging allocations are detached from the provider and their
+extension-side thumbnail caches are released. While the target is running,
+native frees are held in a session-scoped cleanup queue outside panel lifetime
+and attempted using a current frame on the next pause. Session termination
+discards pending pointers. An ambiguous free failure is logged, not retried,
+because the target may already have executed it. This is best-effort native
+cleanup, not a cross-process shared-memory transport.
 
 ### File loaders
 

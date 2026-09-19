@@ -11,6 +11,7 @@ import { parseDebugVariableSelection } from './debug/debugVariableContext';
 import { DebugVariablesView } from './debug/debugVariablesView';
 import { ImageWatchPanel } from './imageWatchPanel';
 import { setImageWatchOutputChannel } from './debug/logger';
+import { discardNativeCleanup, flushNativeCleanup } from './debug/nativeResourceCleanup';
 
 export function activate(context: vscode.ExtensionContext) {
     const outputChannel = vscode.window.createOutputChannel('Image Watch');
@@ -115,6 +116,7 @@ export function activate(context: vscode.ExtensionContext) {
             // frame; the panel coalesces repeated step events while a DAP read
             // is already in progress.
             if (isActiveFrame && isDebugSessionStopped(session.id)) {
+                await flushNativeCleanup(session.id);
                 await debugVariablesView.refresh(session);
                 await ImageWatchPanel.currentPanel?.syncDebugSession(
                     session,
@@ -128,6 +130,7 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.debug.onDidTerminateDebugSession((session) => {
             autoOpenedSessions.delete(session.id);
             stopDebugSession(session.id);
+            discardNativeCleanup(session.id);
             ImageWatchPanel.currentPanel?.onDebugStop(session.id);
             void debugVariablesView.refresh(vscode.debug.activeDebugSession);
         })
@@ -140,9 +143,13 @@ class ImageWatchDebugAdapterTrackerFactory implements vscode.DebugAdapterTracker
         return {
             onDidSendMessage(message) {
                 updateDebugSessionState(session.id, message);
+                if (message?.type === 'event' && message.event === 'stopped') {
+                    void flushNativeCleanup(session.id);
+                }
             },
             onWillStopSession() {
                 stopDebugSession(session.id);
+                discardNativeCleanup(session.id);
                 ImageWatchPanel.currentPanel?.onDebugStop(session.id);
             }
         };

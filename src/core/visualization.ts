@@ -66,7 +66,8 @@ export interface ImageVisualization extends VisualizationBase {
     channels: number;
     dtype: ScalarType;
     channelOrder: ChannelOrder;
-    encoding: 'base64' | 'dap' | 'file';
+    encoding: 'base64' | 'raw' | 'dap' | 'file';
+    pixelData?: ArrayBuffer;
     base64Data?: string;
     dataSource?: DapImageDataSource;
     rawSource?: FileImageDataSource;

@@ -1,3 +1,4 @@
+require('./vscode-stub');
 const { NumpyExtractor } = require('../out/providers/python/numpyExtractor');
 const { OpenCvMatExtractor } = require('../out/providers/cpp/openCvMatExtractor');
 const { CppVisualizationProvider } = require('../out/providers/cpp/cppProvider');
@@ -53,6 +54,8 @@ function assertEqual(actual, expected, message) {
 }
 
 function makeContext(dap) {
+    pauseDebugSession(dap.session.id);
+    dap.getActiveFrameId ??= async () => 7;
     return {
         dap,
         frameId: 7,
@@ -66,6 +69,8 @@ function makeDebugSession(dap) {
         id: dap.session.id,
         type: dap.session.type,
         async customRequest(command, args) {
+            if (command === 'threads') return { threads: [{ id: 1 }] };
+            if (command === 'stackTrace') return { stackFrames: [{ id: 7 }] };
             if (command === 'readMemory') {
                 return await dap.readMemory(args.memoryReference, args.count, args.offset);
             }
@@ -149,7 +154,9 @@ addTest('reads normalized pixels through chunked memory references', async () =>
     );
 
     assert(item);
-    assertEqual(Buffer.from(item.base64Data, 'base64').compare(raw), 0);
+    assertEqual(item.encoding, 'raw');
+    assertEqual(item.base64Data, undefined);
+    assertEqual(Buffer.from(item.pixelData).compare(raw), 0);
     assertEqual(dap.readCalls.length, 2, 'fingerprint and changed payload reads');
     assertEqual(dap.readCalls[0].memoryReference, 'python-buffer');
     assert(!dap.evaluateCalls.some(expression => expression.includes("__import__('base64')")),
@@ -188,7 +195,9 @@ addTest('falls back to Base64 when the adapter has no memory reference', async (
     );
 
     assert(item);
-    assertEqual(Buffer.from(item.base64Data, 'base64').compare(raw), 0);
+    assertEqual(item.encoding, 'raw');
+    assertEqual(item.base64Data, undefined);
+    assertEqual(Buffer.from(item.pixelData).compare(raw), 0);
     assertEqual(dap.readCalls.length, 0);
     assert(dap.evaluateCalls.some(expression => expression.includes("__import__('base64')")),
         'fallback should evaluate a Base64 payload');

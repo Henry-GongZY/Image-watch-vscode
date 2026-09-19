@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { ImageVisualization, VisualizationItem, VisualizationSource } from '../core/visualization';
 import { DapClient } from '../debug/dapClient';
 import { ImageRegion, readDapImageRegion } from '../debug/imageRegion';
-import { isDebugSessionStopped } from '../debug/sessionState';
+import { getDebugSessionStopSequence, isDebugSessionStopped } from '../debug/sessionState';
 import { CppVisualizationProvider } from '../providers/cpp/cppProvider';
 import { ProviderRegistry } from '../providers/providerRegistry';
 import { PythonVisualizationProvider } from '../providers/python/pythonProvider';
@@ -13,6 +13,9 @@ export class NoActiveFrameError extends Error {}
 
 export class VisualizationService {
     private idCounter = 0;
+    private readonly regionReads = new Map<string, Promise<Uint8Array | null>>();
+    private readonly imageGenerations = new WeakMap<ImageVisualization, number>();
+    private nextImageGeneration = 0;
 
     public constructor(
         private readonly registry = new ProviderRegistry([
@@ -51,6 +54,28 @@ export class VisualizationService {
         if (!isDebugSessionStopped(session.id)) {
             throw new NoActiveFrameError('Pause the debugger before reading image data.');
         }
+        let generation = this.imageGenerations.get(image);
+        if (generation === undefined) {
+            generation = this.nextImageGeneration++;
+            this.imageGenerations.set(image, generation);
+        }
+        const key = JSON.stringify([session.id, getDebugSessionStopSequence(session.id), generation,
+            region.x, region.y, region.width, region.height, region.stepX ?? 1, region.stepY ?? 1]);
+        const existing = this.regionReads.get(key);
+        if (existing) { return existing; }
+        const read = this.readImageRegionUncached(image, session, region);
+        this.regionReads.set(key, read);
+        try { return await read; }
+        finally { this.regionReads.delete(key); }
+    }
+
+    /** Only in-flight reads are shared: later requests must see fresh target data. */
+    private async readImageRegionUncached(
+        image: ImageVisualization,
+        session: vscode.DebugSession,
+        region: ImageRegion
+    ): Promise<Uint8Array | null> {
+        if (!image.dataSource) { return null; }
         if (image.dataSource.nativeBuffer) {
             const provider = this.registry.find(session);
             const nativeBytes = await provider?.readImageRegion?.(image, session, region);
@@ -74,6 +99,15 @@ export class VisualizationService {
         for (const provider of this.registry.list()) {
             await provider.disposeSession?.(sessionId);
         }
+    }
+
+    public async retainImages(items: readonly VisualizationItem[]): Promise<void> {
+        // The panel retries after reads finish. Do not free a native buffer in use.
+        if (this.regionReads.size) { return; }
+        const keys = new Set(items.flatMap(item =>
+            item.kind === 'image' && item.dataSource?.nativeBuffer
+                ? [item.dataSource.nativeBuffer.stagingKey] : []));
+        await Promise.all(this.registry.list().map(provider => provider.retainNativeBuffers?.(keys)));
     }
 
     private async prepare(
