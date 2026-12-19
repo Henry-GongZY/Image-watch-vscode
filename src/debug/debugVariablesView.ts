@@ -49,8 +49,17 @@ export class DebugVariablesView implements vscode.TreeDataProvider<DebugVariable
 
             const scopes = await dap.getScopes(frameId);
             for (const scope of scopes) {
-                if (!scope.variablesReference || scope.expensive) { continue; }
-                const variables = await dap.getVariables(scope.variablesReference, MAX_CHILDREN);
+                if (!scope.variablesReference || scope.expensive ||
+                    scope.presentationHint === 'registers' || /^registers$/i.test(scope.name ?? '')) {
+                    continue;
+                }
+                let variables: DapVariable[];
+                try {
+                    variables = await dap.getVariables(scope.variablesReference, MAX_CHILDREN);
+                } catch {
+                    // An optimized-out Arguments scope in -O2/-O3 must not hide valid Locals.
+                    continue;
+                }
                 for (const variable of variables) {
                     if (generation !== this.refreshGeneration) { return; }
                     if (this.isDisplayable(variable)) {

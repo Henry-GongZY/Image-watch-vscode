@@ -62,6 +62,9 @@ export function isSupportedOpenCvChannels(channels: number): boolean {
 
 const EXCLUDED_OPENCV_HELPER_TYPE = /\b(?:UMat|SparseMat|MatExpr|MatSize|MatStep|MatAllocator|MatConstIterator|MatIterator|Matx\w*)\b/i;
 const SMART_POINTER_TYPE = /^(?:(?:const|volatile)\s+)*(?:std::(?:__1::)?(?:shared_ptr|unique_ptr)|cv::Ptr)\s*</i;
+const OPTIONAL_TYPE = /^(?:(?:const|volatile)\s+)*std::(?:__1::)?optional\s*</i;
+const PRIMITIVE_CPP_TYPE = /^(?:(?:const|volatile|unsigned|signed|long|short)\s+)*(?:bool|char|wchar_t|char(?:8|16|32)_t|short|int|long|float|double|void|size_t|ptrdiff_t|u?int(?:8|16|32|64)_t|std::(?:__1::)?(?:basic_string|string|wstring|string_view)\b)/i;
+const STL_CONTAINER_TYPE = /^(?:(?:const|volatile)\s+)*(?:std::(?:__1::)?(?:vector|map|unordered_map|set|unordered_set|list|deque|array|pair|tuple|variant|optional|shared_ptr|unique_ptr|weak_ptr|function|thread|mutex|atomic)|cv::Ptr)\s*</i;
 
 function stripCppTypeQualifiers(type: string): string {
     let normalized = type.trim();
@@ -82,6 +85,18 @@ export function isExcludedOpenCvHelperType(type?: string): boolean {
 
 export function isSmartPointerType(type?: string): boolean {
     return Boolean(type && SMART_POINTER_TYPE.test(type.trim()));
+}
+
+export function isOptionalType(type?: string): boolean {
+    return Boolean(type && OPTIONAL_TYPE.test(type.trim()));
+}
+
+export function isPrimitiveCppType(type?: string): boolean {
+    return Boolean(type && PRIMITIVE_CPP_TYPE.test(type.trim()));
+}
+
+export function isStlContainerType(type?: string): boolean {
+    return Boolean(type && STL_CONTAINER_TYPE.test(type.trim()));
 }
 
 export function isExplicitOpenCvMatType(type?: string): boolean {

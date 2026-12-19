@@ -47,20 +47,24 @@ export function updateDebugSessionState(sessionId: string, message: unknown): vo
     const protocolMessage = message as {
         type?: unknown;
         event?: unknown;
-        body?: { threadId?: unknown; allThreadsContinued?: unknown };
+        body?: { threadId?: unknown; allThreadsContinued?: unknown; reason?: unknown };
     };
     if (protocolMessage.type !== 'event' || typeof protocolMessage.event !== 'string') { return; }
 
     switch (protocolMessage.event) {
         case 'stopped': {
             const current = executionStates.get(sessionId);
-            const threadId = typeof protocolMessage.body?.threadId === 'number' &&
+            const isFunctionCall = protocolMessage.body?.reason === 'function call';
+            const rawThreadId = typeof protocolMessage.body?.threadId === 'number' &&
                 Number.isInteger(protocolMessage.body.threadId)
                 ? protocolMessage.body.threadId
-                : current?.stoppedThreadId;
+                : undefined;
+            const threadId = isFunctionCall
+                ? (current?.stoppedThreadId ?? rawThreadId)
+                : (rawThreadId ?? current?.stoppedThreadId);
             executionStates.set(sessionId, {
                 execution: 'stopped',
-                stopSequence: (current?.stopSequence ?? 0) + 1,
+                stopSequence: isFunctionCall ? (current?.stopSequence ?? 0) : (current?.stopSequence ?? 0) + 1,
                 stoppedThreadId: threadId
             });
             break;

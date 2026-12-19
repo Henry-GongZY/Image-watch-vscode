@@ -2123,3 +2123,267 @@ addTest('tracks stopped threadId and ignores single-thread continued events from
     assertEqual(getStoppedThreadId(sessionId), undefined);
     stopDebugSession(sessionId);
 });
+
+addTest('skips Registers scope and survives optimized-out Arguments scope in scan and DebugVariablesView', async () => {
+    const rawRgb = Buffer.alloc(2 * 2 * 3, 0x22);
+    const requestedScopes = [];
+    const dap = {
+        session: { id: 'gdb-o2-opt-out', type: 'cppdbg' },
+        async getScopes() {
+            return [
+                { name: 'Arguments', presentationHint: 'arguments', variablesReference: 1, expensive: false },
+                { name: 'Locals', presentationHint: 'locals', variablesReference: 2, expensive: false },
+                { name: 'Registers', presentationHint: 'registers', variablesReference: 3, expensive: false }
+            ];
+        },
+        async getVariables(ref) {
+            requestedScopes.push(ref);
+            if (ref === 1) { throw new Error('value has been optimized out'); }
+            if (ref === 3) { throw new Error('registers scope must be skipped'); }
+            if (ref === 2) {
+                return [
+                    { name: 'blurred', type: 'cv::Mat', value: '', namedVariables: 12, variablesReference: 20 }
+                ];
+            }
+            if (ref === 20) {
+                return [
+                    { name: 'flags', value: String(0x42ff4010), variablesReference: 0 },
+                    { name: 'rows', value: '2', variablesReference: 0 },
+                    { name: 'cols', value: '2', variablesReference: 0 },
+                    { name: 'step', value: '6', variablesReference: 0 },
+                    { name: 'data', value: '0x1234', variablesReference: 0, memoryReference: '0x1234' }
+                ];
+            }
+            return [];
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawRgb.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const scanCtx = makeContext(dap);
+    scanCtx.source = 'scan';
+    const items = await new CppVisualizationProvider().scan(scanCtx);
+    assertEqual(items.length, 1, 'scan must recover valid Locals after Arguments throws optimized out');
+    assertEqual(items[0].name, 'blurred');
+    assert(!requestedScopes.includes(3), 'scan must skip Registers scope');
+
+    const view = new DebugVariablesView();
+    const viewSession = {
+        id: 'gdb-o2-opt-out-view',
+        type: 'cppdbg',
+        async customRequest(command, args) {
+            if (command === 'threads') { return { threads: [{ id: 1 }] }; }
+            if (command === 'stackTrace') { return { stackFrames: [{ id: 10 }] }; }
+            if (command === 'scopes') { return { scopes: await dap.getScopes() }; }
+            if (command === 'variables') { return { variables: await dap.getVariables(args.variablesReference) }; }
+            return {};
+        }
+    };
+    pauseDebugSession(viewSession.id);
+    await view.refresh(viewSession);
+    const roots = await view.getChildren();
+    assertEqual(roots.map(r => r.variable.name).join(','), 'blurred',
+        'DebugVariablesView must keep Locals when Arguments throws');
+    stopDebugSession(viewSession.id);
+});
+
+addTest('unwraps GDB 15.1 DAP pointer child named "value" during passive scan', async () => {
+    const rawRgb = Buffer.alloc(2 * 2 * 4, 0x77);
+    const dap = {
+        session: { id: 'gdb-ptr-value-child', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 10) {
+                return [{ name: 'value', type: 'const cv::Mat', value: '', namedVariables: 12, variablesReference: 11 }];
+            }
+            if (ref === 11) {
+                return [
+                    { name: 'flags', value: String(0x42ff4010), variablesReference: 0 },
+                    { name: 'rows', value: '2', variablesReference: 0 },
+                    { name: 'cols', value: '2', variablesReference: 0 },
+                    { name: 'step', value: '6', variablesReference: 0 },
+                    { name: 'data', value: '0x4000', variablesReference: 0, memoryReference: '0x4000' }
+                ];
+            }
+            if (ref === 20) {
+                return [{ name: 'value', type: 'cv::Mat_<float>', value: '', namedVariables: 1, variablesReference: 21 }];
+            }
+            if (ref === 21) {
+                return [{ name: 'cv::Mat', type: 'cv::Mat', value: '', namedVariables: 12, variablesReference: 22 }];
+            }
+            if (ref === 22) {
+                return [
+                    { name: 'flags', value: String(0x42ff4005), variablesReference: 0 },
+                    { name: 'rows', value: '2', variablesReference: 0 },
+                    { name: 'cols', value: '2', variablesReference: 0 },
+                    { name: 'step', value: '8', variablesReference: 0 },
+                    { name: 'data', value: '0x4100', variablesReference: 0, memoryReference: '0x4100' }
+                ];
+            }
+            return [];
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawRgb.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const ctx = makeContext(dap);
+    ctx.source = 'scan';
+    const extractor = new OpenCvMatExtractor();
+    const constPtr = await extractor.extract({ expression: 'ptr_const_mat', type: 'const cv::Mat *', variablesReference: 10 }, ctx);
+    assert(constPtr, 'const cv::Mat * with GDB "value" child must scan');
+    assertEqual(constPtr.channels, 3);
+    assertEqual(constPtr.dataSource.expression, '(*(ptr_const_mat))');
+
+    const floatPtr = await extractor.extract({ expression: 'ptr_mat_float', type: 'cv::Mat_<float> *', variablesReference: 20 }, ctx);
+    assert(floatPtr, 'cv::Mat_<float> * with GDB "value" -> cv::Mat must scan');
+    assertEqual(floatPtr.dataSource.nativeFormat, 'float32');
+});
+
+addTest('recovers pretty-printed cv::Mat in scan via raw fields and unwraps std::optional<cv::Mat> in watch', async () => {
+    const rawRgb = Buffer.alloc(2 * 2 * 3, 0x33);
+    const evals = [];
+    const ppDap = {
+        session: { id: 'gdb-pp-scan', type: 'cppdbg' },
+        async getVariables() {
+            // Pretty-printer exposes only rows, cols, type_str (no flags, no data)
+            return [
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'type_str', value: '"depth=0,cn=3"', variablesReference: 0 }
+            ];
+        },
+        async evaluate(expr) {
+            evals.push(expr);
+            if (expr.includes('pp_img.flags')) { return { result: String(0x42ff4010) }; }
+            if (expr.includes('pp_img.step.buf[0]')) { return { result: '6' }; }
+            if (expr.includes('pp_img.data')) { return { result: '0x5000', memoryReference: '0x5000' }; }
+            throw new Error(`must not call inline method during scan: ${expr}`);
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawRgb.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const scanCtx = makeContext(ppDap);
+    scanCtx.source = 'scan';
+    const ppItem = await new OpenCvMatExtractor().extract({ expression: 'pp_img', type: 'cv::Mat', variablesReference: 30 }, scanCtx);
+    assert(ppItem, 'pretty-printed cv::Mat must recover via pure raw fields in scan mode');
+    assertEqual(ppItem.channels, 3);
+    assert(evals.every(e => !/\(\)/.test(e)), 'scan recovery must never call C++ methods');
+
+    // std::optional<cv::Mat> unwrapping in watch mode via libstdc++ _M_payload._M_payload._M_value
+    const optDap = {
+        session: { id: 'gdb-optional-watch', type: 'cppdbg' },
+        async getVariables() {
+            return [
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'type_str', value: '"depth=0,cn=1"', variablesReference: 0 }
+            ];
+        },
+        async evaluate(expr) {
+            if (expr.includes('(rig.maybe_mask)._M_payload._M_payload._M_value.flags')) { return { result: String(0x42ff4000) }; }
+            if (expr.includes('(rig.maybe_mask)._M_payload._M_payload._M_value.step.buf[0]')) { return { result: '2' }; }
+            if (expr.includes('(rig.maybe_mask)._M_payload._M_payload._M_value.data')) { return { result: '0x5100', memoryReference: '0x5100' }; }
+            throw new Error(`unexpected optional eval: ${expr}`);
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawRgb.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const optItem = await new OpenCvMatExtractor().extract(
+        { expression: 'rig.maybe_mask', type: 'std::optional<cv::Mat>', variablesReference: 31 },
+        makeContext(optDap)
+    );
+    assert(optItem, 'std::optional<cv::Mat> must unwrap in watch mode');
+    assertEqual(optItem.channels, 1);
+    assertEqual(optItem.dataSource.expression, '(rig.maybe_mask)._M_payload._M_payload._M_value');
+});
+
+addTest('discovers custom typedef and subclass cv::Mat locals in scan while skipping STL containers', async () => {
+    const rawRgb = Buffer.alloc(2 * 2 * 3, 0x44);
+    const dap = {
+        session: { id: 'gdb-typedef-scan', type: 'cppdbg' },
+        async getScopes() {
+            return [{ name: 'Locals', presentationHint: 'locals', variablesReference: 1, expensive: false }];
+        },
+        async getVariables(ref) {
+            if (ref === 1) {
+                return [
+                    { name: 'frame_alias', type: 'vision::core::FrameBuffer', namedVariables: 12, variablesReference: 10 },
+                    { name: 'tracked', type: 'vision::core::TrackedFrame', namedVariables: 3, variablesReference: 11 },
+                    { name: 'rig', type: 'vision::core::CameraRig', namedVariables: 6, variablesReference: 12 },
+                    { name: 'views', type: 'std::vector<cv::Mat>', namedVariables: 2, variablesReference: 13 }
+                ];
+            }
+            if (ref === 10 || ref === 14) {
+                return [
+                    { name: 'flags', value: String(0x42ff4010), variablesReference: 0 },
+                    { name: 'rows', value: '2', variablesReference: 0 },
+                    { name: 'cols', value: '2', variablesReference: 0 },
+                    { name: 'step', value: '6', variablesReference: 0 },
+                    { name: 'data', value: '0x6000', variablesReference: 0, memoryReference: '0x6000' }
+                ];
+            }
+            if (ref === 11) {
+                return [{ name: 'cv::Mat', type: 'cv::Mat', namedVariables: 12, variablesReference: 14 }];
+            }
+            if (ref === 12) {
+                return [{ name: 'rig_name', type: 'std::string', value: '"front"', variablesReference: 0 }];
+            }
+            throw new Error(`must not expand STL container ref=${ref}`);
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawRgb.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const ctx = makeContext(dap);
+    ctx.source = 'scan';
+    const items = await new CppVisualizationProvider().scan(ctx);
+    assertEqual(items.map(i => i.name).join(','), 'frame_alias,tracked',
+        'scan must discover typedef FrameBuffer and subclass TrackedFrame without touching CameraRig or vector');
+});
+
+addTest('ignores transient GDB function-call stopSequence bumps and uses watch context for cppdbg side effects', async () => {
+    const sessionId = 'gdb-fn-call-stop';
+    startDebugSession(sessionId);
+    updateDebugSessionState(sessionId, { type: 'event', event: 'stopped', body: { threadId: 6, reason: 'breakpoint' } });
+    const seqBefore = getDebugSessionStopSequence(sessionId);
+    updateDebugSessionState(sessionId, { type: 'event', event: 'stopped', body: { threadId: 1, reason: 'function call' } });
+    assertEqual(getDebugSessionStopSequence(sessionId), seqBefore, 'function call stop must not increment stopSequence');
+    assertEqual(getStoppedThreadId(sessionId), 6, 'function call stop must not overwrite stoppedThreadId');
+    stopDebugSession(sessionId);
+
+    const contexts = [];
+    const dap = {
+        session: { id: 'gdb-side-effect-ctx', type: 'cppdbg' },
+        async getLoadedModules() { return ['libopencv_core.so.406']; },
+        async getVariables() {
+            return [
+                { name: 'flags', value: String(0x42ff4010), variablesReference: 0 },
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'step', value: '6', variablesReference: 0 },
+                { name: 'data', value: '0xCAFE', variablesReference: 0, memoryReference: 'gpu-dev' }
+            ];
+        },
+        async evaluate(expr, _frameId, evalContext) {
+            contexts.push({ expr, evalContext });
+            if (evalContext === 'repl') { throw new Error('GDB repl must not receive C++ expressions'); }
+            if (expr.includes('cv::fastMalloc')) { return { result: '0x7777' }; }
+            if (expr.includes('.download(')) { return { result: 'true' }; }
+            if (expr.includes('cv::fastFree')) { return { result: 'true' }; }
+            throw new Error(`unexpected eval: ${expr}`);
+        },
+        async readMemory(_ref, count) {
+            return { data: Buffer.alloc(count, 0x11).toString('base64') };
+        }
+    };
+    const extractor = new OpenCvMatExtractor();
+    const ctx = makeContext(dap);
+    ctx.source = 'scan';
+    const item = await extractor.extract({ expression: 'gpu_gdb', type: 'cv::cuda::GpuMat', variablesReference: 1 }, ctx);
+    assert(item, 'cppdbg GpuMat must allocate/download using watch context');
+    pauseDebugSession(dap.session.id);
+    await extractor.disposeSession(dap.session.id);
+    assert(contexts.every(c => c.evalContext === 'watch'), 'cppdbg must never send C++ side-effect expressions in repl context');
+    assert(contexts.some(c => c.expr.includes('cv::fastFree')));
+});

@@ -2,9 +2,15 @@ import * as vscode from 'vscode';
 import { ImageVisualization, VisualizationItem } from '../../core/visualization';
 import type { ImageRegion } from '../../debug/imageRegion';
 import { DapVariable } from '../../debug/types';
+import { imageWatchWarn } from '../../debug/logger';
 import { ContainerExtractor, DebugVisualizationProvider, ExtractionContext, ExtractionTarget } from '../types';
 import { isCppDebugSession } from './cppDialect';
-import { isOpenCvMatType } from './openCvFormat';
+import {
+    isExcludedOpenCvHelperType,
+    isExplicitOpenCvMatType,
+    isPrimitiveCppType,
+    isStlContainerType
+} from './openCvFormat';
 import { OpenCvMatExtractor } from './openCvMatExtractor';
 
 const DEBUGGER_RETURN_VALUE_NAME = /(?:\s+returned$|^<?\s*return(?:[_ ]value| value)?\s*>?\s*$)/i;
@@ -24,17 +30,31 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
         const seen = new Set<string>();
 
         for (const scope of await context.dap.getScopes(context.frameId)) {
-            if (!scope.variablesReference || scope.expensive) { continue; }
-            for (const variable of await context.dap.getVariables(scope.variablesReference)) {
+            if (!scope.variablesReference || scope.expensive ||
+                scope.presentationHint === 'registers' || /^registers$/i.test(scope.name ?? '')) {
+                continue;
+            }
+            let variables: DapVariable[];
+            try {
+                variables = await context.dap.getVariables(scope.variablesReference);
+            } catch (error) {
+                imageWatchWarn(`[Image Watch][cv::Mat] skipped scope '${scope.name ?? '<unnamed>'}'`, error);
+                continue;
+            }
+            for (const variable of variables) {
                 if (seen.has(variable.name) || !this.isCandidate(variable)) { continue; }
                 seen.add(variable.name);
-                const item = await this.extractTarget({
-                    expression: variable.name,
-                    type: variable.type,
-                    variablesReference: variable.variablesReference,
-                    variable
-                }, context);
-                if (item) { results.push(item); }
+                try {
+                    const item = await this.extractTarget({
+                        expression: variable.name,
+                        type: variable.type,
+                        variablesReference: variable.variablesReference,
+                        variable
+                    }, context);
+                    if (item) { results.push(item); }
+                } catch (error) {
+                    imageWatchWarn(`[Image Watch][cv::Mat] skipped variable '${variable.name}'`, error);
+                }
             }
         }
 
@@ -100,10 +120,16 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
         if (!this.isSourceLevelVariableName(variable.name)) { return false; }
         const name = variable.name.toLowerCase();
         const type = (variable.type ?? '').toLowerCase();
-        if (variable.type && !isOpenCvMatType(variable.type)) { return false; }
-        return (Boolean(variable.type) && isOpenCvMatType(variable.type)) || type.includes('opencv') ||
+        if (isExcludedOpenCvHelperType(variable.type) ||
+            isPrimitiveCppType(variable.type) ||
+            isStlContainerType(variable.type)) {
+            return false;
+        }
+        return isExplicitOpenCvMatType(variable.type) ||
+            type.includes('opencv') ||
             /^(img|image|mat|frame|mask|gray|rgb|bgr|depth)$/.test(name) ||
-            /_(img|image|mat|frame)$/.test(name);
+            /_(img|image|mat|frame)$/.test(name) ||
+            (variable.variablesReference > 0 && (variable.namedVariables === undefined || variable.namedVariables <= 24));
     }
 
     private isSourceLevelVariableName(name: string): boolean {

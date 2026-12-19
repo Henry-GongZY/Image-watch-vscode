@@ -5,12 +5,15 @@ export interface DapVariable {
     evaluateName?: string;
     variablesReference: number;
     memoryReference?: string;
+    namedVariables?: number;
 }
 
 export interface DapScope {
     name?: string;
     variablesReference: number;
     expensive?: boolean;
+    presentationHint?: string;
+    namedVariables?: number;
 }
 
 export interface DapEvaluateResult {
