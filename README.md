@@ -4,8 +4,9 @@ Inspect image-like values while a debugger is paused. The extension currently su
 
 ## Features
 
-- Scan supported variables in the active stack frame
-- Add persistent watch expressions
+- Scan supported variables in the active stack frame (including typedefs, subclasses, pointers, and pretty-printed `cv::Mat` values)
+- Full **OpenCV 4 & OpenCV 5** compatibility across all 15 pixel depths (`CV_8U` through `CV_8F_E4M3FNUZ`), 1/2/3/4 channels (including optical flow `CV_32FC2`), 3D/4D `dims > 2` DNN blobs (`NCHW`/`NHWC`/`CHW`/`HWC`), line-scan dimensions up to `131072px`, and opt-in `cv::UMat` Watch inspection
+- Add persistent watch expressions (including `std::shared_ptr<cv::Mat>`, `std::unique_ptr<cv::Mat>`, `std::optional<cv::Mat>`, and `cv::Ptr<cv::Mat>`)
 - Expand nested values in VS Code's VARIABLES view and click the inline magnifier on a supported image value
 - Load DNG and other camera RAW formats (`CR2`, `CR3`, `NEF`, `ARW`, `RAF`, and more)
 - Switch loaded DNG files between LibRaw-rendered `sRGB` and the original camera-space `RAW` data
@@ -13,6 +14,14 @@ Inspect image-like values while a debugger is paused. The extension currently su
 - Zoom, pan, inspect pixels, link same-sized views, show grayscale histograms, and apply a heatmap
 - Optional automatic scan at the first breakpoint of a debug session
 - Package and install the local extension with `./pack.ps1` on Windows or `./pack.sh` on macOS
+
+## Configuration
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `imageWatch.autoOpenOnFirstBreak` | `false` | Automatically open Image Watch and scan the active frame at the first breakpoint of each debug session. |
+| `imageWatch.dapRequestTimeoutMs` | `10000` | Timeout in milliseconds for DAP requests (`1000`–`120000`). Increase for large C++/OpenCV projects with heavy debug symbols. |
+| `imageWatch.enableOpenCvUMat` | `false` | Allow inspecting `cv::UMat` expressions in Watch mode by reading host memory or calling `getMat(cv::ACCESS_READ)` when needed. |
 
 ## Development
 

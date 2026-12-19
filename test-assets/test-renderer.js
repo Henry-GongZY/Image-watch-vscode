@@ -325,5 +325,12 @@ test('toggling heatmap before an image is active does not emit region requests',
     assertEqual(requests.length, 0, 'no region requests while idle');
 });
 
+test('renders 2-channel rg pixels into red/green channels and returns [c0, c1]', () => {
+    const px = new Uint8Array(8);
+    helpers.fillRgba(px, new Uint8Array([40, 180, 255, 10]), 2, 'rg', 'uint8');
+    assertEqual(Array.from(px).join(','), '40,180,0,255,255,10,0,255');
+    assertEqual(helpers.pixelChannelValues({ isFile: false, channels: 2, channelOrder: 'rg' }, 40, 180, 0, 255).join(','), '40,180');
+});
+
 console.log(`\nRenderer tests: ${passed} passed, ${failed} failed`);
 if (failed > 0) { process.exit(1); }

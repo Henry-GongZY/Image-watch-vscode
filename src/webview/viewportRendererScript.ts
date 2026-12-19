@@ -462,6 +462,9 @@ function createViewportRenderer(options) {
         const order = state.image.channelOrder || 'rgb';
         const write = value => displaySample(value);
         if (state.image.channels === 1) pixels.data[target] = pixels.data[target + 1] = pixels.data[target + 2] = write(values[0]);
+        else if (state.image.channels === 2) {
+          pixels.data[target] = write(values[0]); pixels.data[target + 1] = write(values[1]); pixels.data[target + 2] = 0;
+        }
         else if (order === 'rgb' || order === 'rgba') {
           pixels.data[target] = write(values[0]); pixels.data[target + 1] = write(values[1]); pixels.data[target + 2] = write(values[2]);
         } else {
@@ -512,7 +515,7 @@ function createViewportRenderer(options) {
 
     const fontSize = Math.max(9, Math.min(12, Math.floor(state.scale / 5)));
     const lineHeight = fontSize + 1;
-    const valueCount = state.image.channels === 1 ? 1 : (state.image.channels === 4 ? 4 : 3);
+    const valueCount = Math.max(1, Math.min(4, state.image.channels || 3));
     const labelHeight = valueCount * lineHeight + 4;
     if (state.scale < Math.max(42, labelHeight + 6)) return;
     ctx.font = fontSize + 'px Consolas, "Courier New", monospace';
@@ -626,6 +629,7 @@ function createViewportRenderer(options) {
     const order = state.image.channelOrder || 'rgb';
     let info = '(' + x + ', ' + y + ')   ';
     if (state.image.channels === 1) info += 'val = ' + values[0];
+    else if (state.image.channels === 2) info += 'C0:' + values[0] + '  C1:' + values[1];
     else if (order === 'rgb' || order === 'rgba') info += 'R:' + values[0] + '  G:' + values[1] + '  B:' + values[2];
     else info += 'B:' + values[0] + '  G:' + values[1] + '  R:' + values[2];
     if (state.image.channels === 4) info += '  A:' + values[3];
@@ -821,6 +825,9 @@ function drawRawThumbnail(canvas, image) {
       const display = value => image.dtype === 'uint16' ? Math.round(value / 257) : value;
       const order = image.channelOrder || 'rgb';
       if (image.channels === 1) pixels.data[targetIndex] = pixels.data[targetIndex + 1] = pixels.data[targetIndex + 2] = display(values[0]);
+      else if (image.channels === 2) {
+        pixels.data[targetIndex] = display(values[0]); pixels.data[targetIndex + 1] = display(values[1]); pixels.data[targetIndex + 2] = 0;
+      }
       else if (order === 'rgb' || order === 'rgba') {
         pixels.data[targetIndex] = display(values[0]); pixels.data[targetIndex + 1] = display(values[1]); pixels.data[targetIndex + 2] = display(values[2]);
       } else {

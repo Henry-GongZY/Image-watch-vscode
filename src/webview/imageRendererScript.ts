@@ -24,6 +24,7 @@ function prepareHiDpiCanvas(canvas, width, height) {
 function pixelChannelValues(img, r, g, b, a) {
   const channels = img && !img.isFile ? img.channels : 3;
   if (channels === 1) return [r];
+  if (channels === 2) return [r, g];
   const order = img && img.channelOrder ? img.channelOrder : 'bgr';
   const isRgbOrder = order === 'rgb' || order === 'rgba';
   if (channels === 4) return isRgbOrder ? [r, g, b, a] : [b, g, r, a];
@@ -59,6 +60,11 @@ function fillRgba(px, raw, ch, channelOrder, dtype) {
     if (ch === 1) {
       const value = sampleToDisplayByte(raw, sampleIndex, dtype);
       px[i*4]=px[i*4+1]=px[i*4+2]=value; px[i*4+3]=255;
+    }
+    else if (ch === 2) {
+      px[i*4]=sampleToDisplayByte(raw, sampleIndex, dtype);
+      px[i*4+1]=sampleToDisplayByte(raw, sampleIndex + 1, dtype);
+      px[i*4+2]=0; px[i*4+3]=255;
     }
     else if (ch === 3) {
       if (isRgbOrder) {

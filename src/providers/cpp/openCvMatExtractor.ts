@@ -1,7 +1,9 @@
 import { createHash } from 'crypto';
-import { DapImageDataSource, ImageVisualization, NativeScalarFormat } from '../../core/visualization';
-import { isValidImageSize } from '../../core/imageLayout';
+import * as vscode from 'vscode';
+import { ChannelOrder, DapImageDataSource, ImageVisualization, NativeScalarFormat } from '../../core/visualization';
+import { inferImageLayout, isValidImageSize } from '../../core/imageLayout';
 import { DapClient, DapTargetRunningError } from '../../debug/dapClient';
+import { readMemoryBytes } from '../../debug/memory';
 import { deferNativeCleanup } from '../../debug/nativeResourceCleanup';
 import { isDebugSessionStopped } from '../../debug/sessionState';
 import { ImageRegion, readDapImageRegion, readRawNativeMemoryRegion } from '../../debug/imageRegion';
@@ -19,6 +21,7 @@ import {
     isExcludedOpenCvHelperType,
     isExplicitOpenCvMatType,
     isOpenCvMatType,
+    isOpenCvUMatType,
     isOptionalType,
     isPrimitiveCppType,
     isSmartPointerType,
@@ -42,6 +45,9 @@ interface MatMetadata {
     channels: number;
     elementBytes: number;
     rowStride: number;
+    planeStride?: number;
+    dims?: number;
+    shapeLabel?: string;
     depth: number;
     channelShift: 3 | 5;
     typeCode: number;
@@ -85,8 +91,15 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         majorVersion?: OpenCvMajorVersion;
     }>();
 
+    private isUMatInspectionEnabled(): boolean {
+        return Boolean(vscode.workspace?.getConfiguration?.('imageWatch')?.get<boolean>('enableOpenCvUMat', false));
+    }
+
     public canExtract(target: ExtractionTarget, context?: ExtractionContext): boolean {
         const type = target.type?.trim();
+        if (isOpenCvUMatType(type)) {
+            return context?.source === 'watch' && this.isUMatInspectionEnabled();
+        }
         if (context?.source === 'watch') {
             if (!type) { return true; }
             if (isExcludedOpenCvHelperType(type) || isPrimitiveCppType(type)) { return false; }
@@ -105,7 +118,11 @@ export class OpenCvMatExtractor implements ContainerExtractor {
     public async extract(target: ExtractionTarget, context: ExtractionContext): Promise<ImageVisualization | null> {
         const started = Date.now();
         const gpu = this.isGpuMat(target.type);
-        const logSkip = gpu || context.source === 'watch' || isExplicitOpenCvMatType(target.type);
+        const isUMat = isOpenCvUMatType(target.type);
+        if (isUMat && (context.source !== 'watch' || !this.isUMatInspectionEnabled())) {
+            return null;
+        }
+        const logSkip = gpu || isUMat || context.source === 'watch' || isExplicitOpenCvMatType(target.type);
         this.trace(gpu, `extract start expression=${target.expression} type=${target.type ?? '<unknown>'} ` +
             `source=${context.source} frameId=${context.frameId} variablesReference=${target.variablesReference ?? 0}`);
         try {
@@ -147,12 +164,18 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             const displayDtype = metadata.descriptor.displayDtype;
             const nativeFormat = metadata.descriptor.scalarFormat;
             const needsDisplayConversion = nativeFormat !== 'uint8' && nativeFormat !== 'uint16';
-            const channelOrder = metadata.channels === 1 ? 'gray' : (metadata.channels === 4 ? 'bgra' : 'bgr');
+            const channelOrder: ChannelOrder = metadata.channels === 1
+                ? 'gray'
+                : (metadata.channels === 2 ? 'rg' : (metadata.channels === 4 ? 'bgra' : 'bgr'));
             let memoryReference: string | undefined;
             let rowStride = metadata.rowStride;
+            let byteOffset = 0;
             let staging: NativeMatStaging | null = null;
             let nativeBuffer: NonNullable<DapImageDataSource['nativeBuffer']> | undefined;
             const matTypeCode = metadata.typeCode;
+            const looksLikePrettyPrintedMat = !dataChild &&
+                children.some(c => c.name.toLowerCase() === 'rows') &&
+                children.some(c => c.name.toLowerCase() === 'cols');
             if (isGpu) {
                 staging = await this.ensureGpuStaging(target.expression, accessExpression, metadata, context);
                 if (!staging) {
@@ -173,11 +196,16 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                     thumbnailStepY: staging.thumbnailStepY,
                     matTypeCode
                 };
+            } else if (isUMat) {
+                const resolvedUMat = await this.resolveUMatMemory(accessExpression, children, context);
+                memoryReference = resolvedUMat?.memoryReference;
+                byteOffset = resolvedUMat?.byteOffset ?? 0;
             } else {
                 // Never fall back to target.variable?.memoryReference: that points to
                 // the cv::Mat header on the stack (&mat), not the pixel buffer.
                 memoryReference = dataChild?.memoryReference ?? this.pointerResult(dataChild?.value);
-                if (!memoryReference && (context.source !== 'scan' || (isExplicitOpenCvMatType(target.type) && !dataChild))) {
+                if (!memoryReference && (context.source !== 'scan' ||
+                    ((isExplicitOpenCvMatType(target.type) || looksLikePrettyPrintedMat) && !dataChild))) {
                     const pointer = await context.dap.evaluate(`${accessExpression}.data`, context.frameId, 'watch');
                     memoryReference = pointer.memoryReference ?? this.pointerResult(pointer.result);
                 }
@@ -185,7 +213,10 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 // sampled viewport request promote itself to a native,
                 // bounded thumbnail without doing that work for variables
                 // that the user never opens.
-                if (metadata.descriptor.supportsCpuResize) {
+                if (metadata.descriptor.supportsCpuResize &&
+                    !metadata.planeStride &&
+                    (metadata.dims ?? 2) <= 2 &&
+                    metadata.channels !== 2) {
                     nativeBuffer = {
                         kind: 'opencv-cpu',
                         stagingKey: `${context.dap.session.id}:${target.expression}`,
@@ -216,7 +247,9 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 byteLength: byteCount,
                 conversion: needsDisplayConversion && !isFloatNativeFormat(nativeFormat) ? 'clamp-uint8' : undefined,
                 memoryReference,
+                byteOffset: byteOffset > 0 ? byteOffset : undefined,
                 rowStride,
+                planeStride: metadata.planeStride,
                 elementBytes: metadata.elementBytes,
                 nativeFormat,
                 nativeBuffer
@@ -259,6 +292,8 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             );
             if (!contentFingerprint) { return null; }
 
+            const baseLabel = formatOpenCvTypeLabel(target.type, metadata.descriptor, metadata.channels);
+            const typeInfo = metadata.shapeLabel ? `${baseLabel} [${metadata.shapeLabel}]` : baseLabel;
             return {
                 id: context.createId(this.id, target.expression),
                 kind: 'image',
@@ -273,10 +308,10 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 contentFingerprint,
                 isFile: false,
                 source: context.source,
-                typeInfo: formatOpenCvTypeLabel(target.type, metadata.descriptor, metadata.channels),
+                typeInfo,
                 origin: {
                     providerId: 'cpp',
-                    extractorId: isGpu ? 'opencv-gpumat' : this.id,
+                    extractorId: isGpu ? 'opencv-gpumat' : (isUMat ? 'opencv-umat' : this.id),
                     runtime: selectCppDialect(context.dap.session).id
                 }
             };
@@ -701,7 +736,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         dap: DapClient,
         metadata: MatMetadata,
         dataSource: DapImageDataSource,
-        channelOrder: 'gray' | 'bgr' | 'bgra'
+        channelOrder: ChannelOrder
     ): Promise<string | null> {
         const stepX = Math.max(1, Math.ceil(metadata.width / MAX_SAMPLE_COLUMNS));
         const stepY = Math.max(1, Math.ceil(metadata.height / MAX_SAMPLE_ROWS));
@@ -1107,12 +1142,17 @@ export class OpenCvMatExtractor implements ContainerExtractor {
 
         // When a GDB/LLDB pretty-printer hides raw flags/step/data during scan,
         // read ONLY pure side-effect-free struct fields (never inline methods).
+        const looksLikePrettyPrintedMat = !hasDataChild &&
+            width > 0 &&
+            height > 0 &&
+            children.some(child => child.name.toLowerCase() === 'rows') &&
+            children.some(child => child.name.toLowerCase() === 'cols');
         const isPrettyPrintedMatInScan = context.source === 'scan' &&
-            isExplicitOpenCvMatType(targetType) &&
             flags === null &&
             !hasDataChild &&
             width > 0 &&
-            height > 0;
+            height > 0 &&
+            (isExplicitOpenCvMatType(targetType) || looksLikePrettyPrintedMat);
         if (isPrettyPrintedMatInScan) {
             const evaluatedFlags = await this.evaluateOptionalInteger(`${expression}.flags`, context);
             if (evaluatedFlags !== null && evaluatedFlags >= 0) {
@@ -1138,7 +1178,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                     if (typeBits >= 64 || decoded.descriptor.openCv5Only) {
                         this.cacheSessionMajorVersion(sessionId, 5);
                         majorVersion = 5;
-                    } else if (typeBits >= 16 && typeBits <= 31) {
+                    } else if (typeBits >= 15 && typeBits <= 31) {
                         this.cacheSessionMajorVersion(sessionId, 4);
                         majorVersion = 4;
                     }
@@ -1180,7 +1220,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                         if (typeBits >= 64 || decoded.descriptor.openCv5Only) {
                             this.cacheSessionMajorVersion(sessionId, 5);
                             majorVersion = 5;
-                        } else if (typeBits >= 16 && typeBits <= 31) {
+                        } else if (typeBits >= 15 && typeBits <= 31) {
                             this.cacheSessionMajorVersion(sessionId, 4);
                             majorVersion = 4;
                         }
@@ -1237,7 +1277,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                         if (typeBits >= 64 || decoded.descriptor.openCv5Only) {
                             this.cacheSessionMajorVersion(sessionId, 5);
                             majorVersion = 5;
-                        } else if (typeBits >= 16 && typeBits <= 31) {
+                        } else if (typeBits >= 15 && typeBits <= 31) {
                             this.cacheSessionMajorVersion(sessionId, 4);
                             majorVersion = 4;
                         }
@@ -1275,6 +1315,26 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             }
         }
 
+        // Handle multi-dimensional OpenCV matrices (dims > 2, e.g. 3D/4D DNN blobs)
+        // where rows == -1 and cols == -1 and the true extents live in size.p[0..dims-1].
+        let dims = this.childInteger(children, ['dims']);
+        if (dims <= 0 && context.source !== 'scan' && (width <= 0 || height <= 0)) {
+            dims = await this.evaluateInteger(`${expression}.dims`, context);
+        }
+        let planeStride: number | undefined;
+        let shapeLabel: string | undefined;
+        if (dims > 2 && dims <= 4 && (width <= 0 || height <= 0) && descriptor && elementBytes) {
+            const multiDim = await this.readMultiDimShape(expression, children, dims, channels, elementBytes, context);
+            if (multiDim) {
+                width = multiDim.width;
+                height = multiDim.height;
+                channels = multiDim.channels;
+                rowStride = multiDim.rowStride;
+                planeStride = multiDim.planeStride;
+                shapeLabel = multiDim.shapeLabel;
+            }
+        }
+
         // Some Natvis views omit flags/elemSize1 during passive scans while
         // still exposing rows, cols, channels, and an exact 8-bit row stride.
         if (!descriptor && !elementBytes && context.source === 'scan' &&
@@ -1286,7 +1346,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             return null;
         }
 
-        const rowBytes = width * channels * elementBytes;
+        const rowBytes = planeStride ? (width * elementBytes) : (width * channels * elementBytes);
         if (!Number.isSafeInteger(rowBytes) || rowBytes <= 0) { return null; }
         rowStride ||= rowBytes;
         if (rowStride < rowBytes) { return null; }
@@ -1297,11 +1357,159 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             channels,
             elementBytes,
             rowStride,
+            planeStride,
+            dims: dims > 2 ? dims : undefined,
+            shapeLabel,
             depth: descriptor.depth,
             channelShift,
             typeCode: resolvedTypeCode,
             descriptor
         };
+    }
+
+    private async resolveUMatMemory(
+        expression: string,
+        children: readonly DapVariable[],
+        context: ExtractionContext
+    ): Promise<{ memoryReference: string; byteOffset: number } | null> {
+        let offset = Math.max(0, this.childInteger(children, ['offset']));
+        const uChild = children.find(child => child.name.toLowerCase() === 'u');
+        if (uChild?.variablesReference) {
+            const uChildren = await context.dap.getVariables(uChild.variablesReference, 32);
+            const uData = this.findDataChild(uChildren);
+            const ptr = uData?.memoryReference ?? this.pointerResult(uData?.value);
+            if (ptr && !/^0x0+$/i.test(ptr)) {
+                return { memoryReference: ptr, byteOffset: offset };
+            }
+        }
+        try {
+            // 0 == cv::ACCESS_READ; materialize host buffer only when opted in via imageWatch.enableOpenCvUMat.
+            await context.dap.evaluate(`(${expression}).getMat(0)`, context.frameId, 'watch');
+            const ptrRes = await context.dap.evaluate(`(${expression}).u->data`, context.frameId, 'watch');
+            const ptr = ptrRes.memoryReference ?? this.pointerResult(ptrRes.result);
+            if (!ptr || /^0x0+$/i.test(ptr)) { return null; }
+            offset = Math.max(0, await this.evaluateInteger(`(${expression}).offset`, context));
+            return { memoryReference: ptr, byteOffset: offset };
+        } catch {
+            return null;
+        }
+    }
+
+    private async readMultiDimShape(
+        expression: string,
+        children: readonly DapVariable[],
+        dims: number,
+        rawChannels: number,
+        elementBytes: number,
+        context: ExtractionContext
+    ): Promise<{
+        width: number;
+        height: number;
+        channels: number;
+        rowStride: number;
+        planeStride?: number;
+        shapeLabel: string;
+    } | null> {
+        const shape = await this.readIntArrayFromMember(children, 'size', `${expression}.size.p`, dims, context);
+        if (!shape || shape.some(d => !Number.isInteger(d) || d <= 0)) { return null; }
+        const steps = await this.readSizeTArrayFromMember(children, 'step', `${expression}.step.p`, dims, context);
+
+        if (rawChannels === 1) {
+            const layout = inferImageLayout(shape);
+            if (!layout) { return null; }
+            const isPlanar = layout.transform === 'nchw-first' || layout.transform === 'chw';
+            if (isPlanar) {
+                const rowStride = steps?.[dims - 2] || (layout.width * elementBytes);
+                const planeStride = steps?.[dims - 3] || (rowStride * layout.height);
+                return {
+                    width: layout.width,
+                    height: layout.height,
+                    channels: layout.channels,
+                    rowStride,
+                    planeStride,
+                    shapeLabel: `${shape.join('x')} ${dims === 4 ? 'NCHW[0]' : 'CHW'}`
+                };
+            }
+            const rowStride = steps?.[dims - 2] || (layout.width * layout.channels * elementBytes);
+            return {
+                width: layout.width,
+                height: layout.height,
+                channels: layout.channels,
+                rowStride,
+                shapeLabel: `${shape.join('x')} ${dims === 4 ? 'NHWC[0]' : 'HWC'}`
+            };
+        }
+
+        const height = shape[dims - 2];
+        const width = shape[dims - 1];
+        const rowStride = steps?.[dims - 2] || (width * rawChannels * elementBytes);
+        return {
+            width,
+            height,
+            channels: rawChannels,
+            rowStride,
+            shapeLabel: `${shape.join('x')} [0]`
+        };
+    }
+
+    private async readIntArrayFromMember(
+        children: readonly DapVariable[],
+        memberName: string,
+        evalPrefix: string,
+        count: number,
+        context: ExtractionContext
+    ): Promise<number[] | null> {
+        const container = children.find(child => child.name.toLowerCase() === memberName);
+        if (container?.variablesReference) {
+            const sub = await context.dap.getVariables(container.variablesReference, 8);
+            const pChild = sub.find(child => child.name.toLowerCase() === 'p');
+            const pRef = pChild?.memoryReference ?? this.pointerResult(pChild?.value);
+            if (pRef && !/^0x0+$/i.test(pRef)) {
+                const raw = await readMemoryBytes(context.dap, pRef, count * 4);
+                if (raw && raw.length >= count * 4) {
+                    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                    return Array.from({ length: count }, (_, i) => view.getInt32(i * 4, true));
+                }
+            }
+        }
+        if (context.source === 'scan') { return null; }
+        const values: number[] = [];
+        for (let i = 0; i < count; i++) {
+            const v = await this.evaluateOptionalInteger(`${evalPrefix}[${i}]`, context);
+            if (v === null) { return null; }
+            values.push(v);
+        }
+        return values;
+    }
+
+    private async readSizeTArrayFromMember(
+        children: readonly DapVariable[],
+        memberName: string,
+        evalPrefix: string,
+        count: number,
+        context: ExtractionContext
+    ): Promise<number[] | null> {
+        const container = children.find(child => child.name.toLowerCase() === memberName);
+        if (container?.variablesReference) {
+            const sub = await context.dap.getVariables(container.variablesReference, 8);
+            const pChild = sub.find(child => child.name.toLowerCase() === 'p');
+            const pRef = pChild?.memoryReference ?? this.pointerResult(pChild?.value);
+            if (pRef && !/^0x0+$/i.test(pRef)) {
+                const raw = await readMemoryBytes(context.dap, pRef, count * 8);
+                if (raw && raw.length >= count * 8) {
+                    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                    return Array.from({ length: count }, (_, i) => Number(view.getBigUint64(i * 8, true)));
+                }
+            }
+        }
+        if (context.source === 'scan') { return null; }
+        const values: number[] = [];
+        for (let i = 0; i < count; i++) {
+            const v = await this.evaluateOptionalInteger(`${evalPrefix}[${i}]`, context);
+            if (v === null) { return null; }
+            values.push(v);
+        }
+        return values;
     }
 
     private async readRowStride(children: readonly DapVariable[], context: ExtractionContext): Promise<number> {

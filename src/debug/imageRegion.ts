@@ -111,12 +111,41 @@ export async function readRawNativeMemoryRegion(
     const sampleBytes = source.nativeFormat
         ? bytesForNativeFormat(source.nativeFormat)
         : (source.elementBytes ?? bytesPerSample(dtype));
-    const pixelBytes = channels * sampleBytes;
-    const rowBytes = region.width * pixelBytes;
-    const rowStride = source.rowStride ?? rowBytes;
     const byteOffset = source.byteOffset ?? 0;
     const stepX = region.stepX ?? 1;
     const stepY = region.stepY ?? 1;
+    const planeStride = source.planeStride ?? 0;
+    if (planeStride > 0 && channels > 1) {
+        const planeRowBytes = region.width * sampleBytes;
+        const planeRowStride = source.rowStride ?? planeRowBytes;
+        if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 ||
+            !Number.isSafeInteger(planeStride) || !Number.isSafeInteger(planeRowStride) ||
+            planeRowStride < planeRowBytes) {
+            return null;
+        }
+        const pixelBytes = channels * sampleBytes;
+        const interleaved = new Uint8Array(region.width * region.height * pixelBytes);
+        for (let channel = 0; channel < channels; channel++) {
+            const planeSource: DapImageDataSource = {
+                ...source,
+                planeStride: undefined,
+                byteOffset: byteOffset + channel * planeStride,
+                rowStride: planeRowStride
+            };
+            const planeBytes = await readRawNativeMemoryRegion(dap, planeSource, region, 1, dtype);
+            if (!planeBytes) { return null; }
+            for (let pixel = 0; pixel < region.width * region.height; pixel++) {
+                const srcStart = pixel * sampleBytes;
+                const dstStart = pixel * pixelBytes + channel * sampleBytes;
+                interleaved.set(planeBytes.subarray(srcStart, srcStart + sampleBytes), dstStart);
+            }
+        }
+        return interleaved;
+    }
+
+    const pixelBytes = channels * sampleBytes;
+    const rowBytes = region.width * pixelBytes;
+    const rowStride = source.rowStride ?? rowBytes;
     if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 ||
         !Number.isSafeInteger(rowStride) || rowStride < rowBytes) {
         return null;

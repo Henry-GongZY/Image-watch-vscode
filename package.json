@@ -2,7 +2,7 @@
   "name": "image-watch-vscode",
   "displayName": "Image Watch",
   "description": "Inspect OpenCV, NumPy, Pillow, and PyTorch image values while debugging, with an extensible visualization protocol for future point-cloud support.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "image-watch-vscode",
   "license": "MIT",
   "repository": {
@@ -148,6 +148,11 @@
           "minimum": 1000,
           "maximum": 120000,
           "description": "Timeout in milliseconds for DAP requests such as scopes, variables, evaluate, modules, and readMemory. Increase for large C++/OpenCV projects with heavy debug symbols."
+        },
+        "imageWatch.enableOpenCvUMat": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow inspecting cv::UMat expressions in Watch mode by reading host memory or calling getMat(cv::ACCESS_READ) when needed."
         }
       }
     }

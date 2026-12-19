@@ -1127,7 +1127,7 @@ function updatePixelOverlay() {
   const data = imageData.data;
 
   const cellSize = pv.scale;
-  const valueCount = channels === 1 ? 1 : (channels === 4 ? 4 : 3);
+  const valueCount = Math.max(1, Math.min(4, channels || 3));
   const fontSize = Math.max(9, Math.min(12, Math.floor(cellSize / 5)));
   const lineHeight = fontSize + 1;
   const labelHeight = valueCount * lineHeight + 4;
@@ -1301,6 +1301,8 @@ previewPane.addEventListener('mousemove', e => {
     let info;
     if (!img.isFile && img.channels === 1) {
       info = '(' + ix + ', ' + iy + ')   val = ' + (rawValues ? rawValues[0] : p[0]);
+    } else if (!img.isFile && img.channels === 2) {
+      info = '(' + ix + ', ' + iy + ')   C0:' + (rawValues ? rawValues[0] : p[0]) + '  C1:' + (rawValues ? rawValues[1] : p[1]);
     } else {
       const order = img.channelOrder && img.channelOrder !== 'unknown'
         ? img.channelOrder

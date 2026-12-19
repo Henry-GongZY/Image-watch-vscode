@@ -36,7 +36,7 @@ export interface VisualizationBase {
     watchError?: string;
 }
 
-export type ChannelOrder = 'gray' | 'rgb' | 'bgr' | 'rgba' | 'bgra' | 'unknown';
+export type ChannelOrder = 'gray' | 'rg' | 'rgb' | 'bgr' | 'rgba' | 'bgra' | 'unknown';
 
 export interface NativeImageBuffer {
     kind: 'opencv-cpu' | 'opencv-gpu';
@@ -62,6 +62,7 @@ export interface DapImageDataSource {
     memoryReference?: string;
     byteOffset?: number;
     rowStride?: number;
+    planeStride?: number;
     elementBytes?: number;
     nativeFormat?: NativeScalarFormat;
     /** Optional debugger-side native buffer that is refreshed per region. */

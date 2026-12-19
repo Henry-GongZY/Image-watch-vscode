@@ -31,7 +31,7 @@ export interface DecodedOpenCvFlags {
     descriptor: OpenCvDepthDescriptor;
 }
 
-const IMAGE_CHANNELS = new Set([1, 3, 4]);
+const IMAGE_CHANNELS = new Set([1, 2, 3, 4]);
 
 // Exact depth enum values from OpenCV 4.x and OpenCV 5.x (opencv2/core/hal/interface.h).
 const DEPTH_DESCRIPTORS: ReadonlyMap<number, OpenCvDepthDescriptor> = new Map([
@@ -61,6 +61,7 @@ export function isSupportedOpenCvChannels(channels: number): boolean {
 }
 
 const EXCLUDED_OPENCV_HELPER_TYPE = /\b(?:UMat|SparseMat|MatExpr|MatSize|MatStep|MatAllocator|MatConstIterator|MatIterator|Matx\w*)\b/i;
+const OPENCV_UMAT_TYPE = /^(?:(?:const|volatile|struct|class)\s+)*(?:cv::)?UMat(?:\s*(?:const|volatile|\*|&)+)*$/i;
 const SMART_POINTER_TYPE = /^(?:(?:const|volatile)\s+)*(?:std::(?:__1::)?(?:shared_ptr|unique_ptr)|cv::Ptr)\s*</i;
 const OPTIONAL_TYPE = /^(?:(?:const|volatile)\s+)*std::(?:__1::)?optional\s*</i;
 const PRIMITIVE_CPP_TYPE = /^(?:(?:const|volatile|unsigned|signed|long|short)\s+)*(?:bool|char|wchar_t|char(?:8|16|32)_t|short|int|long|float|double|void|size_t|ptrdiff_t|u?int(?:8|16|32|64)_t|std::(?:__1::)?(?:basic_string|string|wstring|string_view)\b)/i;
@@ -81,6 +82,10 @@ function stripCppTypeQualifiers(type: string): string {
 
 export function isExcludedOpenCvHelperType(type?: string): boolean {
     return Boolean(type && EXCLUDED_OPENCV_HELPER_TYPE.test(type));
+}
+
+export function isOpenCvUMatType(type?: string): boolean {
+    return Boolean(type && OPENCV_UMAT_TYPE.test(type.trim()));
 }
 
 export function isSmartPointerType(type?: string): boolean {
@@ -139,7 +144,8 @@ export function decodeOpenCvFlags(
     hints: OpenCvFlagsDecodeHints = {}
 ): DecodedOpenCvFlags | null {
     const typeBits = flags & 0x0fff;
-    const isUnambiguousCv4 = typeBits >= 16 && typeBits <= 31;
+    const isUnambiguousCv4 = typeBits >= 15 && typeBits <= 31;
+    const isCv5TwoChannel = typeBits >= 32 && typeBits <= 46;
     const isUnambiguousCv5 = (typeBits >= 64 && typeBits <= 78) || (typeBits >= 96 && typeBits <= 110);
 
     // Prefer per-Mat layout signals over the session-cached majorVersion so
@@ -149,13 +155,17 @@ export function decodeOpenCvFlags(
         layouts = [{ channelShift: 5, depthMask: 0x1f, maxDepth: 14, cnMask: 0x7f }];
     } else if (isUnambiguousCv4) {
         layouts = [{ channelShift: 3, depthMask: 0x07, maxDepth: 7, cnMask: 0x1ff }];
-    } else if (isUnambiguousCv5) {
+    } else if (isUnambiguousCv5 || (isCv5TwoChannel && hints.majorVersion !== 4)) {
         layouts = [{ channelShift: 5, depthMask: 0x1f, maxDepth: 14, cnMask: 0x7f }];
+    } else if (isCv5TwoChannel && hints.majorVersion === 4) {
+        return null;
     } else if (typeBits >= 8 && typeBits <= 14) {
-        // Type bits 8..14 collide between OpenCV 4 2-channel matrices (CV_8UC2..CV_64FC2,
-        // which are unsupported) and OpenCV 5 1-channel new depths (CV_16BF..CV_8F_E4M3FNUZ).
+        // Type bits 8..14 collide between OpenCV 4 2-channel matrices (CV_8UC2..CV_64FC2)
+        // and OpenCV 5 1-channel new depths (CV_16BF..CV_8F_E4M3FNUZ).
         if (hints.majorVersion === 5 || (hints.majorVersion === undefined && hints.knownChannels === 1)) {
             layouts = [{ channelShift: 5, depthMask: 0x1f, maxDepth: 14, cnMask: 0x7f }];
+        } else if (hints.majorVersion === 4 || (hints.majorVersion === undefined && hints.knownChannels === 2)) {
+            layouts = [{ channelShift: 3, depthMask: 0x07, maxDepth: 7, cnMask: 0x1ff }];
         } else {
             return null;
         }

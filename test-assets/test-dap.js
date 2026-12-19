@@ -1309,16 +1309,21 @@ addTest('decodes all OpenCV 4 and OpenCV 5 flags cleanly and guards the 8..14 co
         }
     }
 
-    // Without OpenCV 5 evidence, typeBits 8..14 must NOT decode (protects CV4 2-channel Mats).
+    // Without OpenCV 4/5 or channel evidence, typeBits 8..14 must NOT decode blindly.
     for (let typeBits = 8; typeBits <= 14; typeBits++) {
         assertEqual(decodeOpenCvFlags(0x42ff4000 | typeBits), null, `ambiguous typeBits=${typeBits} must not decode blindly`);
-        assertEqual(decodeOpenCvFlags(0x42ff4000 | typeBits, { majorVersion: 4 }), null, `CV4 2-ch typeBits=${typeBits} must be rejected`);
-        assert(decodeOpenCvFlags(0x42ff4000 | typeBits, { majorVersion: 5 }), `CV5 1-ch typeBits=${typeBits} must decode with majorVersion=5`);
+        const cv4TwoCh = decodeOpenCvFlags(0x42ff4000 | typeBits, { majorVersion: 4 });
+        assert(cv4TwoCh && cv4TwoCh.channels === 2 && cv4TwoCh.channelShift === 3, `CV4 2-ch typeBits=${typeBits} must decode as 2-ch`);
+        const cv5OneCh = decodeOpenCvFlags(0x42ff4000 | typeBits, { majorVersion: 5 });
+        assert(cv5OneCh && cv5OneCh.channels === 1 && cv5OneCh.channelShift === 5, `CV5 1-ch typeBits=${typeBits} must decode as 1-ch`);
         assert(decodeOpenCvFlags(0x42ff4000 | typeBits, { knownChannels: 1 }), `CV5 1-ch typeBits=${typeBits} must decode with knownChannels=1`);
+        assert(decodeOpenCvFlags(0x42ff4000 | typeBits, { knownChannels: 2 }), `CV4 2-ch typeBits=${typeBits} must decode with knownChannels=2`);
     }
 
-    // Reject 2-channel and 5-channel in both OpenCV 4 and OpenCV 5.
-    assertEqual(decodeOpenCvFlags(0x42ff4000 | ((2 - 1) << 5), { majorVersion: 5 }), null, 'CV5 CV_8UC2 rejected');
+    // OpenCV 5 CV_8UC2 (typeBits=32) decodes as 2-ch in CV5 and is rejected as 5-ch in CV4.
+    const cv5TwoCh = decodeOpenCvFlags(0x42ff4000 | ((2 - 1) << 5), { majorVersion: 5 });
+    assert(cv5TwoCh && cv5TwoCh.channels === 2 && cv5TwoCh.depth === 0, 'CV5 CV_8UC2 decodes as 2-ch');
+    assertEqual(decodeOpenCvFlags(0x42ff4000 | ((2 - 1) << 5), { majorVersion: 4 }), null, 'CV4 CV_8UC5 (32) rejected');
     assertEqual(decodeOpenCvFlags(0x42ff4000 | ((5 - 1) << 3), { majorVersion: 4 }), null, 'CV4 CV_8UC5 rejected');
     assertEqual(decodeOpenCvFlags(0x42ff4000 | ((5 - 1) << 5), { majorVersion: 5 }), null, 'CV5 CV_8UC5 rejected');
 });
@@ -1519,8 +1524,8 @@ addTest('supports OpenCV 5 new depths via dummy field and rejects OpenCV 4 2-cha
     const maskPixels = await readDapImageRegion(cv5BoolDap, boolItem.dataSource, { x: 0, y: 0, width: 2, height: 2 }, 1, 'uint8');
     assertEqual(Array.from(maskPixels).join(','), '0,255,255,0');
 
-    // OpenCV 4 CV_32FC2 (optical flow: ((2-1)<<3)|5 = 13 -> flags=0x42ff400d) must be REJECTED,
-    // never misdecoded as OpenCV 5 CV_8F_E4M3FN!
+    // OpenCV 4 CV_32FC2 (optical flow: ((2-1)<<3)|5 = 13 -> flags=0x42ff400d) must decode as 2-channel
+    // float32 with rg channel order via loaded libopencv_core.so.409, never as OpenCV 5 CV_8F_E4M3FN!
     const cv4FlowDap = {
         session: { id: 'cv4-flow-scan', type: 'cppdbg' },
         async getLoadedModules() { return ['libopencv_core.so.409']; },
@@ -1543,7 +1548,11 @@ addTest('supports OpenCV 5 new depths via dummy field and rejects OpenCV 4 2-cha
         { expression: 'optical_flow', type: 'cv::Mat', variablesReference: 21 },
         ctxFlow
     );
-    assertEqual(flowItem, null, 'OpenCV 4 CV_32FC2 must be rejected, never misdecoded as CV_8F_E4M3FN');
+    assert(flowItem, 'OpenCV 4 CV_32FC2 must extract when libopencv_core.so.409 identifies OpenCV 4');
+    assertEqual(flowItem.channels, 2, 'optical flow must have 2 channels');
+    assertEqual(flowItem.channelOrder, 'rg', '2-channel optical flow must use rg channel order');
+    assertEqual(flowItem.dataSource.nativeFormat, 'float32', 'must decode as float32, never CV_8F_E4M3FN');
+    assert(!flowItem.typeInfo.includes('CV_8F_E4M3FN'), 'typeInfo must not mislabel CV_32FC2 as CV_8F_E4M3FN');
 
     // OpenCV 5 CV_BoolC1 without dummy field in watch mode disambiguates via loaded modules or .channels() === 1
     const cv5WatchDap = {
@@ -2387,3 +2396,171 @@ addTest('ignores transient GDB function-call stopSequence bumps and uses watch c
     assert(contexts.every(c => c.evalContext === 'watch'), 'cppdbg must never send C++ side-effect expressions in repl context');
     assert(contexts.some(c => c.expr.includes('cv::fastFree')));
 });
+
+addTest('extracts 4D NCHW planar CV_32F DNN blob via size.p/step.p memory reads', async () => {
+    const shapeBuf = Buffer.alloc(16);
+    [1, 3, 2, 2].forEach((d, i) => shapeBuf.writeInt32LE(d, i * 4));
+    const stepBuf = Buffer.alloc(32);
+    [48n, 16n, 8n, 4n].forEach((s, i) => stepBuf.writeBigUInt64LE(s, i * 8));
+    // Planar NCHW: plane 0 (ch0) = [1,2,3,4], plane 1 (ch1) = [10,20,30,40], plane 2 (ch2) = [100,200,250,50]
+    const floats = new Float32Array([
+        1, 2, 3, 4,
+        10, 20, 30, 40,
+        100, 200, 250, 50
+    ]);
+    const dataBuf = Buffer.from(floats.buffer);
+
+    const blobDap = {
+        session: { id: 'dnn-blob-4d-test', type: 'cppdbg' },
+        async getLoadedModules() { return ['libopencv_core.so.406']; },
+        async getVariables(ref) {
+            if (ref === 1) {
+                return [
+                    { name: 'flags', value: String(0x42ff0005), variablesReference: 0 }, // CV_32FC1
+                    { name: 'dims', value: '4', variablesReference: 0 },
+                    { name: 'rows', value: '-1', variablesReference: 0 },
+                    { name: 'cols', value: '-1', variablesReference: 0 },
+                    { name: 'size', value: '{...}', variablesReference: 2 },
+                    { name: 'step', value: '{...}', variablesReference: 3 },
+                    { name: 'data', value: '0xD000', variablesReference: 0, memoryReference: '0xD000' }
+                ];
+            }
+            if (ref === 2) { return [{ name: 'p', value: '0xD100', variablesReference: 0, memoryReference: '0xD100' }]; }
+            if (ref === 3) { return [{ name: 'p', value: '0xD200', variablesReference: 0, memoryReference: '0xD200' }]; }
+            return [];
+        },
+        async readMemory(ref, count, offset = 0) {
+            const src = ref === '0xD100' ? shapeBuf : (ref === '0xD200' ? stepBuf : dataBuf);
+            return { data: src.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const ctx = makeContext(blobDap);
+    ctx.source = 'scan';
+    const item = await new OpenCvMatExtractor().extract(
+        { expression: 'dnn_blob_4d', type: 'cv::Mat', variablesReference: 1 },
+        ctx
+    );
+    assert(item, '4D NCHW DNN blob must extract in scan mode');
+    assertEqual(item.width, 2);
+    assertEqual(item.height, 2);
+    assertEqual(item.channels, 3);
+    assertEqual(item.dataSource.planeStride, 16);
+    assert(item.typeInfo.includes('1x3x2x2 NCHW[0]'), `typeInfo should include shape label, got: ${item.typeInfo}`);
+
+    const interleaved = await readDapImageRegion(
+        blobDap,
+        item.dataSource,
+        { x: 0, y: 0, width: 2, height: 2, stepX: 1, stepY: 1 },
+        3,
+        'uint8'
+    );
+    assert(interleaved, 'planar NCHW region read must succeed');
+    // Pixel (0,0) = [1,10,100], pixel (1,1) = [4,40,50]
+    assertEqual(Array.from(interleaved.subarray(0, 3)).join(','), '1,10,100');
+    assertEqual(Array.from(interleaved.subarray(9, 12)).join(','), '4,40,50');
+});
+
+addTest('gates cv::UMat inspection behind imageWatch.enableOpenCvUMat in watch mode', async () => {
+    const vscodeStub = require('./vscode-stub.js');
+    const prevGetConfig = vscodeStub.workspace.getConfiguration;
+    const rawRgb = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    const evals = [];
+    const uMatDap = {
+        session: { id: 'cv-umat-optin', type: 'cppdbg' },
+        async getLoadedModules() { return ['libopencv_core.so.406']; },
+        async getVariables(ref) {
+            if (ref === 1) {
+                return [
+                    { name: 'flags', value: String(0x42ff4010), variablesReference: 0 }, // CV4 CV_8UC3
+                    { name: 'rows', value: '2', variablesReference: 0 },
+                    { name: 'cols', value: '2', variablesReference: 0 },
+                    { name: 'step', value: '6', variablesReference: 0 },
+                    { name: 'offset', value: '0', variablesReference: 0 },
+                    { name: 'u', value: '0xE000', variablesReference: 2 }
+                ];
+            }
+            if (ref === 2) {
+                return [{ name: 'data', value: '0xE100', variablesReference: 0, memoryReference: '0xE100' }];
+            }
+            return [];
+        },
+        async evaluate(expr) {
+            evals.push(expr);
+            throw new Error(`should not call evaluate when u->data is already available: ${expr}`);
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawRgb.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const extractor = new OpenCvMatExtractor();
+    try {
+        // Default (setting absent / false): rejected in both scan and watch
+        vscodeStub.workspace.getConfiguration = undefined;
+        assert(!extractor.canExtract({ expression: 'umat_img', type: 'cv::UMat' }, makeContext(uMatDap)),
+            'cv::UMat must be rejected when enableOpenCvUMat is disabled');
+
+        // Enabled: rejected in scan, allowed in watch
+        vscodeStub.workspace.getConfiguration = section => ({
+            get(key, fallback) {
+                return section === 'imageWatch' && key === 'enableOpenCvUMat' ? true : fallback;
+            }
+        });
+        const scanCtx = makeContext(uMatDap);
+        scanCtx.source = 'scan';
+        assert(!extractor.canExtract({ expression: 'umat_img', type: 'cv::UMat' }, scanCtx),
+            'cv::UMat must never auto-run in passive scan mode');
+        const watchCtx = makeContext(uMatDap);
+        assert(extractor.canExtract({ expression: 'umat_img', type: 'cv::UMat' }, watchCtx),
+            'cv::UMat must be allowed in watch mode when enableOpenCvUMat is true');
+        const item = await extractor.extract({ expression: 'umat_img', type: 'cv::UMat', variablesReference: 1 }, watchCtx);
+        assert(item, 'cv::UMat must extract when opted in and u->data is mapped');
+        assertEqual(item.origin.extractorId, 'opencv-umat');
+        assertEqual(item.dataSource.memoryReference, '0xE100');
+        assertEqual(item.dataSource.byteOffset ?? 0, 0);
+        assertEqual(evals.length, 0);
+    } finally {
+        vscodeStub.workspace.getConfiguration = prevGetConfig;
+    }
+});
+
+addTest('recovers pretty-printed typedef FrameBuffer in scan mode via pure raw fields', async () => {
+    const rawRgb = Buffer.alloc(2 * 2 * 3, 0x5a);
+    const evals = [];
+    const ppTypedefDap = {
+        session: { id: 'gdb-pp-typedef-scan', type: 'cppdbg' },
+        async getScopes() {
+            return [{ name: 'Locals', presentationHint: 'locals', variablesReference: 1, expensive: false }];
+        },
+        async getVariables(ref) {
+            if (ref === 1) {
+                return [{ name: 'frame_alias', type: 'vision::core::FrameBuffer', namedVariables: 3, variablesReference: 10 }];
+            }
+            if (ref === 10) {
+                return [
+                    { name: 'rows', value: '2', variablesReference: 0 },
+                    { name: 'cols', value: '2', variablesReference: 0 },
+                    { name: 'type_str', value: '"depth=0,cn=3"', variablesReference: 0 }
+                ];
+            }
+            return [];
+        },
+        async evaluate(expr) {
+            evals.push(expr);
+            if (expr.includes('frame_alias.flags')) { return { result: String(0x42ff4010) }; }
+            if (expr.includes('frame_alias.step.buf[0]')) { return { result: '6' }; }
+            if (expr.includes('frame_alias.data')) { return { result: '0xF000', memoryReference: '0xF000' }; }
+            throw new Error(`unexpected eval in passive scan: ${expr}`);
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawRgb.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const scanCtx = makeContext(ppTypedefDap);
+    scanCtx.source = 'scan';
+    const items = await new CppVisualizationProvider().scan(scanCtx);
+    assertEqual(items.map(i => i.name).join(','), 'frame_alias',
+        'pretty-printed typedef FrameBuffer must be recovered in passive scan');
+    assertEqual(items[0].channels, 3);
+    assert(evals.every(e => !/\(\)/.test(e)), 'passive scan must only evaluate pure fields, never methods');
+});
+
