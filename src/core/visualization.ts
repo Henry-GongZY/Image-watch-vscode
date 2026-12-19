@@ -1,6 +1,22 @@
 export type VisualizationKind = 'image' | 'pointCloud' | 'watchStatus';
 export type VisualizationSource = 'file' | 'scan' | 'watch';
 export type ScalarType = 'uint8' | 'uint16' | 'int16' | 'int32' | 'float16' | 'float32' | 'float64' | 'unknown';
+export type NativeScalarFormat =
+    | 'uint8'
+    | 'int8'
+    | 'uint16'
+    | 'int16'
+    | 'int32'
+    | 'uint32'
+    | 'int64'
+    | 'uint64'
+    | 'float16'
+    | 'bfloat16'
+    | 'float32'
+    | 'float64'
+    | 'bool'
+    | 'float8_e4m3fn'
+    | 'float8_e4m3fnuz';
 export type WatchStatus = 'normal' | 'refreshing' | 'invalid' | 'error';
 
 export interface VisualizationOrigin {
@@ -47,6 +63,7 @@ export interface DapImageDataSource {
     byteOffset?: number;
     rowStride?: number;
     elementBytes?: number;
+    nativeFormat?: NativeScalarFormat;
     /** Optional debugger-side native buffer that is refreshed per region. */
     nativeBuffer?: NativeImageBuffer;
 }

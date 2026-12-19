@@ -4,6 +4,20 @@ const { PillowExtractor } = require('../out/providers/python/pillowExtractor');
 const { TorchTensorExtractor } = require('../out/providers/python/torchTensorExtractor');
 const { OpenCvMatExtractor } = require('../out/providers/cpp/openCvMatExtractor');
 const { CppVisualizationProvider } = require('../out/providers/cpp/cppProvider');
+const {
+    decodeOpenCvFlags,
+    detectOpenCvMajorVersionFromModules,
+    isExplicitOpenCvMatType,
+    isOpenCvMatType
+} = require('../out/providers/cpp/openCvFormat');
+const {
+    convertNativePixels,
+    decodeBFloat16,
+    decodeFloat16,
+    decodeFloat8E4M3FN,
+    decodeFloat8E4M3FNUZ,
+    shouldScaleFloatTo255
+} = require('../out/debug/nativeScalar');
 const { DapClient, DapRequestTimeoutError, DapTargetRunningError } = require('../out/debug/dapClient');
 const { DebugVariablesView } = require('../out/debug/debugVariablesView');
 const { readMemoryBytes } = require('../out/debug/memory');
@@ -1215,4 +1229,471 @@ addTest('uses OpenCV 5 typeCode for GpuMat operations and never returns thumbnai
     assert(thumb);
     assertEqual(thumb[0], 0x11, 'cached thumbnail must remain intact after ROI download');
     await extractor.disposeSession(dap.session.id);
+});
+
+addTest('detects OpenCV 4 and 5 major versions across Windows, Linux, and macOS module names', async () => {
+    assertEqual(detectOpenCvMajorVersionFromModules(['opencv_world4140d.dll']), 4);
+    assertEqual(detectOpenCvMajorVersionFromModules(['C:\\opencv\\bin\\opencv_core490.dll']), 4);
+    assertEqual(detectOpenCvMajorVersionFromModules(['libopencv_world4100.dll']), 4);
+    assertEqual(detectOpenCvMajorVersionFromModules(['/usr/lib/x86_64-linux-gnu/libopencv_core.so.4.10.0']), 4);
+    assertEqual(detectOpenCvMajorVersionFromModules(['libopencv_core.so.409']), 4);
+    assertEqual(detectOpenCvMajorVersionFromModules(['libopencv_core.409.dylib']), 4);
+
+    assertEqual(detectOpenCvMajorVersionFromModules(['opencv_world500d.dll']), 5);
+    assertEqual(detectOpenCvMajorVersionFromModules(['C:\\opencv5\\bin\\opencv_core500.dll']), 5);
+    assertEqual(detectOpenCvMajorVersionFromModules(['libopencv_core.so.5.0']), 5);
+    assertEqual(detectOpenCvMajorVersionFromModules(['/usr/local/lib/libopencv_core.so.500']), 5);
+    assertEqual(detectOpenCvMajorVersionFromModules(['libopencv_core.5.0.dylib']), 5);
+    assertEqual(detectOpenCvMajorVersionFromModules(['libopencv_core.500.dylib']), 5);
+
+    assertEqual(detectOpenCvMajorVersionFromModules(['libopencv_core.so', 'kernel32.dll']), undefined);
+});
+
+addTest('classifies OpenCV Mat types, typedefs, pointers, and excludes helper structs', async () => {
+    for (const valid of [
+        'cv::Mat', 'const cv::Mat &', 'cv::Mat *', 'const cv::Mat *const',
+        'cv::Mat_<float>', 'cv::Mat_<cv::Vec<unsigned char, 3>>',
+        'cv::Mat1b', 'cv::Mat3b', 'cv::Mat4b', 'cv::Mat1w', 'cv::Mat3f', 'cv::Mat1d',
+        'cv::cuda::GpuMat', 'const cv::cuda::GpuMat *'
+    ]) {
+        assert(isExplicitOpenCvMatType(valid), `expected ${valid} to be recognized`);
+        assert(isOpenCvMatType(valid), `expected ${valid} to pass isOpenCvMatType`);
+    }
+    for (const invalid of [
+        'cv::UMat', 'cv::SparseMat', 'cv::MatExpr', 'cv::MatSize', 'cv::MatStep',
+        'cv::MatAllocator', 'cv::MatConstIterator', 'cv::MatIterator', 'cv::Matx33f', 'std::string'
+    ]) {
+        assert(!isExplicitOpenCvMatType(invalid), `expected ${invalid} to be rejected`);
+        assert(!isOpenCvMatType(invalid), `expected ${invalid} to fail isOpenCvMatType`);
+    }
+    assert(isOpenCvMatType(undefined), 'missing type should still allow candidate probing');
+    assert(!isExplicitOpenCvMatType(undefined), 'missing type is not an explicit OpenCV Mat type');
+});
+
+addTest('decodes all OpenCV 4 and OpenCV 5 flags cleanly and guards the 8..14 collision range', async () => {
+    // OpenCV 4: depths 0..7 with cn=1,3,4 (shift 3)
+    const cv4Expected = [
+        [0, 'CV_8U', 1], [1, 'CV_8S', 1], [2, 'CV_16U', 2], [3, 'CV_16S', 2],
+        [4, 'CV_32S', 4], [5, 'CV_32F', 4], [6, 'CV_64F', 8], [7, 'CV_16F', 2]
+    ];
+    for (const [depth, name, bytes] of cv4Expected) {
+        for (const ch of [1, 3, 4]) {
+            const typeCode = ((ch - 1) << 3) | depth;
+            const decoded = decodeOpenCvFlags(0x42ff4000 | typeCode, { majorVersion: 4 });
+            assert(decoded, `CV4 ${name}C${ch} must decode`);
+            assertEqual(decoded.channels, ch);
+            assertEqual(decoded.depth, depth);
+            assertEqual(decoded.elementBytes, bytes);
+            assertEqual(decoded.descriptor.name, name);
+            assertEqual(decoded.typeCode, typeCode);
+        }
+    }
+
+    // OpenCV 5: all 15 depths 0..14 with cn=1,3,4 (shift 5)
+    const cv5Expected = [
+        ...cv4Expected,
+        [8, 'CV_16BF', 2], [9, 'CV_Bool', 1], [10, 'CV_64U', 8], [11, 'CV_64S', 8],
+        [12, 'CV_32U', 4], [13, 'CV_8F_E4M3FN', 1], [14, 'CV_8F_E4M3FNUZ', 1]
+    ];
+    for (const [depth, name, bytes] of cv5Expected) {
+        for (const ch of [1, 3, 4]) {
+            const typeCode = ((ch - 1) << 5) | depth;
+            const decoded = decodeOpenCvFlags(0x42ff4000 | typeCode, { hasDummyField: true });
+            assert(decoded, `CV5 ${name}C${ch} must decode`);
+            assertEqual(decoded.channels, ch);
+            assertEqual(decoded.depth, depth);
+            assertEqual(decoded.elementBytes, bytes);
+            assertEqual(decoded.descriptor.name, name);
+            assertEqual(decoded.typeCode, typeCode);
+        }
+    }
+
+    // Without OpenCV 5 evidence, typeBits 8..14 must NOT decode (protects CV4 2-channel Mats).
+    for (let typeBits = 8; typeBits <= 14; typeBits++) {
+        assertEqual(decodeOpenCvFlags(0x42ff4000 | typeBits), null, `ambiguous typeBits=${typeBits} must not decode blindly`);
+        assertEqual(decodeOpenCvFlags(0x42ff4000 | typeBits, { majorVersion: 4 }), null, `CV4 2-ch typeBits=${typeBits} must be rejected`);
+        assert(decodeOpenCvFlags(0x42ff4000 | typeBits, { majorVersion: 5 }), `CV5 1-ch typeBits=${typeBits} must decode with majorVersion=5`);
+        assert(decodeOpenCvFlags(0x42ff4000 | typeBits, { knownChannels: 1 }), `CV5 1-ch typeBits=${typeBits} must decode with knownChannels=1`);
+    }
+
+    // Reject 2-channel and 5-channel in both OpenCV 4 and OpenCV 5.
+    assertEqual(decodeOpenCvFlags(0x42ff4000 | ((2 - 1) << 5), { majorVersion: 5 }), null, 'CV5 CV_8UC2 rejected');
+    assertEqual(decodeOpenCvFlags(0x42ff4000 | ((5 - 1) << 3), { majorVersion: 4 }), null, 'CV4 CV_8UC5 rejected');
+    assertEqual(decodeOpenCvFlags(0x42ff4000 | ((5 - 1) << 5), { majorVersion: 5 }), null, 'CV5 CV_8UC5 rejected');
+});
+
+addTest('converts all 15 OpenCV 4 and 5 native scalar formats accurately', async () => {
+    // IEEE 754 float16 / bfloat16 / FP8 spot checks
+    assertEqual(decodeFloat16(0x3c00), 1);
+    assertEqual(decodeFloat16(0x3800), 0.5);
+    assertEqual(decodeFloat16(0x0000), 0);
+    assert(Number.isNaN(decodeFloat16(0x7e00)));
+
+    assertEqual(decodeBFloat16(0x3f80), 1);
+    assertEqual(decodeBFloat16(0x3f00), 0.5);
+    assert(Number.isNaN(decodeBFloat16(0x7fc0)));
+
+    assertEqual(decodeFloat8E4M3FN(0x38), 1); // exp=7 (bias 7), mantissa=0 => 1.0
+    assertEqual(decodeFloat8E4M3FN(0x30), 0.5); // exp=6 => 0.5
+    assert(Number.isNaN(decodeFloat8E4M3FN(0x7f)));
+
+    assertEqual(decodeFloat8E4M3FNUZ(0x40), 1); // exp=8 (bias 8), mantissa=0 => 1.0
+    assertEqual(decodeFloat8E4M3FNUZ(0x38), 0.5); // exp=7 => 0.5
+    assert(Number.isNaN(decodeFloat8E4M3FNUZ(0x80)));
+
+    // Zero-copy passthrough for uint8 and uint16
+    const u8 = new Uint8Array([10, 200]);
+    assertEqual(convertNativePixels(u8, 'uint8'), u8);
+    const u16 = new Uint8Array([0x00, 0x10, 0xff, 0xff]);
+    assertEqual(convertNativePixels(u16, 'uint16'), u16);
+
+    // Bool: 0 -> 0, any non-zero -> 255
+    const boolOut = convertNativePixels(new Uint8Array([0, 1, 42, 0]), 'bool');
+    assertEqual(Array.from(boolOut).join(','), '0,255,255,0');
+
+    // Signed & wide integers clamp to [0, 255]
+    const i8Out = convertNativePixels(new Uint8Array([0xf6, 0x00, 0x7f]), 'int8'); // -10, 0, 127
+    assertEqual(Array.from(i8Out).join(','), '0,0,127');
+
+    const i16Buf = Buffer.alloc(6);
+    i16Buf.writeInt16LE(-50, 0);
+    i16Buf.writeInt16LE(120, 2);
+    i16Buf.writeInt16LE(500, 4);
+    assertEqual(Array.from(convertNativePixels(new Uint8Array(i16Buf), 'int16')).join(','), '0,120,255');
+
+    const u32Buf = Buffer.alloc(12);
+    u32Buf.writeUInt32LE(0, 0);
+    u32Buf.writeUInt32LE(180, 4);
+    u32Buf.writeUInt32LE(99999, 8);
+    assertEqual(Array.from(convertNativePixels(new Uint8Array(u32Buf), 'uint32')).join(','), '0,180,255');
+
+    const i64Buf = Buffer.alloc(24);
+    i64Buf.writeBigInt64LE(-100n, 0);
+    i64Buf.writeBigInt64LE(64n, 8);
+    i64Buf.writeBigInt64LE(1000n, 16);
+    assertEqual(Array.from(convertNativePixels(new Uint8Array(i64Buf), 'int64')).join(','), '0,64,255');
+
+    const u64Buf = Buffer.alloc(16);
+    u64Buf.writeBigUInt64LE(77n, 0);
+    u64Buf.writeBigUInt64LE(5000n, 8);
+    assertEqual(Array.from(convertNativePixels(new Uint8Array(u64Buf), 'uint64')).join(','), '77,255');
+
+    // Float32 [0, 1] auto-scales *255; [0, 255] clamps; NaN -> 0
+    const unitF32 = Buffer.alloc(16);
+    unitF32.writeFloatLE(0.0, 0);
+    unitF32.writeFloatLE(0.5, 4);
+    unitF32.writeFloatLE(1.0, 8);
+    unitF32.writeFloatLE(Number.NaN, 12);
+    assertEqual(shouldScaleFloatTo255(new Uint8Array(unitF32), 'float32'), true);
+    assertEqual(Array.from(convertNativePixels(new Uint8Array(unitF32), 'float32', 'scale-255-uint8')).join(','), '0,128,255,0');
+
+    const hdrF32 = Buffer.alloc(12);
+    hdrF32.writeFloatLE(-5.0, 0);
+    hdrF32.writeFloatLE(42.4, 4);
+    hdrF32.writeFloatLE(300.0, 8);
+    assertEqual(shouldScaleFloatTo255(new Uint8Array(hdrF32), 'float32'), false);
+    assertEqual(Array.from(convertNativePixels(new Uint8Array(hdrF32), 'float32', 'clamp-uint8')).join(','), '0,42,255');
+
+    // Float64, Float16, BFloat16, FP8
+    const f64Buf = Buffer.alloc(16);
+    f64Buf.writeDoubleLE(0.25, 0);
+    f64Buf.writeDoubleLE(1.0, 8);
+    assertEqual(Array.from(convertNativePixels(new Uint8Array(f64Buf), 'float64', 'scale-255-uint8')).join(','), '64,255');
+
+    const bf16Buf = Buffer.alloc(4);
+    bf16Buf.writeUInt16LE(0x3f00, 0); // 0.5
+    bf16Buf.writeUInt16LE(0x3f80, 2); // 1.0
+    assertEqual(Array.from(convertNativePixels(new Uint8Array(bf16Buf), 'bfloat16', 'scale-255-uint8')).join(','), '128,255');
+
+    const fp8Out = convertNativePixels(new Uint8Array([0x00, 0x30, 0x38, 0x7f]), 'float8_e4m3fn', 'scale-255-uint8');
+    assertEqual(Array.from(fp8Out).join(','), '0,128,255,0');
+});
+
+addTest('extracts OpenCV 4 and OpenCV 5 CV_16U and CV_32F CPU Mats with accurate native pixel reads', async () => {
+    // OpenCV 4 CV_16UC3: typeCode = ((3-1) << 3) | 2 = 18 -> flags = 0x42ff4012
+    const raw16 = Buffer.alloc(2 * 2 * 3 * 2);
+    raw16.writeUInt16LE(1000, 0);
+    raw16.writeUInt16LE(30000, 2);
+    raw16.writeUInt16LE(65535, 4);
+    const dap16 = {
+        session: { id: 'cv4-16u-session', type: 'cppdbg' },
+        async getVariables() {
+            return [
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'flags', value: String(0x42ff4012), variablesReference: 0 },
+                { name: 'step', value: '12', variablesReference: 0 },
+                { name: 'data', value: '0x1000', variablesReference: 0, memoryReference: '0x1000' }
+            ];
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: raw16.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const ctx16 = makeContext(dap16);
+    ctx16.source = 'scan';
+    const item16 = await new OpenCvMatExtractor().extract(
+        { expression: 'depth16', type: 'cv::Mat', variablesReference: 10 },
+        ctx16
+    );
+    assert(item16, 'OpenCV 4 CV_16UC3 must be extracted');
+    assertEqual(item16.dtype, 'uint16');
+    assertEqual(item16.channels, 3);
+    assertEqual(item16.dataSource.nativeFormat, 'uint16');
+    assertEqual(item16.dataSource.elementBytes, 2);
+    assert(item16.typeInfo.includes('CV_16UC3'), `typeInfo should include CV_16UC3, got ${item16.typeInfo}`);
+    const read16 = await readDapImageRegion(dap16, item16.dataSource, { x: 0, y: 0, width: 2, height: 2 }, 3, 'uint16');
+    assert(read16);
+    assertEqual(Buffer.from(read16.buffer, read16.byteOffset, read16.byteLength).readUInt16LE(0), 1000);
+    assertEqual(Buffer.from(read16.buffer, read16.byteOffset, read16.byteLength).readUInt16LE(2), 30000);
+    assertEqual(Buffer.from(read16.buffer, read16.byteOffset, read16.byteLength).readUInt16LE(4), 65535);
+
+    // OpenCV 5 CV_32FC1 in [0, 1] range: typeCode = 5 -> flags = 0x42ff4005, with dummy=153
+    const rawF32 = Buffer.alloc(2 * 2 * 4);
+    rawF32.writeFloatLE(0.0, 0);
+    rawF32.writeFloatLE(0.5, 4);
+    rawF32.writeFloatLE(1.0, 8);
+    rawF32.writeFloatLE(0.25, 12);
+    const dapF32 = {
+        session: { id: 'cv5-f32-session', type: 'cppdbg' },
+        async getVariables() {
+            return [
+                { name: 'flags', value: String(0x42ff4005), variablesReference: 0 },
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'dummy', value: '153', variablesReference: 0 },
+                { name: 'step', value: '8', variablesReference: 0 },
+                { name: 'data', value: '0x2000', variablesReference: 0, memoryReference: '0x2000' }
+            ];
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawF32.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const ctxF32 = makeContext(dapF32);
+    ctxF32.source = 'scan';
+    const itemF32 = await new OpenCvMatExtractor().extract(
+        { expression: 'prob_map', type: 'cv::Mat', variablesReference: 11 },
+        ctxF32
+    );
+    assert(itemF32, 'OpenCV 5 CV_32FC1 must be extracted');
+    assertEqual(itemF32.dtype, 'uint8');
+    assertEqual(itemF32.dataSource.nativeFormat, 'float32');
+    assertEqual(itemF32.dataSource.conversion, 'scale-255-uint8');
+    const readF32 = await readDapImageRegion(dapF32, itemF32.dataSource, { x: 0, y: 0, width: 2, height: 2 }, 1, 'uint8');
+    assertEqual(Array.from(readF32).join(','), '0,128,255,64');
+});
+
+addTest('supports OpenCV 5 new depths via dummy field and rejects OpenCV 4 2-channel Mats cleanly', async () => {
+    // OpenCV 5 CV_BoolC1 (depth=9, typeCode=9) with dummy=153 in passive scan (zero evaluate calls)
+    let evalCount = 0;
+    const rawBool = Buffer.from([0, 1, 1, 0]);
+    const cv5BoolDap = {
+        session: { id: 'cv5-bool-scan', type: 'cppdbg' },
+        async evaluate() { evalCount++; throw new Error('scan must stay passive'); },
+        async getVariables() {
+            return [
+                { name: 'flags', value: String(0x42ff4009), variablesReference: 0 },
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'dummy', value: '153', variablesReference: 0 },
+                { name: 'step', value: '2', variablesReference: 0 },
+                { name: 'data', value: '0x3000', variablesReference: 0, memoryReference: '0x3000' }
+            ];
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawBool.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const ctxBool = makeContext(cv5BoolDap);
+    ctxBool.source = 'scan';
+    const boolItem = await new OpenCvMatExtractor().extract(
+        { expression: 'mask_bool', type: 'cv::Mat', variablesReference: 20 },
+        ctxBool
+    );
+    assert(boolItem, 'OpenCV 5 CV_BoolC1 must extract in passive scan');
+    assertEqual(evalCount, 0, 'passive scan must not evaluate C++ expressions');
+    assertEqual(boolItem.dataSource.nativeFormat, 'bool');
+    assert(boolItem.typeInfo.includes('CV_BoolC1'));
+    const maskPixels = await readDapImageRegion(cv5BoolDap, boolItem.dataSource, { x: 0, y: 0, width: 2, height: 2 }, 1, 'uint8');
+    assertEqual(Array.from(maskPixels).join(','), '0,255,255,0');
+
+    // OpenCV 4 CV_32FC2 (optical flow: ((2-1)<<3)|5 = 13 -> flags=0x42ff400d) must be REJECTED,
+    // never misdecoded as OpenCV 5 CV_8F_E4M3FN!
+    const cv4FlowDap = {
+        session: { id: 'cv4-flow-scan', type: 'cppdbg' },
+        async getLoadedModules() { return ['libopencv_core.so.409']; },
+        async getVariables() {
+            return [
+                { name: 'flags', value: String(0x42ff400d), variablesReference: 0 },
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'step', value: '16', variablesReference: 0 },
+                { name: 'data', value: '0x3100', variablesReference: 0, memoryReference: '0x3100' }
+            ];
+        },
+        async readMemory(_ref, count) {
+            return { data: Buffer.alloc(count, 0x38).toString('base64') };
+        }
+    };
+    const ctxFlow = makeContext(cv4FlowDap);
+    ctxFlow.source = 'scan';
+    const flowItem = await new OpenCvMatExtractor().extract(
+        { expression: 'optical_flow', type: 'cv::Mat', variablesReference: 21 },
+        ctxFlow
+    );
+    assertEqual(flowItem, null, 'OpenCV 4 CV_32FC2 must be rejected, never misdecoded as CV_8F_E4M3FN');
+
+    // OpenCV 5 CV_BoolC1 without dummy field in watch mode disambiguates via loaded modules or .channels() === 1
+    const cv5WatchDap = {
+        session: { id: 'cv5-bool-watch', type: 'cppdbg' },
+        async getLoadedModules() { return ['libopencv_core.so.500']; },
+        async getVariables() {
+            return [
+                { name: 'flags', value: String(0x42ff4009), variablesReference: 0 },
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'step', value: '2', variablesReference: 0 },
+                { name: 'data', value: '0x3200', variablesReference: 0, memoryReference: '0x3200' }
+            ];
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawBool.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const cv5BoolFromModule = await new OpenCvMatExtractor().extract(
+        { expression: 'mask_cv5', type: 'cv::Mat', variablesReference: 22 },
+        makeContext(cv5WatchDap)
+    );
+    assert(cv5BoolFromModule, 'OpenCV 5 CV_BoolC1 must resolve via loaded OpenCV 5 module');
+    assertEqual(cv5BoolFromModule.dataSource.nativeFormat, 'bool');
+});
+
+addTest('unwraps cv::Mat_<T> base class, dereferences cv::Mat* pointers, and supports OpenCV 5 watch .type() fallback', async () => {
+    const expandedRefs = [];
+    const evalExprs = [];
+    const rawRgb = Buffer.from([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+    const matPtrDap = {
+        session: { id: 'cv-mat-subclass-ptr', type: 'cppdbg' },
+        async getVariables(ref) {
+            expandedRefs.push(ref);
+            if (ref === 100) {
+                return [{ name: '*ptr', type: 'cv::Mat_<cv::Vec<unsigned char, 3>>', value: '{...}', variablesReference: 101 }];
+            }
+            if (ref === 101) {
+                return [{ name: 'cv::Mat', type: 'cv::Mat', value: '{...}', variablesReference: 102 }];
+            }
+            if (ref === 102) {
+                return [
+                    { name: 'flags', value: String(0x42ff4040), variablesReference: 0 }, // OpenCV 5 CV_8UC3 (64)
+                    { name: 'rows', value: '2', variablesReference: 0 },
+                    { name: 'cols', value: '2', variablesReference: 0 },
+                    { name: 'dummy', value: '153', variablesReference: 0 },
+                    { name: 'step', value: '6', variablesReference: 0 },
+                    { name: 'data', value: '0x4000', variablesReference: 999, memoryReference: '0x4000' }
+                ];
+            }
+            throw new Error(`unexpected variablesReference expansion: ${ref}`);
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawRgb.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const ctxPtr = makeContext(matPtrDap);
+    ctxPtr.source = 'scan';
+    const ptrItem = await new OpenCvMatExtractor().extract(
+        { expression: 'matPtr', type: 'const cv::Mat_<cv::Vec<unsigned char, 3>> *', variablesReference: 100 },
+        ctxPtr
+    );
+    assert(ptrItem, 'pointer to cv::Mat_<T> must unwrap and extract');
+    assert(!expandedRefs.includes(999), 'must never expand raw data pointer');
+    assertEqual(ptrItem.name, 'matPtr', 'item name must stay original expression');
+    assertEqual(ptrItem.dataSource.expression, '(*(matPtr))', 'C++ access expression must dereference pointer');
+    assertEqual(ptrItem.channels, 3);
+    assertEqual(ptrItem.dataSource.nativeBuffer.matTypeCode, 64);
+
+    // Watch expression without flags child uses .type() fallback to decode OpenCV 5 CV_16UC3 (66)
+    const raw16Rgb = Buffer.alloc(2 * 2 * 3 * 2, 0x22);
+    const watchTypeDap = {
+        session: { id: 'cv5-watch-type-fallback', type: 'cppdbg' },
+        async evaluate(expression) {
+            evalExprs.push(expression);
+            if (expression.includes('(*(imgPtr)).rows')) { return { result: '2' }; }
+            if (expression.includes('(*(imgPtr)).cols')) { return { result: '2' }; }
+            if (expression.includes('(*(imgPtr)).type()')) { return { result: '66' }; } // CV5 CV_16UC3
+            if (expression.includes('(*(imgPtr)).step[0]')) { return { result: '12' }; }
+            if (expression.includes('(*(imgPtr)).data')) { return { result: '0x5000', memoryReference: '0x5000' }; }
+            throw new Error(`unexpected evaluate: ${expression}`);
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: raw16Rgb.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const watchItem = await new OpenCvMatExtractor().extract(
+        { expression: 'imgPtr', type: 'cv::Mat *' },
+        makeContext(watchTypeDap)
+    );
+    assert(watchItem, 'pointer watch without flags must decode OpenCV 5 CV_16UC3 via .type()');
+    assertEqual(watchItem.dtype, 'uint16');
+    assertEqual(watchItem.channels, 3);
+    assertEqual(watchItem.dataSource.nativeBuffer.matTypeCode, 66);
+    assert(evalExprs.some(expr => expr.includes('(*(imgPtr)).type()')), 'pointer watch must dereference before .type()');
+});
+
+addTest('sizes OpenCV 5 16-bit GpuMat staging buffer within 4 MiB and matches Linux libopencv_core.so.500', async () => {
+    const evaluateCalls = [];
+    const width = 4000;
+    const height = 4000;
+    // CV_16UC3: 6 bytes/pixel -> maxStagingDim = floor(sqrt(4194304 / 6)) = 836, rowStride = 836 * 6 = 5016
+    // step = ceil(4000 / 836) = 5 -> thumbnail = 800x800
+    const dap = {
+        session: { id: 'cv5-16u-gpumat', type: 'cppdbg' },
+        async getLoadedModules() { return ['/usr/lib/libopencv_core.so.500']; },
+        async getVariables() {
+            return [
+                { name: 'rows', value: String(height), variablesReference: 0 },
+                { name: 'cols', value: String(width), variablesReference: 0 },
+                // OpenCV 5 CV_16UC3: typeCode = ((3-1)<<5) | 2 = 66 -> 0x42ff4042
+                { name: 'flags', value: String(0x42ff4042), variablesReference: 0 },
+                { name: 'step', value: String(width * 6), variablesReference: 0 },
+                { name: 'data', value: '0xCAFE', variablesReference: 0, memoryReference: 'gpu-16u' }
+            ];
+        },
+        async evaluate(expression) {
+            evaluateCalls.push(expression);
+            if (expression.includes('{,,libopencv_core.so.500}cv::fastMalloc')) { return { result: '0x9000' }; }
+            if (expression.includes('cv::fastMalloc')) { return { result: '0x0' }; }
+            if (expression.includes('cv::cuda::resize')) { return { result: 'true' }; }
+            if (expression.includes('cv::fastFree')) { return { result: 'true' }; }
+            throw new Error(`unexpected evaluate: ${expression}`);
+        },
+        async readMemory(_ref, count) {
+            return { data: Buffer.alloc(count, 0x44).toString('base64') };
+        }
+    };
+
+    const extractor = new OpenCvMatExtractor();
+    const ctx = makeContext(dap);
+    ctx.source = 'scan';
+    const item = await extractor.extract(
+        { expression: 'gpu16', type: 'cv::cuda::GpuMat', variablesReference: 300 },
+        ctx
+    );
+    assert(item, 'OpenCV 5 16-bit GpuMat must extract');
+    assertEqual(item.dtype, 'uint16');
+    assertEqual(item.dataSource.nativeBuffer.matTypeCode, 66);
+    assertEqual(item.dataSource.nativeBuffer.thumbnailWidth, 800);
+    assertEqual(item.dataSource.nativeBuffer.thumbnailHeight, 800);
+    assertEqual(item.dataSource.nativeBuffer.rowStride, 5016);
+    assert(item.dataSource.nativeBuffer.thumbnailHeight * item.dataSource.nativeBuffer.rowStride <= 4 * 1024 * 1024,
+        '16-bit GPU staging buffer must stay within 4 MiB');
+    assert(evaluateCalls.some(expr => expr.includes('{,,libopencv_core.so.500}cv::fastMalloc(4194304)')),
+        'Linux libopencv_core.so.500 module basename must be tried for fastMalloc');
+    assert(evaluateCalls.some(expr => expr.includes('cv::Mat(800, 800, 66, (void*)0x9000, (size_t)5016)')),
+        '16-bit OpenCV 5 GPU resize must pass typeCode 66 and 5016-byte rowStride');
+
+    pauseDebugSession(dap.session.id);
+    await extractor.disposeSession(dap.session.id);
+    assert(evaluateCalls.some(expr => expr.includes('{,,libopencv_core.so.500}cv::fastFree((void*)0x9000)')),
+        'cleanup must free via matched Linux OpenCV 5 module');
 });

@@ -1,21 +1,35 @@
 import { createHash } from 'crypto';
-import { DapImageDataSource, ImageVisualization } from '../../core/visualization';
+import { DapImageDataSource, ImageVisualization, NativeScalarFormat } from '../../core/visualization';
 import { isValidImageSize } from '../../core/imageLayout';
-import { fingerprintDapImage } from '../../debug/imageFingerprint';
 import { DapClient, DapTargetRunningError } from '../../debug/dapClient';
 import { deferNativeCleanup } from '../../debug/nativeResourceCleanup';
 import { isDebugSessionStopped } from '../../debug/sessionState';
-import { ImageRegion, readDapImageRegion } from '../../debug/imageRegion';
+import { ImageRegion, readDapImageRegion, readRawNativeMemoryRegion } from '../../debug/imageRegion';
+import { convertNativePixels, isFloatNativeFormat, shouldScaleFloatTo255 } from '../../debug/nativeScalar';
 import { DapVariable } from '../../debug/types';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
 import { imageWatchLog, imageWatchWarn } from '../../debug/logger';
+import {
+    decodeOpenCvFlags,
+    detectOpenCvMajorVersionFromModules,
+    formatOpenCvTypeLabel,
+    getOpenCvDepthDescriptor,
+    isAmbiguousOpenCvFlags,
+    isExplicitOpenCvMatType,
+    isOpenCvMatType,
+    isSupportedOpenCvChannels,
+    OpenCvDepthDescriptor,
+    OpenCvMajorVersion
+} from './openCvFormat';
 
 const CUDA_EVALUATE_ERRORS = /(Operator|Cannot evaluate|No type information|no symbol|undefined|error C|no instance|argument list|cannot be invoked|invalid|ambiguous|not found)/i;
 const GPU_BUFFER_WIDTH = 1024;
 const GPU_BUFFER_HEIGHT = 1024;
 const GPU_BUFFER_CHANNELS = 4;
 const GPU_BUFFER_BYTES = GPU_BUFFER_WIDTH * GPU_BUFFER_HEIGHT * GPU_BUFFER_CHANNELS;
+const MAX_SAMPLE_COLUMNS = 16;
+const MAX_SAMPLE_ROWS = 8;
 
 interface MatMetadata {
     width: number;
@@ -24,14 +38,9 @@ interface MatMetadata {
     elementBytes: number;
     rowStride: number;
     depth: number;
-    channelShift: number;
-}
-
-interface MatFlagsMetadata {
-    channels: number;
-    depth: number;
-    elementBytes: number;
-    channelShift: number;
+    channelShift: 3 | 5;
+    typeCode: number;
+    descriptor: OpenCvDepthDescriptor;
 }
 
 interface NativeMatStaging {
@@ -45,7 +54,12 @@ interface NativeMatStaging {
     width: number;
     height: number;
     channels: number;
+    depth: number;
+    elementBytes: number;
+    nativeFormat: NativeScalarFormat;
+    conversion?: DapImageDataSource['conversion'];
     typeCode: number;
+    maxDim: number;
     rowStride: number;
     thumbnailWidth: number;
     thumbnailHeight: number;
@@ -60,11 +74,14 @@ export class OpenCvMatExtractor implements ContainerExtractor {
     public readonly id = 'opencv-mat';
     private readonly gpuStaging = new Map<string, NativeMatStaging>();
     private readonly cpuStaging = new Map<string, NativeMatStaging>();
-    private readonly gpuModuleCache = new Map<string, { allocModule?: string; loadedModules?: string[] }>();
+    private readonly gpuModuleCache = new Map<string, {
+        allocModule?: string;
+        loadedModules?: string[];
+        majorVersion?: OpenCvMajorVersion;
+    }>();
 
     public canExtract(target: ExtractionTarget): boolean {
-        if (!target.type) { return true; }
-        return /GpuMat|cv::.*Mat/i.test(target.type);
+        return isOpenCvMatType(target.type);
     }
 
     public async extract(target: ExtractionTarget, context: ExtractionContext): Promise<ImageVisualization | null> {
@@ -73,19 +90,19 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         this.trace(gpu, `extract start expression=${target.expression} type=${target.type ?? '<unknown>'} ` +
             `source=${context.source} frameId=${context.frameId} variablesReference=${target.variablesReference ?? 0}`);
         try {
-            const children = target.variablesReference
-                ? await context.dap.getVariables(target.variablesReference)
-                : [];
+            const children = await this.loadMatChildren(target, context);
             this.trace(gpu, `children loaded count=${children.length}`);
-            const metadata = await this.readMetadata(target.expression, children, context);
-            if (!metadata || metadata.elementBytes !== 1 || !isValidImageSize(metadata)) {
+            const accessExpression = this.valueExpression(target.expression, target.type);
+            const metadata = await this.readMetadata(accessExpression, children, context);
+            if (!metadata || !isSupportedOpenCvChannels(metadata.channels) || !isValidImageSize(metadata)) {
                 this.trace(gpu, 'extract skipped: invalid or unsupported metadata', metadata);
                 return null;
             }
 
-            const byteCount = metadata.width * metadata.height * metadata.channels;
+            const byteCount = metadata.width * metadata.height * metadata.channels * metadata.elementBytes;
             this.trace(gpu, `metadata width=${metadata.width} height=${metadata.height} channels=${metadata.channels} ` +
-                `depth=${metadata.depth} elementBytes=${metadata.elementBytes} rowStride=${metadata.rowStride} byteCount=${byteCount}`);
+                `depth=${metadata.depth} (${metadata.descriptor.name}) elementBytes=${metadata.elementBytes} ` +
+                `rowStride=${metadata.rowStride} byteCount=${byteCount}`);
             if (!Number.isSafeInteger(byteCount) || byteCount <= 0) {
                 this.trace(gpu, `extract skipped: byteCount outside safe range (${byteCount})`);
                 return null;
@@ -93,13 +110,17 @@ export class OpenCvMatExtractor implements ContainerExtractor {
 
             const isGpu = this.isGpuMat(target.type);
             const dataChild = this.findDataChild(children);
+            const displayDtype = metadata.descriptor.displayDtype;
+            const nativeFormat = metadata.descriptor.scalarFormat;
+            const needsDisplayConversion = nativeFormat !== 'uint8' && nativeFormat !== 'uint16';
+            const channelOrder = metadata.channels === 1 ? 'gray' : (metadata.channels === 4 ? 'bgra' : 'bgr');
             let memoryReference: string | undefined;
             let rowStride = metadata.rowStride;
             let staging: NativeMatStaging | null = null;
             let nativeBuffer: NonNullable<DapImageDataSource['nativeBuffer']> | undefined;
-            const matTypeCode = ((metadata.channels - 1) << metadata.channelShift) | metadata.depth;
+            const matTypeCode = metadata.typeCode;
             if (isGpu) {
-                staging = await this.ensureGpuStaging(target.expression, metadata, context);
+                staging = await this.ensureGpuStaging(target.expression, accessExpression, metadata, context);
                 if (!staging) {
                     this.trace(true, 'extract skipped: GPU staging unavailable');
                     return null;
@@ -122,28 +143,30 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 memoryReference = dataChild?.memoryReference ?? target.variable?.memoryReference;
                 if (!memoryReference) { memoryReference = this.pointerResult(dataChild?.value); }
                 if (!memoryReference && context.source !== 'scan') {
-                    const pointer = await context.dap.evaluate(`${target.expression}.data`, context.frameId, 'watch');
+                    const pointer = await context.dap.evaluate(`${accessExpression}.data`, context.frameId, 'watch');
                     memoryReference = pointer.memoryReference ?? this.pointerResult(pointer.result);
                 }
                 // Keep CPU Mat extraction lazy. The marker lets the first
                 // sampled viewport request promote itself to a native,
                 // bounded thumbnail without doing that work for variables
                 // that the user never opens.
-                nativeBuffer = {
-                    kind: 'opencv-cpu',
-                    stagingKey: `${context.dap.session.id}:${target.expression}`,
-                    matTypeCode
-                };
-                const previousCpuStaging = this.cpuStaging.get(nativeBuffer.stagingKey);
-                if (previousCpuStaging) {
-                    // A watch refresh can happen without a new debug session.
-                    // Retain the allocation, but force the next overview to
-                    // refresh its contents for the new stopped frame/value.
-                    previousCpuStaging.thumbnailWidth = 0;
-                    previousCpuStaging.thumbnailHeight = 0;
-                    previousCpuStaging.thumbnailStepX = 0;
-                    previousCpuStaging.thumbnailStepY = 0;
-                    previousCpuStaging.thumbnailBytes = undefined;
+                if (metadata.descriptor.supportsCpuResize) {
+                    nativeBuffer = {
+                        kind: 'opencv-cpu',
+                        stagingKey: `${context.dap.session.id}:${target.expression}`,
+                        matTypeCode
+                    };
+                    const previousCpuStaging = this.cpuStaging.get(nativeBuffer.stagingKey);
+                    if (previousCpuStaging) {
+                        // A watch refresh can happen without a new debug session.
+                        // Retain the allocation, but force the next overview to
+                        // refresh its contents for the new stopped frame/value.
+                        previousCpuStaging.thumbnailWidth = 0;
+                        previousCpuStaging.thumbnailHeight = 0;
+                        previousCpuStaging.thumbnailStepX = 0;
+                        previousCpuStaging.thumbnailStepY = 0;
+                        previousCpuStaging.thumbnailBytes = undefined;
+                    }
                 }
             }
             if (!memoryReference || /^0x0+$/i.test(memoryReference)) {
@@ -153,19 +176,23 @@ export class OpenCvMatExtractor implements ContainerExtractor {
 
             const dataSource: DapImageDataSource = {
                 kind: 'dap',
-                expression: target.expression,
+                expression: accessExpression,
                 frameId: context.frameId,
                 byteLength: byteCount,
+                conversion: needsDisplayConversion && !isFloatNativeFormat(nativeFormat) ? 'clamp-uint8' : undefined,
                 memoryReference,
                 rowStride,
                 elementBytes: metadata.elementBytes,
+                nativeFormat,
                 nativeBuffer
             };
             let contentFingerprint: string | null = null;
+            const maxDim = this.maxStagingDim(metadata.channels, metadata.elementBytes);
             if (isGpu) {
                 contentFingerprint = await this.fingerprintNativeThumbnail(
-                    context.dap, staging!, metadata, target.expression);
-            } else if (Math.max(metadata.width, metadata.height) > GPU_BUFFER_WIDTH) {
+                    context.dap, staging!, metadata, dataSource, target.expression);
+            } else if (metadata.descriptor.supportsCpuResize &&
+                nativeBuffer && Math.max(metadata.width, metadata.height) > maxDim) {
                 // For very large CPU Mats, the thumbnail is needed by the UI
                 // immediately after extraction anyway. Generate it once here
                 // so fingerprinting and the first overview share the same
@@ -176,24 +203,18 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                     width: metadata.width,
                     height: metadata.height,
                     channels: metadata.channels,
-                    dtype: 'uint8' as const,
+                    dtype: displayDtype,
                     dataSource
                 } as Pick<ImageVisualization, 'name' | 'width' | 'height' | 'channels' | 'dtype' | 'dataSource'>;
-                staging = await this.ensureCpuStaging(cpuImage, nativeBuffer!, context.dap);
+                staging = await this.ensureCpuStaging(cpuImage, nativeBuffer, context.dap);
                 if (staging) {
                     contentFingerprint = await this.fingerprintNativeThumbnail(
-                        context.dap, staging, metadata, target.expression);
+                        context.dap, staging, metadata, dataSource, target.expression);
                 }
             }
             if (!contentFingerprint) {
-                contentFingerprint = await fingerprintDapImage(context.dap, {
-                    width: metadata.width,
-                    height: metadata.height,
-                    channels: metadata.channels,
-                    dtype: 'uint8',
-                    channelOrder: metadata.channels === 1 ? 'gray' : (metadata.channels === 4 ? 'bgra' : 'bgr'),
-                    dataSource
-                });
+                contentFingerprint = await this.fingerprintDirectNative(
+                    context.dap, metadata, dataSource, channelOrder);
             }
             this.trace(gpu, `fingerprint ${contentFingerprint ? 'ok' : 'failed'} (${Date.now() - started} ms)`);
             if (!contentFingerprint) { return null; }
@@ -205,14 +226,14 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 width: metadata.width,
                 height: metadata.height,
                 channels: metadata.channels,
-                dtype: 'uint8',
-                channelOrder: metadata.channels === 1 ? 'gray' : (metadata.channels === 4 ? 'bgra' : 'bgr'),
+                dtype: displayDtype,
+                channelOrder,
                 encoding: 'dap',
                 dataSource,
                 contentFingerprint,
                 isFile: false,
                 source: context.source,
-                typeInfo: target.type,
+                typeInfo: formatOpenCvTypeLabel(target.type, metadata.descriptor, metadata.channels),
                 origin: {
                     providerId: 'cpp',
                     extractorId: isGpu ? 'opencv-gpumat' : this.id,
@@ -302,7 +323,8 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 return await this.readSharedBuffer(staging, dap, region.width, region.height, image.channels, image.dtype, true);
             }
 
-            if (stepX !== 1 || stepY !== 1 || region.width > GPU_BUFFER_WIDTH || region.height > GPU_BUFFER_HEIGHT) {
+            const roiBytes = region.width * region.height * image.channels * staging.elementBytes;
+            if (stepX !== 1 || stepY !== 1 || roiBytes > staging.capacityBytes) {
                 return await this.readResampledThumbnail(staging, dap, image, region);
             }
 
@@ -310,6 +332,11 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 return await readDapImageRegion(dap, image.dataSource, region, image.channels, image.dtype);
             }
 
+            const tightRowBytes = region.width * image.channels * staging.elementBytes;
+            const roiRowStride = tightRowBytes <= staging.rowStride &&
+                region.height * staging.rowStride <= staging.capacityBytes
+                ? staging.rowStride
+                : tightRowBytes;
             const typeCode = staging.typeCode;
             const copied = await this.downloadGpuRegion(
                 image.dataSource!.expression,
@@ -319,12 +346,18 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 region.width,
                 region.height,
                 typeCode,
-                staging.rowStride,
+                roiRowStride,
                 context
             );
             if (!copied) { return null; }
-            return await this.readSharedBuffer(staging, dap, region.width, region.height, image.channels, image.dtype, false);
+            return await this.readSharedBuffer(
+                staging, dap, region.width, region.height, image.channels, image.dtype, false, roiRowStride);
         });
+    }
+
+    private maxStagingDim(channels: number, elementBytes: number): number {
+        const pixelBytes = Math.max(1, channels * elementBytes);
+        return Math.max(1, Math.min(GPU_BUFFER_WIDTH, Math.floor(Math.sqrt(GPU_BUFFER_BYTES / pixelBytes))));
     }
 
     private async readResampledThumbnail(
@@ -361,7 +394,8 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         height: number,
         channels: number,
         dtype: ImageVisualization['dtype'],
-        useThumbnailCache = false
+        useThumbnailCache = false,
+        rowStrideOverride?: number
     ): Promise<Uint8Array | null> {
         if (useThumbnailCache && width === staging.thumbnailWidth && height === staging.thumbnailHeight && staging.thumbnailBytes) {
             return staging.thumbnailBytes;
@@ -370,10 +404,12 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             kind: 'dap',
             expression: 'native shared image buffer',
             frameId: staging.frameId,
-            byteLength: width * height * channels,
+            byteLength: width * height * channels * staging.elementBytes,
             memoryReference: staging.memoryReference,
-            rowStride: staging.rowStride,
-            elementBytes: dtype === 'uint16' ? 2 : 1
+            rowStride: rowStrideOverride ?? staging.rowStride,
+            elementBytes: staging.elementBytes,
+            nativeFormat: staging.nativeFormat,
+            conversion: staging.conversion
         };
         const bytes = await readDapImageRegion(dap, source, { x: 0, y: 0, width, height }, channels, dtype);
         if (useThumbnailCache && bytes && width === staging.thumbnailWidth && height === staging.thumbnailHeight) {
@@ -392,9 +428,13 @@ export class OpenCvMatExtractor implements ContainerExtractor {
     ): Promise<NativeMatStaging | null> {
         const key = source.stagingKey;
         let staging = this.cpuStaging.get(key);
-        const rowStride = GPU_BUFFER_WIDTH * image.channels * (image.dataSource?.elementBytes ?? 1);
+        const elementBytes = image.dataSource?.elementBytes ?? (image.dtype === 'uint16' ? 2 : 1);
+        const nativeFormat: NativeScalarFormat = image.dataSource?.nativeFormat ?? (image.dtype === 'uint16' ? 'uint16' : 'uint8');
+        const maxDim = this.maxStagingDim(image.channels, elementBytes);
+        const rowStride = maxDim * image.channels * elementBytes;
         const typeCode = source.matTypeCode ?? ((image.channels - 1) << 3);
-        if (staging && staging.bufferChannels !== image.channels) {
+        const depth = decodeOpenCvFlags(typeCode, { knownChannels: image.channels })?.depth ?? (typeCode & 0x07);
+        if (staging && (staging.bufferChannels !== image.channels || staging.elementBytes !== elementBytes)) {
             this.cpuStaging.delete(key);
             await this.releaseGpuStaging(staging);
             staging = undefined;
@@ -414,7 +454,12 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 width: image.width,
                 height: image.height,
                 channels: image.channels,
+                depth,
+                elementBytes,
+                nativeFormat,
+                conversion: image.dataSource?.conversion,
                 typeCode,
+                maxDim,
                 rowStride,
                 thumbnailWidth: 0,
                 thumbnailHeight: 0,
@@ -457,7 +502,12 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 staging!.width = image.width;
                 staging!.height = image.height;
                 staging!.channels = image.channels;
+                staging!.depth = depth;
+                staging!.elementBytes = elementBytes;
+                staging!.nativeFormat = nativeFormat;
+                staging!.conversion = image.dataSource?.conversion;
                 staging!.typeCode = typeCode;
+                staging!.maxDim = maxDim;
                 staging!.rowStride = rowStride;
                 return await this.refreshCpuThumbnail(
                     staging!, image.dataSource!.expression, image, { ...context, frameId: requestedFrameId });
@@ -485,10 +535,10 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         image: Pick<ImageVisualization, 'width' | 'height' | 'channels'>,
         context: ExtractionContext
     ): Promise<boolean> {
-        const step = Math.max(1, Math.ceil(Math.max(image.width, image.height) / GPU_BUFFER_WIDTH));
+        const step = Math.max(1, Math.ceil(Math.max(image.width, image.height) / staging.maxDim));
         const width = Math.ceil(image.width / step);
         const height = Math.ceil(image.height / step);
-        if (width > GPU_BUFFER_WIDTH || height > GPU_BUFFER_HEIGHT) { return false; }
+        if (width > staging.maxDim || height > staging.maxDim) { return false; }
         const typeCode = staging.typeCode;
         const output = `cv::Mat(${height}, ${width}, ${typeCode}, (void*)${staging.pointer}, (size_t)${staging.rowStride})`;
         const resizeExpression = `([&]() -> bool { cv::resize((${expression}), ${output}, ` +
@@ -569,16 +619,70 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         dap: DapClient,
         staging: NativeMatStaging,
         metadata: MatMetadata,
+        dataSource: DapImageDataSource,
         expression: string
     ): Promise<string | null> {
-        const thumbnail = await this.readSharedBuffer(
-            staging, dap, staging.thumbnailWidth, staging.thumbnailHeight, metadata.channels, 'uint8', true);
-        if (!thumbnail) { return null; }
+        const rawSource: DapImageDataSource = {
+            kind: 'dap',
+            expression: 'native shared image buffer',
+            frameId: staging.frameId,
+            byteLength: staging.thumbnailWidth * staging.thumbnailHeight * metadata.channels * metadata.elementBytes,
+            memoryReference: staging.memoryReference,
+            rowStride: staging.rowStride,
+            elementBytes: metadata.elementBytes,
+            nativeFormat: metadata.descriptor.scalarFormat
+        };
+        const rawThumbnail = await readRawNativeMemoryRegion(
+            dap,
+            rawSource,
+            { x: 0, y: 0, width: staging.thumbnailWidth, height: staging.thumbnailHeight },
+            metadata.channels,
+            metadata.descriptor.displayDtype
+        );
+        if (!rawThumbnail) { return null; }
+        const format = metadata.descriptor.scalarFormat;
+        if (isFloatNativeFormat(format)) {
+            const conversion = shouldScaleFloatTo255(rawThumbnail, format) ? 'scale-255-uint8' : 'clamp-uint8';
+            dataSource.conversion = conversion;
+            staging.conversion = conversion;
+        }
+        const displayThumbnail = convertNativePixels(rawThumbnail, format, dataSource.conversion);
+        staging.thumbnailBytes = displayThumbnail;
+
         const hash = createHash('sha256');
-        hash.update(`${metadata.width}x${metadata.height}:${metadata.channels}:uint8:` +
+        hash.update(`${metadata.width}x${metadata.height}:${metadata.channels}:${metadata.descriptor.displayDtype}:` +
             `${metadata.channels === 1 ? 'gray' : (metadata.channels === 4 ? 'bgra' : 'bgr')}:`);
-        hash.update(thumbnail);
+        hash.update(displayThumbnail);
         this.trace(true, `fingerprinted native thumbnail for ${expression}`);
+        return hash.digest('hex').slice(0, 24);
+    }
+
+    private async fingerprintDirectNative(
+        dap: DapClient,
+        metadata: MatMetadata,
+        dataSource: DapImageDataSource,
+        channelOrder: 'gray' | 'bgr' | 'bgra'
+    ): Promise<string | null> {
+        const stepX = Math.max(1, Math.ceil(metadata.width / MAX_SAMPLE_COLUMNS));
+        const stepY = Math.max(1, Math.ceil(metadata.height / MAX_SAMPLE_ROWS));
+        const width = Math.ceil(metadata.width / stepX);
+        const height = Math.ceil(metadata.height / stepY);
+        const rawSample = await readRawNativeMemoryRegion(
+            dap,
+            dataSource,
+            { x: 0, y: 0, width, height, stepX, stepY },
+            metadata.channels,
+            metadata.descriptor.displayDtype
+        );
+        if (!rawSample) { return null; }
+        const format = metadata.descriptor.scalarFormat;
+        if (isFloatNativeFormat(format)) {
+            dataSource.conversion = shouldScaleFloatTo255(rawSample, format) ? 'scale-255-uint8' : 'clamp-uint8';
+        }
+        const displaySample = convertNativePixels(rawSample, format, dataSource.conversion);
+        const hash = createHash('sha256');
+        hash.update(`${metadata.width}x${metadata.height}:${metadata.channels}:${metadata.descriptor.displayDtype}:${channelOrder}:`);
+        hash.update(displaySample);
         return hash.digest('hex').slice(0, 24);
     }
 
@@ -595,18 +699,21 @@ export class OpenCvMatExtractor implements ContainerExtractor {
     }
 
     private async ensureGpuStaging(
-        expression: string,
+        stagingName: string,
+        accessExpression: string,
         metadata: MatMetadata,
         context: ExtractionContext
     ): Promise<NativeMatStaging | null> {
         const started = Date.now();
-        const key = `${context.dap.session.id}:${expression}`;
-        const rowStride = GPU_BUFFER_WIDTH * metadata.channels * metadata.elementBytes;
-        const typeCode = ((metadata.channels - 1) << metadata.channelShift) | metadata.depth;
+        const key = `${context.dap.session.id}:${stagingName}`;
+        const maxDim = this.maxStagingDim(metadata.channels, metadata.elementBytes);
+        const rowStride = maxDim * metadata.channels * metadata.elementBytes;
+        const typeCode = metadata.typeCode;
         let staging = this.gpuStaging.get(key);
-        const shapeChanged = staging && staging.bufferChannels !== metadata.channels;
+        const shapeChanged = staging &&
+            (staging.bufferChannels !== metadata.channels || staging.elementBytes !== metadata.elementBytes);
         if (shapeChanged && staging) {
-            this.trace(true, `shared buffer channel count changed; releasing old buffer key=${key}`);
+            this.trace(true, `shared buffer channel/depth changed; releasing old buffer key=${key}`);
             this.gpuStaging.delete(key);
             await this.releaseGpuStaging(staging);
             staging = undefined;
@@ -631,7 +738,11 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 width: metadata.width,
                 height: metadata.height,
                 channels: metadata.channels,
+                depth: metadata.depth,
+                elementBytes: metadata.elementBytes,
+                nativeFormat: metadata.descriptor.scalarFormat,
                 typeCode,
+                maxDim,
                 rowStride,
                 thumbnailWidth: 0,
                 thumbnailHeight: 0,
@@ -648,11 +759,15 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         staging.width = metadata.width;
         staging.height = metadata.height;
         staging.channels = metadata.channels;
+        staging.depth = metadata.depth;
+        staging.elementBytes = metadata.elementBytes;
+        staging.nativeFormat = metadata.descriptor.scalarFormat;
         staging.typeCode = typeCode;
+        staging.maxDim = maxDim;
         staging.rowStride = rowStride;
         try {
             const refreshed = await this.withGpuLock(staging, () =>
-                this.refreshGpuThumbnail(staging!, expression, metadata, context));
+                this.refreshGpuThumbnail(staging!, accessExpression, metadata, context));
             if (!refreshed) {
                 throw new Error('cv::cuda::resize/GpuMat::download could not create the native thumbnail buffer.');
             }
@@ -673,12 +788,16 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         metadata: MatMetadata,
         context: ExtractionContext
     ): Promise<boolean> {
-        const step = Math.max(1, Math.ceil(Math.max(metadata.width, metadata.height) / GPU_BUFFER_WIDTH));
+        const step = Math.max(1, Math.ceil(Math.max(metadata.width, metadata.height) / staging.maxDim));
         const width = Math.ceil(metadata.width / step);
         const height = Math.ceil(metadata.height / step);
-        if (width > GPU_BUFFER_WIDTH || height > GPU_BUFFER_HEIGHT) { return false; }
+        if (width > staging.maxDim || height > staging.maxDim) { return false; }
 
         const typeCode = staging.typeCode;
+        if (step > 1 && !metadata.descriptor.supportsGpuResize) {
+            this.trace(true, `cv::cuda::resize does not support ${metadata.descriptor.name}; skipping oversized GPU thumbnail`);
+            return false;
+        }
         const success = step === 1
             ? await this.downloadGpuRegion(expression, staging.pointer, 0, 0, width, height,
                 typeCode, staging.rowStride, context)
@@ -717,24 +836,43 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         }));
     }
 
+    private async ensureSessionLoadedModules(context: ExtractionContext): Promise<{
+        loadedModules: string[];
+        majorVersion?: OpenCvMajorVersion;
+    }> {
+        const sessionId = context.dap.session.id;
+        const cached = this.gpuModuleCache.get(sessionId) ?? {};
+        if (cached.loadedModules) {
+            return { loadedModules: cached.loadedModules, majorVersion: cached.majorVersion };
+        }
+        const modulesStarted = Date.now();
+        this.trace(true, 'getLoadedModules start');
+        const modules = await Promise.resolve().then(() => context.dap.getLoadedModules()).catch(error => {
+            this.trace(true, 'getLoadedModules failed', error);
+            return [];
+        });
+        const majorVersion = detectOpenCvMajorVersionFromModules(modules) ?? cached.majorVersion;
+        this.gpuModuleCache.set(sessionId, { ...cached, loadedModules: modules, majorVersion });
+        this.trace(true, `getLoadedModules ok count=${modules.length} (${Date.now() - modulesStarted} ms)`, modules);
+        return { loadedModules: modules, majorVersion };
+    }
+
+    private cacheSessionMajorVersion(sessionId: string, majorVersion: OpenCvMajorVersion): void {
+        const cached = this.gpuModuleCache.get(sessionId);
+        if (cached?.majorVersion === majorVersion) { return; }
+        this.gpuModuleCache.set(sessionId, { ...(cached ?? {}), majorVersion });
+    }
+
     private async allocateGpuHostBuffer(
         totalBytes: number,
         context: ExtractionContext
     ): Promise<{ pointer: string; module?: string } | null> {
         const sessionId = context.dap.session.id;
+        const { loadedModules: modules, majorVersion } = await this.ensureSessionLoadedModules(context);
         const cached = this.gpuModuleCache.get(sessionId) ?? {};
-        let modules = cached.loadedModules;
-        if (!modules) {
-            const modulesStarted = Date.now();
-            this.trace(true, 'getLoadedModules start');
-            modules = await Promise.resolve().then(() => context.dap.getLoadedModules()).catch(error => {
-                this.trace(true, 'getLoadedModules failed', error);
-                return [];
-            });
-            this.gpuModuleCache.set(sessionId, { ...cached, loadedModules: modules });
-            this.trace(true, `getLoadedModules ok count=${modules.length} (${Date.now() - modulesStarted} ms)`, modules);
-        }
-        const opencvModules = modules.filter(module => /^opencv_/i.test(module));
+        const opencvModules = modules
+            .map(module => module.trim().split(/[\\/]/).pop() ?? module.trim())
+            .filter(module => /^(?:lib)?opencv_/i.test(module));
         const candidates = [cached.allocModule, '', ...opencvModules]
             .filter((module, index, all) => module !== undefined && all.indexOf(module) === index);
         for (const module of candidates) {
@@ -749,7 +887,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 const pointer = this.pointerFromEvaluate(result);
                 if (pointer && !/^0x0+$/i.test(pointer)) {
                     this.trace(true, `fastMalloc success module=${module || '<unqualified>'} pointer=${pointer} (${Date.now() - attemptStarted} ms)`);
-                    this.gpuModuleCache.set(sessionId, { ...cached, loadedModules: modules, allocModule: module });
+                    this.gpuModuleCache.set(sessionId, { ...cached, loadedModules: modules, majorVersion, allocModule: module });
                     return { pointer, module };
                 }
                 this.trace(true, `fastMalloc returned unusable result module=${module || '<unqualified>'} (${Date.now() - attemptStarted} ms)`, result);
@@ -781,6 +919,41 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         return /GpuMat/i.test(type ?? '');
     }
 
+    private valueExpression(expression: string, type?: string): string {
+        if (type && /\*\s*(?:const|volatile)?\s*$/.test(type.trim())) {
+            return `(*(${expression}))`;
+        }
+        return expression;
+    }
+
+    private async loadMatChildren(target: ExtractionTarget, context: ExtractionContext): Promise<readonly DapVariable[]> {
+        if (!target.variablesReference) { return []; }
+        let children = await context.dap.getVariables(target.variablesReference);
+        // Subclasses such as cv::Mat_<T> expose cv::Mat as a single base-class
+        // child in GDB, LLDB, and MSVC debug adapters; some adapters also wrap
+        // cv::Mat* pointers in a single dereferenced child. Unwrap up to two
+        // levels (e.g. cv::Mat_<T>* -> *ptr -> cv::Mat) without ever expanding
+        // the raw data pointer.
+        for (let depth = 0; depth < 2; depth++) {
+            const hasMatFields = children.some(child => {
+                const name = child.name.toLowerCase();
+                return name === 'rows' || name === 'cols' || name === 'flags';
+            });
+            if (hasMatFields) { return children; }
+            const unwrapTarget = children.find(child => {
+                if (child.variablesReference <= 0) { return false; }
+                const name = child.name.trim();
+                if (/^data(?:\.ptr)?$/i.test(name)) { return false; }
+                if (/^(?:(?:class|struct)\s+)?(?:cv::)?Mat$/i.test(name)) { return true; }
+                return Boolean(child.type && isExplicitOpenCvMatType(child.type) &&
+                    (/^(?:\*.*|\[0\])$/.test(name) || /^(?:(?:class|struct)\s+)?(?:cv::)?Mat$/i.test(child.type.trim())));
+            });
+            if (!unwrapTarget) { return children; }
+            children = await context.dap.getVariables(unwrapTarget.variablesReference);
+        }
+        return children;
+    }
+
     private async readMetadata(
         expression: string,
         children: readonly DapVariable[],
@@ -791,61 +964,159 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         const flags = this.findChildInteger(children, ['flags']);
         let channels = this.childInteger(children, ['channels', 'channels()']);
         let elementBytes = this.childInteger(children, ['elemsize1()', 'elemsize1']);
-        let depth = 0;
-        let channelShift = 3;
-        const flagsMetadata = flags !== null ? this.decodeMatFlags(flags) : null;
-        if (flagsMetadata) {
-            depth = flagsMetadata.depth;
-            channelShift = flagsMetadata.channelShift;
-            if (!channels) { channels = flagsMetadata.channels; }
-            if (!elementBytes) { elementBytes = flagsMetadata.elementBytes; }
-        }
-        if (context.source !== 'scan') {
-            height ||= await this.evaluateInteger(`${expression}.rows`, context);
-            width ||= await this.evaluateInteger(`${expression}.cols`, context);
-            channels ||= await this.evaluateInteger(`${expression}.channels()`, context);
-            elementBytes ||= await this.evaluateInteger(`${expression}.elemSize1()`, context);
-        }
-        if (!width || !height || !channels) { return null; }
-
         let rowStride = await this.readRowStride(children, context);
-        if (context.source !== 'scan' && !rowStride) {
-            rowStride = await this.evaluateFirstInteger([
-                `${expression}.step[0]`, `${expression}.step.p[0]`, `${expression}.step`
-            ], context);
+
+        const sessionId = context.dap.session.id;
+        const hasDummyField = children.some(child => child.name.toLowerCase() === 'dummy');
+        if (hasDummyField) {
+            this.cacheSessionMajorVersion(sessionId, 5);
         }
+        let majorVersion = hasDummyField ? 5 : this.gpuModuleCache.get(sessionId)?.majorVersion;
+        if (majorVersion === undefined && flags !== null && isAmbiguousOpenCvFlags(flags)) {
+            majorVersion = (await this.ensureSessionLoadedModules(context)).majorVersion;
+        }
+        let decoded = flags !== null
+            ? decodeOpenCvFlags(flags, {
+                majorVersion,
+                hasDummyField,
+                knownChannels: channels || undefined,
+                knownElementBytes: elementBytes || undefined,
+                width,
+                rowStride
+            })
+            : null;
+
+        let channelShift: 3 | 5 = decoded?.channelShift ?? (hasDummyField || majorVersion === 5 ? 5 : 3);
+        let typeCode: number | undefined = decoded?.typeCode;
+        let descriptor: OpenCvDepthDescriptor | undefined = decoded?.descriptor;
+        if (decoded) {
+            if (!channels) { channels = decoded.channels; }
+            if (!elementBytes) { elementBytes = decoded.elementBytes; }
+            const typeBits = flags !== null ? (flags & 0x0fff) : decoded.typeCode;
+            if (typeBits >= 64 || decoded.descriptor.openCv5Only) {
+                this.cacheSessionMajorVersion(sessionId, 5);
+                majorVersion = 5;
+            } else if (typeBits >= 16 && typeBits <= 31) {
+                this.cacheSessionMajorVersion(sessionId, 4);
+                majorVersion = 4;
+            }
+        }
+
+        if (context.source !== 'scan') {
+            if (height <= 0) { height = await this.evaluateInteger(`${expression}.rows`, context); }
+            if (width <= 0) { width = await this.evaluateInteger(`${expression}.cols`, context); }
+            if (!decoded && flags !== null) {
+                channels ||= await this.evaluateInteger(`${expression}.channels()`, context);
+                if (channels > 0) {
+                    decoded = decodeOpenCvFlags(flags, {
+                        majorVersion,
+                        hasDummyField,
+                        knownChannels: channels,
+                        knownElementBytes: elementBytes || undefined,
+                        width,
+                        rowStride
+                    });
+                    if (decoded) {
+                        channelShift = decoded.channelShift;
+                        typeCode = decoded.typeCode;
+                        descriptor = decoded.descriptor;
+                        if (!elementBytes) { elementBytes = decoded.elementBytes; }
+                        if (decoded.descriptor.openCv5Only || decoded.typeCode >= 64) {
+                            this.cacheSessionMajorVersion(sessionId, 5);
+                            majorVersion = 5;
+                        }
+                    }
+                }
+            }
+            if (!decoded) {
+                const evaluatedType = await this.evaluateOptionalInteger(`${expression}.type()`, context);
+                if (evaluatedType !== null && evaluatedType >= 0) {
+                    if (majorVersion === undefined && isAmbiguousOpenCvFlags(evaluatedType)) {
+                        majorVersion = (await this.ensureSessionLoadedModules(context)).majorVersion;
+                    }
+                    if (!channels && isAmbiguousOpenCvFlags(evaluatedType) && majorVersion === undefined) {
+                        channels = await this.evaluateInteger(`${expression}.channels()`, context);
+                    }
+                    decoded = decodeOpenCvFlags(evaluatedType, {
+                        majorVersion,
+                        hasDummyField,
+                        knownChannels: channels || undefined,
+                        knownElementBytes: elementBytes || undefined,
+                        width,
+                        rowStride
+                    });
+                    if (decoded) {
+                        channelShift = decoded.channelShift;
+                        typeCode = decoded.typeCode;
+                        descriptor = decoded.descriptor;
+                        if (!channels) { channels = decoded.channels; }
+                        if (!elementBytes) { elementBytes = decoded.elementBytes; }
+                        const typeBits = evaluatedType & 0x0fff;
+                        if (typeBits >= 64 || decoded.descriptor.openCv5Only) {
+                            this.cacheSessionMajorVersion(sessionId, 5);
+                            majorVersion = 5;
+                        } else if (typeBits >= 16 && typeBits <= 31) {
+                            this.cacheSessionMajorVersion(sessionId, 4);
+                            majorVersion = 4;
+                        }
+                    }
+                }
+            }
+            channels ||= await this.evaluateInteger(`${expression}.channels()`, context);
+            if (!descriptor) {
+                const evaluatedDepth = await this.evaluateOptionalInteger(`${expression}.depth()`, context);
+                if (evaluatedDepth !== null) {
+                    descriptor = getOpenCvDepthDescriptor(evaluatedDepth);
+                    if (descriptor && !elementBytes) { elementBytes = descriptor.elementBytes; }
+                    if (descriptor?.openCv5Only) {
+                        this.cacheSessionMajorVersion(sessionId, 5);
+                        majorVersion = 5;
+                        channelShift = 5;
+                    }
+                }
+            }
+            elementBytes ||= await this.evaluateInteger(`${expression}.elemSize1()`, context);
+            if (!descriptor && elementBytes === 1) {
+                descriptor = getOpenCvDepthDescriptor(0);
+            }
+            if (!rowStride) {
+                rowStride = await this.evaluateFirstInteger([
+                    `${expression}.step[0]`, `${expression}.step.p[0]`, `${expression}.step`
+                ], context);
+            }
+            if (typeCode === undefined && channels > 1 && majorVersion === undefined) {
+                majorVersion = (await this.ensureSessionLoadedModules(context)).majorVersion;
+                if (majorVersion === 5) { channelShift = 5; }
+            }
+        }
+
         // Some Natvis views omit flags/elemSize1 during passive scans while
         // still exposing rows, cols, channels, and an exact 8-bit row stride.
-        if (!elementBytes && context.source === 'scan' && rowStride === width * channels) {
+        if (!descriptor && !elementBytes && context.source === 'scan' &&
+            width > 0 && channels > 0 && rowStride === width * channels) {
             elementBytes = 1;
+            descriptor = getOpenCvDepthDescriptor(0);
         }
-        if (!elementBytes) { return null; }
+        if (width <= 0 || height <= 0 || !isSupportedOpenCvChannels(channels) || !descriptor || !elementBytes) {
+            return null;
+        }
 
         const rowBytes = width * channels * elementBytes;
         if (!Number.isSafeInteger(rowBytes) || rowBytes <= 0) { return null; }
         rowStride ||= rowBytes;
         if (rowStride < rowBytes) { return null; }
-        return { width, height, channels, elementBytes, rowStride, depth, channelShift };
-    }
-
-    private decodeMatFlags(flags: number): MatFlagsMetadata | null {
-        // OpenCV 4 stores the channel count after three depth bits. OpenCV 5
-        // expanded the depth enum and moved the channel bits to bit five.
-        // Prefer the newer layout, but reject candidates that would describe
-        // an unsupported channel count or depth so OpenCV 4 remains valid.
-        const layouts = [
-            { channelShift: 5, depthMask: 0x1f },
-            { channelShift: 3, depthMask: 0x07 }
-        ];
-        for (const layout of layouts) {
-            const channels = ((flags >> layout.channelShift) & 0x7f) + 1;
-            const depth = flags & layout.depthMask;
-            const elementBytes = this.bytesForDepth(depth);
-            if (channels >= 1 && channels <= 4 && elementBytes > 0) {
-                return { channels, depth, elementBytes, channelShift: layout.channelShift };
-            }
-        }
-        return null;
+        const resolvedTypeCode = typeCode ?? (((channels - 1) << channelShift) | descriptor.depth);
+        return {
+            width,
+            height,
+            channels,
+            elementBytes,
+            rowStride,
+            depth: descriptor.depth,
+            channelShift,
+            typeCode: resolvedTypeCode,
+            descriptor
+        };
     }
 
     private async readRowStride(children: readonly DapVariable[], context: ExtractionContext): Promise<number> {
@@ -893,14 +1164,18 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         return 0;
     }
 
-    private async evaluateInteger(expression: string, context: ExtractionContext): Promise<number> {
+    private async evaluateOptionalInteger(expression: string, context: ExtractionContext): Promise<number | null> {
         try {
             const dialect = selectCppDialect(context.dap.session);
             const result = await context.dap.evaluate(dialect.integer(expression), context.frameId, 'watch');
-            return this.parseInteger(result.result) ?? 0;
+            return this.parseInteger(result.result);
         } catch {
-            return 0;
+            return null;
         }
+    }
+
+    private async evaluateInteger(expression: string, context: ExtractionContext): Promise<number> {
+        return (await this.evaluateOptionalInteger(expression, context)) ?? 0;
     }
 
     private async evaluateFirstInteger(expressions: readonly string[], context: ExtractionContext): Promise<number> {
@@ -909,19 +1184,6 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             if (value > 0) { return value; }
         }
         return 0;
-    }
-
-    private bytesForDepth(depth: number): number {
-        switch (depth) {
-            case 0:
-            case 1: return 1;
-            case 2:
-            case 3: return 2;
-            case 4:
-            case 5: return 4;
-            case 6: return 8;
-            default: return 0;
-        }
     }
 
     private parseInteger(value: unknown): number | null {

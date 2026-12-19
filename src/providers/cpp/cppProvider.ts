@@ -4,11 +4,11 @@ import type { ImageRegion } from '../../debug/imageRegion';
 import { DapVariable } from '../../debug/types';
 import { ContainerExtractor, DebugVisualizationProvider, ExtractionContext, ExtractionTarget } from '../types';
 import { isCppDebugSession } from './cppDialect';
+import { isOpenCvMatType } from './openCvFormat';
 import { OpenCvMatExtractor } from './openCvMatExtractor';
 
 const DEBUGGER_RETURN_VALUE_NAME = /(?:\s+returned$|^<?\s*return(?:[_ ]value| value)?\s*>?\s*$)/i;
 const CPP_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const OPENCV_MAT_TYPE = /GpuMat|cv::.*Mat/i;
 
 export class CppVisualizationProvider implements DebugVisualizationProvider {
     public readonly id = 'cpp';
@@ -100,7 +100,8 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
         if (!this.isSourceLevelVariableName(variable.name)) { return false; }
         const name = variable.name.toLowerCase();
         const type = (variable.type ?? '').toLowerCase();
-        return OPENCV_MAT_TYPE.test(variable.type ?? '') || type.includes('opencv') ||
+        if (variable.type && !isOpenCvMatType(variable.type)) { return false; }
+        return (Boolean(variable.type) && isOpenCvMatType(variable.type)) || type.includes('opencv') ||
             /^(img|image|mat|frame|mask|gray|rgb|bgr|depth)$/.test(name) ||
             /_(img|image|mat|frame)$/.test(name);
     }

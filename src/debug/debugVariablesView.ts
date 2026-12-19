@@ -2,8 +2,9 @@ import * as vscode from 'vscode';
 import { DapClient } from './dapClient';
 import { isDebugSessionStopped } from './sessionState';
 import { DapScope, DapVariable } from './types';
+import { isExplicitOpenCvMatType } from '../providers/cpp/openCvFormat';
 
-const SUPPORTED_IMAGE_TYPE = /GpuMat|cv::.*Mat|ndarray|numpy|tensor|torch|PIL|Image\.Image/i;
+const SUPPORTED_PYTHON_IMAGE_TYPE = /ndarray|numpy|tensor|torch|PIL|Image\.Image/i;
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_CHILDREN = 256;
 
@@ -139,7 +140,8 @@ export class DebugVariablesView implements vscode.TreeDataProvider<DebugVariable
     }
 
     private isSupportedImage(variable: DapVariable): boolean {
-        return SUPPORTED_IMAGE_TYPE.test(variable.type ?? '');
+        const type = variable.type ?? '';
+        return isExplicitOpenCvMatType(type) || SUPPORTED_PYTHON_IMAGE_TYPE.test(type);
     }
 
     private expressionFor(variable: DapVariable): string {

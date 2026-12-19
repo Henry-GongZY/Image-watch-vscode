@@ -1,6 +1,7 @@
 import { DapImageDataSource, ScalarType } from '../core/visualization';
 import { DapClient } from './dapClient';
 import { readMemoryBytes } from './memory';
+import { bytesForNativeFormat, convertNativePixels } from './nativeScalar';
 import { unwrapDebuggerString } from '../providers/python/pythonResult';
 
 export interface ImageRegion {
@@ -96,7 +97,7 @@ export async function readDapImageRegion(
     }
 }
 
-async function readNativeMemoryRegion(
+export async function readRawNativeMemoryRegion(
     dap: DapClient,
     source: DapImageDataSource,
     region: ImageRegion,
@@ -104,8 +105,12 @@ async function readNativeMemoryRegion(
     dtype: ScalarType
 ): Promise<Uint8Array | null> {
     const memoryReference = source.memoryReference;
-    if (!memoryReference) { return null; }
-    const sampleBytes = bytesPerSample(dtype);
+    if (!memoryReference || !validateRegion(region) || !Number.isInteger(channels) || channels < 1 || channels > 4) {
+        return null;
+    }
+    const sampleBytes = source.nativeFormat
+        ? bytesForNativeFormat(source.nativeFormat)
+        : (source.elementBytes ?? bytesPerSample(dtype));
     const pixelBytes = channels * sampleBytes;
     const rowBytes = region.width * pixelBytes;
     const rowStride = source.rowStride ?? rowBytes;
@@ -150,4 +155,19 @@ async function readNativeMemoryRegion(
         }
     }
     return packed;
+}
+
+async function readNativeMemoryRegion(
+    dap: DapClient,
+    source: DapImageDataSource,
+    region: ImageRegion,
+    channels: number,
+    dtype: ScalarType
+): Promise<Uint8Array | null> {
+    const raw = await readRawNativeMemoryRegion(dap, source, region, channels, dtype);
+    if (!raw) { return null; }
+    if (source.nativeFormat && source.nativeFormat !== 'uint8' && source.nativeFormat !== 'uint16') {
+        return convertNativePixels(raw, source.nativeFormat, source.conversion);
+    }
+    return raw;
 }
