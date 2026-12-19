@@ -1,3 +1,5 @@
+import { isExplicitOpenCvMatType } from '../providers/cpp/openCvFormat';
+
 const MAX_DEBUG_EXPRESSION_LENGTH = 2048;
 
 export interface DebugVariableSelection {
@@ -54,7 +56,7 @@ function variableExpression(
 }
 
 function isSupportedImageType(type: string): boolean {
-    return /GpuMat|cv::.*Mat|ndarray|numpy|tensor|torch|PIL|Image\.Image/i.test(type);
+    return isExplicitOpenCvMatType(type) || /ndarray|numpy|tensor|torch|PIL|Image\.Image/i.test(type);
 }
 
 function parentTypeIsDictionary(type: unknown): boolean {

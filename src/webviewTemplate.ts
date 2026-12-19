@@ -482,6 +482,16 @@ function applyImageUpdate(newImages) {
 
   for (let index = 0; index < newImages.length; index++) {
     const next = newImages[index];
+    if (next.isFile && decoded.has(next.id)) {
+      const cached = decoded.get(next.id);
+      if (cached && cached.w > 0 && cached.h > 0) {
+        next.width = cached.w;
+        next.height = cached.h;
+        next.channels = 4;
+        next.dtype = 'uint8';
+        next.channelOrder = 'rgba';
+      }
+    }
     const previous = previousById.get(next.id);
     if (!previous || previousImages[index]?.id !== next.id ||
         previous.name !== next.name || previous.kind !== next.kind || previous.source !== next.source ||
@@ -509,7 +519,11 @@ function applyImageUpdate(newImages) {
 
   const newIds = new Set(newImages.map(i => i.id));
   for (const id of decoded.keys()) { if (!newIds.has(id) || changedIds.has(id)) decoded.delete(id); }
-  for (const id of histCache.keys()) { if (!newIds.has(id) || changedIds.has(id)) histCache.delete(id); }
+  for (const key of histCache.keys()) {
+    const sep = key.lastIndexOf(':');
+    const id = sep >= 0 ? key.slice(0, sep) : key;
+    if (!newIds.has(id) || changedIds.has(id)) histCache.delete(key);
+  }
   for (const id of dngModes.keys()) { if (!newIds.has(id)) dngModes.delete(id); }
   for (const id of thumbnailCache.keys()) {
     if (!newIds.has(id) || changedIds.has(id)) thumbnailCache.delete(id);
@@ -830,6 +844,26 @@ function clearPreview() {
   pv.loaded = false;
 }
 
+function activeDisplayImage(imgData) {
+  if (!imgData || imgData.kind !== 'image') return null;
+  const mode = imgData.rawSource ? (dngModes.get(imgData.id) || 'srgb') : 'srgb';
+  if (mode === 'raw' && imgData.rawSource) {
+    return {
+      ...imgData,
+      width: imgData.rawSource.width,
+      height: imgData.rawSource.height,
+      channels: imgData.rawSource.channels,
+      dtype: imgData.rawSource.dtype,
+      channelOrder: imgData.rawSource.channelOrder,
+      encoding: 'file',
+      base64Data: undefined,
+      pixelData: undefined,
+      displayMode: 'raw'
+    };
+  }
+  return { ...imgData, displayMode: 'srgb' };
+}
+
 function renderPreview(imgData) {
   if (!imgData) { clearPreview(); return; }
   if (imgData.kind === 'watchStatus') {
@@ -839,21 +873,10 @@ function renderPreview(imgData) {
     }
     return;
   }
-  const mode = imgData.rawSource ? (dngModes.get(imgData.id) || 'srgb') : 'srgb';
+  const displayImage = activeDisplayImage(imgData);
+  if (!displayImage) { clearPreview(); return; }
+  const mode = displayImage.displayMode;
   updateRawModeSwitch(imgData, mode);
-  const displayImage = mode === 'raw' && imgData.rawSource
-    ? {
-        ...imgData,
-        width: imgData.rawSource.width,
-        height: imgData.rawSource.height,
-        channels: imgData.rawSource.channels,
-        dtype: imgData.rawSource.dtype,
-        channelOrder: imgData.rawSource.channelOrder,
-        encoding: 'file',
-        base64Data: undefined,
-        displayMode: 'raw'
-      }
-    : { ...imgData, displayMode: 'srgb' };
   if (!displayImage.isFile || mode === 'raw') {
     previewEmpty.style.display = 'none';
     canvasWrap.style.display = 'none';
@@ -862,6 +885,7 @@ function renderPreview(imgData) {
     pixelBar.style.display = 'block';
     pixelBar.textContent = '';
     pixelOverlayCv.style.display = 'none';
+    viewportRenderer.clear();
     viewportRenderer.setHeatmap(displayImage.channels === 1 && heatmapEnabled);
     pv.loaded = false;
     const key = resolutionKeyFromSize(displayImage.width, displayImage.height);
@@ -1036,6 +1060,17 @@ function setDngMode(mode) {
 
 modeSrgb.addEventListener('click', () => setDngMode('srgb'));
 modeRaw.addEventListener('click', () => setDngMode('raw'));
+rawModeSwitch.addEventListener('mouseenter', () => {
+  tooltip.style.display = 'none';
+  pixelBar.textContent = '';
+});
+for (const eventName of ['mousedown', 'dblclick', 'mousemove', 'wheel']) {
+  rawModeSwitch.addEventListener(eventName, e => e.stopPropagation());
+}
+rawModeSwitch.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  e.stopPropagation();
+});
 
 function fitPreview(iw, ih) {
   const pw = previewPane.clientWidth  || 400;
@@ -1092,7 +1127,7 @@ function updatePixelOverlay() {
   const data = imageData.data;
 
   const cellSize = pv.scale;
-  const valueCount = channels === 1 ? 1 : (channels === 4 ? 4 : 3);
+  const valueCount = Math.max(1, Math.min(4, channels || 3));
   const fontSize = Math.max(9, Math.min(12, Math.floor(cellSize / 5)));
   const lineHeight = fontSize + 1;
   const labelHeight = valueCount * lineHeight + 4;
@@ -1182,8 +1217,8 @@ function schedulePixelOverlay() {
 
 // ���� Preview interactions ������������������������������������������������������������������������������������������������������
 function currentViewportImage() {
-  const img = images.find(i => i.id === selectedId);
-  return viewportRenderer.isActive(img) ? img : null;
+  const display = activeDisplayImage(images.find(i => i.id === selectedId));
+  return display && viewportRenderer.isActive(display) ? display : null;
 }
 
 previewPane.addEventListener('wheel', e => {
@@ -1204,8 +1239,7 @@ previewPane.addEventListener('wheel', e => {
 
 previewPane.addEventListener('mousedown', e => {
   if (currentViewportImage()) {
-    viewportRenderer.handleMouseDown(e);
-    previewPane.style.cursor = 'grabbing';
+    if (viewportRenderer.handleMouseDown(e)) previewPane.style.cursor = 'grabbing';
     return;
   }
   if (e.button !== 0 || !pv.loaded) return;
@@ -1267,8 +1301,12 @@ previewPane.addEventListener('mousemove', e => {
     let info;
     if (!img.isFile && img.channels === 1) {
       info = '(' + ix + ', ' + iy + ')   val = ' + (rawValues ? rawValues[0] : p[0]);
+    } else if (!img.isFile && img.channels === 2) {
+      info = '(' + ix + ', ' + iy + ')   C0:' + (rawValues ? rawValues[0] : p[0]) + '  C1:' + (rawValues ? rawValues[1] : p[1]);
     } else {
-      const order = img.channelOrder || 'bgr';
+      const order = img.channelOrder && img.channelOrder !== 'unknown'
+        ? img.channelOrder
+        : (img.isFile ? 'rgba' : 'bgr');
       if (rawValues) {
         if (order === 'rgb' || order === 'rgba') {
           info = '(' + ix + ', ' + iy + ')   R:' + rawValues[0] + '  G:' + rawValues[1] + '  B:' + rawValues[2];
@@ -1302,8 +1340,8 @@ previewPane.addEventListener('mouseleave', () => {
 
 // Context menu: right-click to show options
 function isSelectedSingleChannel() {
-  const img = images.find(i => i.id === selectedId);
-  return !!(img && !img.isFile && img.channels === 1);
+  const display = activeDisplayImage(images.find(i => i.id === selectedId));
+  return !!(display && (!display.isFile || display.displayMode === 'raw') && display.channels === 1);
 }
 function showContextMenu(x, y) {
   const singleCh = isSelectedSingleChannel();
@@ -1350,8 +1388,9 @@ ctxHeatmap.addEventListener('click', () => {
   heatmapEnabled = !heatmapEnabled;
   ctxHeatmap.classList.toggle('checked', heatmapEnabled);
   const img = images.find(i => i.id === selectedId);
-  if (img && currentViewportImage()) {
-    viewportRenderer.setHeatmap(heatmapEnabled);
+  const viewportImage = currentViewportImage();
+  if (viewportImage) {
+    viewportRenderer.setHeatmap(viewportImage.channels === 1 && heatmapEnabled);
     updateHistogram();
   } else if (img) {
     renderPreview(img);
@@ -1399,29 +1438,32 @@ document.getElementById('btnClear').addEventListener('click',   () => vscode.pos
 // ──── Histogram (single-channel) ────────────────────────────────────────────────────────────────────────────────
 function updateHistogram() {
   const img = images.find(i => i.id === selectedId);
-  const singleCh = img && !img.isFile && img.channels === 1;
+  const display = activeDisplayImage(img);
+  const singleCh = display && (!display.isFile || display.displayMode === 'raw') && display.channels === 1;
   if (!histogramEnabled || !singleCh) {
     histPanel.style.display = 'none';
     histogramView = null;
     return;
   }
 
-  let bins = histCache.get(img.id);
+  const histKey = display.id + ':' + display.displayMode;
+  let bins = histCache.get(histKey);
   const viewportImage = currentViewportImage();
   if (!bins && viewportImage) {
     bins = viewportRenderer.getHistogramBins();
-    if (bins) histCache.set(img.id, bins);
+    if (bins) histCache.set(histKey, bins);
   }
-  const d = decoded.get(img.id);
-  if (!bins && !d) { histPanel.style.display = 'none'; histogramView = null; return; }
+  const d = decoded.get(display.id);
+  if (!bins && (!d || display.displayMode === 'raw')) { histPanel.style.display = 'none'; histogramView = null; return; }
   if (!bins) {
     bins = new Uint32Array(256);
-    const raw = getRawData(img);
-    const pixelCount = img.width * img.height * img.channels;
+    const raw = getRawData(display);
+    if (!raw) { histPanel.style.display = 'none'; histogramView = null; return; }
+    const pixelCount = display.width * display.height * display.channels;
     for (let i = 0; i < pixelCount; i++) {
-      bins[sampleToDisplayByte(raw, i, img.dtype)]++;
+      bins[sampleToDisplayByte(raw, i, display.dtype)]++;
     }
-    histCache.set(img.id, bins);
+    histCache.set(histKey, bins);
   }
 
   let total = 0, weighted = 0, maxVal = 0, peak = 0;

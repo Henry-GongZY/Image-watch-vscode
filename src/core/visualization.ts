@@ -1,6 +1,22 @@
 export type VisualizationKind = 'image' | 'pointCloud' | 'watchStatus';
 export type VisualizationSource = 'file' | 'scan' | 'watch';
 export type ScalarType = 'uint8' | 'uint16' | 'int16' | 'int32' | 'float16' | 'float32' | 'float64' | 'unknown';
+export type NativeScalarFormat =
+    | 'uint8'
+    | 'int8'
+    | 'uint16'
+    | 'int16'
+    | 'int32'
+    | 'uint32'
+    | 'int64'
+    | 'uint64'
+    | 'float16'
+    | 'bfloat16'
+    | 'float32'
+    | 'float64'
+    | 'bool'
+    | 'float8_e4m3fn'
+    | 'float8_e4m3fnuz';
 export type WatchStatus = 'normal' | 'refreshing' | 'invalid' | 'error';
 
 export interface VisualizationOrigin {
@@ -20,7 +36,7 @@ export interface VisualizationBase {
     watchError?: string;
 }
 
-export type ChannelOrder = 'gray' | 'rgb' | 'bgr' | 'rgba' | 'bgra' | 'unknown';
+export type ChannelOrder = 'gray' | 'rg' | 'rgb' | 'bgr' | 'rgba' | 'bgra' | 'unknown';
 
 export interface NativeImageBuffer {
     kind: 'opencv-cpu' | 'opencv-gpu';
@@ -33,6 +49,7 @@ export interface NativeImageBuffer {
     thumbnailHeight?: number;
     thumbnailStepX?: number;
     thumbnailStepY?: number;
+    matTypeCode?: number;
 }
 
 export interface DapImageDataSource {
@@ -40,12 +57,14 @@ export interface DapImageDataSource {
     expression: string;
     frameId: number;
     byteLength: number;
-    conversion?: 'normalize-uint8';
+    conversion?: 'normalize-uint8' | 'scale-255-uint8' | 'clamp-uint8';
     /** Direct debugger memory backing for native containers such as cv::Mat. */
     memoryReference?: string;
     byteOffset?: number;
     rowStride?: number;
+    planeStride?: number;
     elementBytes?: number;
+    nativeFormat?: NativeScalarFormat;
     /** Optional debugger-side native buffer that is refreshed per region. */
     nativeBuffer?: NativeImageBuffer;
 }

@@ -1,13 +1,25 @@
 import * as vscode from 'vscode';
-import { isDebugSessionStopped } from './sessionState';
+import { getStoppedThreadId, isDebugSessionStopped } from './sessionState';
 import { DapEvaluateResult, DapReadMemoryResult, DapScope, DapVariable } from './types';
 import { imageWatchLog, imageWatchWarn } from './logger';
 
 export type EvaluationContext = 'watch' | 'hover' | 'repl' | 'clipboard';
 
-export const DEFAULT_DAP_REQUEST_TIMEOUT_MS = 3000;
+export const DEFAULT_DAP_REQUEST_TIMEOUT_MS = 10000;
+const MIN_DAP_REQUEST_TIMEOUT_MS = 1000;
+const MAX_DAP_REQUEST_TIMEOUT_MS = 120000;
 export const MAX_DAP_VARIABLES = 256;
 const STOPPED_ONLY_COMMANDS = new Set(['stackTrace', 'scopes', 'variables', 'evaluate', 'readMemory']);
+
+function getDefaultDapTimeoutMs(): number {
+    const configured = vscode.workspace
+        ?.getConfiguration?.('imageWatch')
+        ?.get<number>('dapRequestTimeoutMs');
+    if (typeof configured === 'number' && Number.isFinite(configured)) {
+        return Math.min(MAX_DAP_REQUEST_TIMEOUT_MS, Math.max(MIN_DAP_REQUEST_TIMEOUT_MS, Math.round(configured)));
+    }
+    return DEFAULT_DAP_REQUEST_TIMEOUT_MS;
+}
 
 export class DapRequestTimeoutError extends Error {
     public constructor(public readonly command: string, public readonly timeoutMs: number) {
@@ -23,6 +35,8 @@ export class DapTargetRunningError extends Error {
     }
 }
 
+const sessionRequestTails = new Map<string, Promise<void>>();
+
 export class DapClient {
     private requestTail: Promise<void> = Promise.resolve();
 
@@ -32,17 +46,33 @@ export class DapClient {
         command: string,
         args: Record<string, unknown>,
         label: string,
-        timeoutMs = DEFAULT_DAP_REQUEST_TIMEOUT_MS
+        timeoutMs = getDefaultDapTimeoutMs()
     ): Promise<T> {
         const requestStarted = Date.now();
         imageWatchLog(`[Image Watch][DAP] ${label} -> ${command}`, args);
 
         // DAP adapters generally process one request at a time while stopped.
-        // Keep the underlying request in the queue even if the UI-facing timeout
-        // fires, so a slow adapter cannot be flooded by concurrent scans.
-        const previous = this.requestTail;
+        // Share the queue per debug session so separate DapClient instances
+        // cannot flood a slow adapter concurrently, and keep timed-out requests
+        // in the queue until the underlying adapter call settles.
+        const sessionKey = typeof this.session.id === 'string' && this.session.id.length > 0
+            ? this.session.id
+            : null;
+        const previous = sessionKey
+            ? (sessionRequestTails.get(sessionKey) ?? Promise.resolve())
+            : this.requestTail;
         let release!: () => void;
-        this.requestTail = new Promise<void>(resolve => { release = resolve; });
+        const nextTail = new Promise<void>(resolve => { release = resolve; });
+        if (sessionKey) {
+            sessionRequestTails.set(sessionKey, nextTail);
+            void nextTail.then(() => {
+                if (sessionRequestTails.get(sessionKey) === nextTail) {
+                    sessionRequestTails.delete(sessionKey);
+                }
+            });
+        } else {
+            this.requestTail = nextTail;
+        }
 
         return await previous.then(async () => {
             if (STOPPED_ONLY_COMMANDS.has(command) && !isDebugSessionStopped(this.session.id)) {
@@ -96,7 +126,7 @@ export class DapClient {
             threadId = activeItem.threadId;
             if ('frameId' in activeItem) { return activeItem.frameId; }
         } else {
-            threadId = await this.getFirstThreadId();
+            threadId = getStoppedThreadId(this.session.id) ?? await this.getFirstThreadId();
         }
 
         try {

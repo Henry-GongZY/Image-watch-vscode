@@ -1,6 +1,7 @@
 import { DapImageDataSource, ScalarType } from '../core/visualization';
 import { DapClient } from './dapClient';
 import { readMemoryBytes } from './memory';
+import { bytesForNativeFormat, convertNativePixels } from './nativeScalar';
 import { unwrapDebuggerString } from '../providers/python/pythonResult';
 
 export interface ImageRegion {
@@ -60,11 +61,15 @@ export async function readDapImageRegion(
     const slicedExpression = channels === 1
         ? `(${source.expression})[${region.y}:${endY}:${stepY},${region.x}:${endX}:${stepX}]`
         : `(${source.expression})[${region.y}:${endY}:${stepY},${region.x}:${endX}:${stepX},:]`;
-    const arrayExpression = source.conversion === 'normalize-uint8'
-        ? `(lambda a: __import__('numpy').clip(` +
-            `(a * 255 if a.dtype.kind == 'f' and a.size and float(a.min()) >= 0 and float(a.max()) <= 1 else a), ` +
-            `0, 255).astype('uint8'))(${slicedExpression})`
-        : slicedExpression;
+    const arrayExpression = source.conversion === 'scale-255-uint8'
+        ? `__import__('numpy').clip((${slicedExpression}) * 255, 0, 255).astype('uint8')`
+        : source.conversion === 'clamp-uint8'
+            ? `__import__('numpy').clip((${slicedExpression}), 0, 255).astype('uint8')`
+            : source.conversion === 'normalize-uint8'
+                ? `(lambda a: __import__('numpy').clip(` +
+                    `(a * 255 if a.dtype.kind == 'f' and a.size and float(a.min()) >= 0 and float(a.max()) <= 1 else a), ` +
+                    `0, 255).astype('uint8'))(${slicedExpression})`
+                : slicedExpression;
     const byteExpression = `__import__('numpy').ascontiguousarray(${arrayExpression}).view('uint8')`;
     const expectedBytes = region.width * region.height * channels * bytesPerSample(dtype);
 
@@ -92,7 +97,7 @@ export async function readDapImageRegion(
     }
 }
 
-async function readNativeMemoryRegion(
+export async function readRawNativeMemoryRegion(
     dap: DapClient,
     source: DapImageDataSource,
     region: ImageRegion,
@@ -100,14 +105,47 @@ async function readNativeMemoryRegion(
     dtype: ScalarType
 ): Promise<Uint8Array | null> {
     const memoryReference = source.memoryReference;
-    if (!memoryReference) { return null; }
-    const sampleBytes = bytesPerSample(dtype);
-    const pixelBytes = channels * sampleBytes;
-    const rowBytes = region.width * pixelBytes;
-    const rowStride = source.rowStride ?? rowBytes;
+    if (!memoryReference || !validateRegion(region) || !Number.isInteger(channels) || channels < 1 || channels > 4) {
+        return null;
+    }
+    const sampleBytes = source.nativeFormat
+        ? bytesForNativeFormat(source.nativeFormat)
+        : (source.elementBytes ?? bytesPerSample(dtype));
     const byteOffset = source.byteOffset ?? 0;
     const stepX = region.stepX ?? 1;
     const stepY = region.stepY ?? 1;
+    const planeStride = source.planeStride ?? 0;
+    if (planeStride > 0 && channels > 1) {
+        const planeRowBytes = region.width * sampleBytes;
+        const planeRowStride = source.rowStride ?? planeRowBytes;
+        if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 ||
+            !Number.isSafeInteger(planeStride) || !Number.isSafeInteger(planeRowStride) ||
+            planeRowStride < planeRowBytes) {
+            return null;
+        }
+        const pixelBytes = channels * sampleBytes;
+        const interleaved = new Uint8Array(region.width * region.height * pixelBytes);
+        for (let channel = 0; channel < channels; channel++) {
+            const planeSource: DapImageDataSource = {
+                ...source,
+                planeStride: undefined,
+                byteOffset: byteOffset + channel * planeStride,
+                rowStride: planeRowStride
+            };
+            const planeBytes = await readRawNativeMemoryRegion(dap, planeSource, region, 1, dtype);
+            if (!planeBytes) { return null; }
+            for (let pixel = 0; pixel < region.width * region.height; pixel++) {
+                const srcStart = pixel * sampleBytes;
+                const dstStart = pixel * pixelBytes + channel * sampleBytes;
+                interleaved.set(planeBytes.subarray(srcStart, srcStart + sampleBytes), dstStart);
+            }
+        }
+        return interleaved;
+    }
+
+    const pixelBytes = channels * sampleBytes;
+    const rowBytes = region.width * pixelBytes;
+    const rowStride = source.rowStride ?? rowBytes;
     if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 ||
         !Number.isSafeInteger(rowStride) || rowStride < rowBytes) {
         return null;
@@ -117,6 +155,17 @@ async function readNativeMemoryRegion(
     // locally, keeping DAP traffic bounded by the memory reader chunk size.
     if (stepX === 1 && stepY === 1) {
         const span = rowStride * (region.height - 1) + rowBytes;
+        const packedBytes = rowBytes * region.height;
+        if (region.height > 1 && rowStride > rowBytes && span > 256 * 1024 && span > packedBytes * 4) {
+            const packed = new Uint8Array(packedBytes);
+            for (let row = 0; row < region.height; row++) {
+                const offset = byteOffset + (region.y + row) * rowStride + region.x * pixelBytes;
+                const rawRow = await readMemoryBytes(dap, memoryReference, rowBytes, undefined, offset);
+                if (!rawRow) { return null; }
+                packed.set(rawRow, row * rowBytes);
+            }
+            return packed;
+        }
         const raw = await readMemoryBytes(
             dap,
             memoryReference,
@@ -126,7 +175,7 @@ async function readNativeMemoryRegion(
         );
         if (!raw) { return null; }
         if (rowStride === rowBytes) { return raw; }
-        const packed = new Uint8Array(rowBytes * region.height);
+        const packed = new Uint8Array(packedBytes);
         for (let row = 0; row < region.height; row++) {
             packed.set(raw.subarray(row * rowStride, row * rowStride + rowBytes), row * rowBytes);
         }
@@ -146,4 +195,19 @@ async function readNativeMemoryRegion(
         }
     }
     return packed;
+}
+
+async function readNativeMemoryRegion(
+    dap: DapClient,
+    source: DapImageDataSource,
+    region: ImageRegion,
+    channels: number,
+    dtype: ScalarType
+): Promise<Uint8Array | null> {
+    const raw = await readRawNativeMemoryRegion(dap, source, region, channels, dtype);
+    if (!raw) { return null; }
+    if (source.nativeFormat && source.nativeFormat !== 'uint8' && source.nativeFormat !== 'uint16') {
+        return convertNativePixels(raw, source.nativeFormat, source.conversion);
+    }
+    return raw;
 }

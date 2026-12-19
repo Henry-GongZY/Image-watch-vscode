@@ -24,9 +24,11 @@ function prepareHiDpiCanvas(canvas, width, height) {
 function pixelChannelValues(img, r, g, b, a) {
   const channels = img && !img.isFile ? img.channels : 3;
   if (channels === 1) return [r];
+  if (channels === 2) return [r, g];
   const order = img && img.channelOrder ? img.channelOrder : 'bgr';
-  if (channels === 4) return order === 'rgba' ? [r, g, b, a] : [b, g, r, a];
-  return order === 'rgb' || order === 'rgba' ? [r, g, b] : [b, g, r];
+  const isRgbOrder = order === 'rgb' || order === 'rgba';
+  if (channels === 4) return isRgbOrder ? [r, g, b, a] : [b, g, r, a];
+  return isRgbOrder ? [r, g, b] : [b, g, r];
 }
 
 function sampleValue(raw, index, dtype) {
@@ -52,14 +54,20 @@ function rawChannelValues(img, raw, pixelIndex) {
 
 function fillRgba(px, raw, ch, channelOrder, dtype) {
   const n = px.length >>> 2;
+  const isRgbOrder = channelOrder === 'rgb' || channelOrder === 'rgba';
   for (let i = 0; i < n; i++) {
     const sampleIndex = i * ch;
     if (ch === 1) {
       const value = sampleToDisplayByte(raw, sampleIndex, dtype);
       px[i*4]=px[i*4+1]=px[i*4+2]=value; px[i*4+3]=255;
     }
+    else if (ch === 2) {
+      px[i*4]=sampleToDisplayByte(raw, sampleIndex, dtype);
+      px[i*4+1]=sampleToDisplayByte(raw, sampleIndex + 1, dtype);
+      px[i*4+2]=0; px[i*4+3]=255;
+    }
     else if (ch === 3) {
-      if (channelOrder === 'rgb') {
+      if (isRgbOrder) {
         px[i*4]=sampleToDisplayByte(raw, sampleIndex, dtype);
         px[i*4+1]=sampleToDisplayByte(raw, sampleIndex + 1, dtype);
         px[i*4+2]=sampleToDisplayByte(raw, sampleIndex + 2, dtype);
@@ -71,7 +79,7 @@ function fillRgba(px, raw, ch, channelOrder, dtype) {
       px[i*4+3]=255;
     }
     else if (ch === 4) {
-      if (channelOrder === 'rgba') {
+      if (isRgbOrder) {
         px[i*4]=sampleToDisplayByte(raw, sampleIndex, dtype);
         px[i*4+1]=sampleToDisplayByte(raw, sampleIndex + 1, dtype);
         px[i*4+2]=sampleToDisplayByte(raw, sampleIndex + 2, dtype);

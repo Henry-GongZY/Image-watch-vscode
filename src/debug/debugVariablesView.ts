@@ -2,8 +2,9 @@ import * as vscode from 'vscode';
 import { DapClient } from './dapClient';
 import { isDebugSessionStopped } from './sessionState';
 import { DapScope, DapVariable } from './types';
+import { isExplicitOpenCvMatType } from '../providers/cpp/openCvFormat';
 
-const SUPPORTED_IMAGE_TYPE = /GpuMat|cv::.*Mat|ndarray|numpy|tensor|torch|PIL|Image\.Image/i;
+const SUPPORTED_PYTHON_IMAGE_TYPE = /ndarray|numpy|tensor|torch|PIL|Image\.Image/i;
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_CHILDREN = 256;
 
@@ -48,8 +49,17 @@ export class DebugVariablesView implements vscode.TreeDataProvider<DebugVariable
 
             const scopes = await dap.getScopes(frameId);
             for (const scope of scopes) {
-                if (!scope.variablesReference || scope.expensive) { continue; }
-                const variables = await dap.getVariables(scope.variablesReference, MAX_CHILDREN);
+                if (!scope.variablesReference || scope.expensive ||
+                    scope.presentationHint === 'registers' || /^registers$/i.test(scope.name ?? '')) {
+                    continue;
+                }
+                let variables: DapVariable[];
+                try {
+                    variables = await dap.getVariables(scope.variablesReference, MAX_CHILDREN);
+                } catch {
+                    // An optimized-out Arguments scope in -O2/-O3 must not hide valid Locals.
+                    continue;
+                }
                 for (const variable of variables) {
                     if (generation !== this.refreshGeneration) { return; }
                     if (this.isDisplayable(variable)) {
@@ -106,7 +116,7 @@ export class DebugVariablesView implements vscode.TreeDataProvider<DebugVariable
         try {
             const variables = await new DapClient(session).getVariables(node.variable.variablesReference, MAX_CHILDREN);
             return variables
-                .filter(variable => this.isDisplayable(variable))
+                .filter(variable => this.isDisplayableChild(variable))
                 .map(variable => ({
                     sessionId: node.sessionId,
                     variable,
@@ -124,8 +134,23 @@ export class DebugVariablesView implements vscode.TreeDataProvider<DebugVariable
             (variable.variablesReference > 0 && IDENTIFIER.test(variable.name));
     }
 
+    private isDisplayableChild(variable: DapVariable): boolean {
+        if (this.isSupportedImage(variable)) { return true; }
+        if (variable.variablesReference <= 0) { return false; }
+        const name = variable.name.trim();
+        if (!name || /^(?:special|function|class|protected|private)\s+variables$|^\[(?:raw view|statics|members)\]$|^(?:len\(\)|__.*)$/i.test(name)) {
+            return false;
+        }
+        return Boolean(variable.evaluateName?.trim()) ||
+            IDENTIFIER.test(name) ||
+            /^\[\d+\]$/.test(name) ||
+            /^-?\d+$/.test(name) ||
+            /^(['"]).*\1$/.test(name);
+    }
+
     private isSupportedImage(variable: DapVariable): boolean {
-        return SUPPORTED_IMAGE_TYPE.test(variable.type ?? '');
+        const type = variable.type ?? '';
+        return isExplicitOpenCvMatType(type) || SUPPORTED_PYTHON_IMAGE_TYPE.test(type);
     }
 
     private expressionFor(variable: DapVariable): string {
@@ -134,10 +159,14 @@ export class DebugVariablesView implements vscode.TreeDataProvider<DebugVariable
 
     private childExpression(parentExpression: string, parent: DapVariable, child: DapVariable): string {
         if (child.evaluateName?.trim()) { return child.evaluateName.trim(); }
-        if (/^\[\d+\]$/.test(child.name)) { return `${parentExpression}${child.name}`; }
+        const name = child.name.trim();
+        if (/^\[\d+\]$/.test(name)) { return `${parentExpression}${name}`; }
+        if (/^-?\d+$/.test(name) || /^(['"]).*\1$/.test(name)) {
+            return `${parentExpression}[${name}]`;
+        }
         const accessor = /\*\s*(?:const|volatile)?\s*$/.test(parent.type ?? '') ? '->' : '.';
-        return IDENTIFIER.test(child.name)
-            ? `${parentExpression}${accessor}${child.name}`
-            : `${parentExpression}[${JSON.stringify(child.name)}]`;
+        return IDENTIFIER.test(name)
+            ? `${parentExpression}${accessor}${name}`
+            : `${parentExpression}[${JSON.stringify(name)}]`;
     }
 }

@@ -143,7 +143,8 @@ class ImageWatchDebugAdapterTrackerFactory implements vscode.DebugAdapterTracker
         return {
             onDidSendMessage(message) {
                 updateDebugSessionState(session.id, message);
-                if (message?.type === 'event' && message.event === 'stopped') {
+                if (message?.type === 'event' && message.event === 'stopped' &&
+                    (message as { body?: { reason?: unknown } }).body?.reason !== 'function call') {
                     void flushNativeCleanup(session.id);
                 }
             },

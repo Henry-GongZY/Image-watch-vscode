@@ -60,9 +60,11 @@ test('validates exact base64 byte lengths', () => {
     assert(!isValidBase64ByteLength(data, 19));
 });
 
-test('accepts 16000x16000 lazy-preview dimensions', () => {
+test('accepts 16000x16000 and line-scan dimensions up to 131072 while enforcing pixel cap', () => {
     assert(isValidImageSize({ width: 16000, height: 16000, channels: 4 }));
-    assert(!isValidImageSize({ width: 40000, height: 100, channels: 3 }));
+    assert(isValidImageSize({ width: 65536, height: 2048, channels: 1 }));
+    assert(!isValidImageSize({ width: 131073, height: 100, channels: 3 }));
+    assert(!isValidImageSize({ width: 65536, height: 65536, channels: 1 }));
 });
 
 console.log('\n[Architecture] visualization store');
