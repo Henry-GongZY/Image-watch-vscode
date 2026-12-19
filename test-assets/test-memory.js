@@ -281,6 +281,88 @@ test('viewport and sidebar consume binary uint16 data without Base64 decoding', 
     } finally { Object.assign(global, saved); }
 });
 
+test('clearImages clears watch expressions and type hints so cleared watches do not resurrect', async () => {
+    const extracted = [];
+    const svc = service(async () => null);
+    svc.extractExpression = async (expr) => { extracted.push(expr); return image(expr); };
+    const { panel } = panelFixture(svc, 'clear-watches');
+    await panel.addToWatchList('gpu_img', 'cv::cuda::GpuMat');
+    assert.equal(panel.store.getWatchExpressions().length, 1);
+    assert.equal(panel.watchTypeHints.get('gpu_img'), 'cv::cuda::GpuMat');
+
+    panel.clearImages();
+    assert.equal(panel.store.getWatchExpressions().length, 0);
+    assert.equal(panel.watchTypeHints.size, 0);
+
+    extracted.length = 0;
+    await panel.refreshWatchList();
+    assert.equal(extracted.length, 0, 'cleared watch expressions must not be refreshed');
+});
+
+test('addToWatchList and refreshWatchList preserve stable IDs and normal status across syncs', async () => {
+    let counter = 0;
+    const rawBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    const svc = service(async () => null);
+    svc.scan = async () => [];
+    svc.extractExpression = async (expr, _session, previousFingerprint) => {
+        if (previousFingerprint === 'fp-1') {
+            return { ...image(`gen_${++counter}`), name: expr, contentFingerprint: 'fp-1', watchStatus: undefined };
+        }
+        return {
+            ...image(`gen_${++counter}`),
+            name: expr,
+            encoding: 'raw',
+            pixelData: rawBytes.buffer,
+            contentFingerprint: 'fp-1',
+            watchStatus: undefined
+        };
+    };
+    const { panel } = panelFixture(svc, 'stable-watch-id');
+    await panel.addToWatchList('img_a');
+    const initialId = panel.store.list()[0].id;
+    assert(initialId.startsWith('watch_'), 'initial watch item should retain watch_ id');
+    assert.equal(panel.store.list()[0].watchStatus, 'normal');
+
+    await panel.refreshWatchList();
+    assert.equal(panel.store.list()[0].id, initialId, 'manual refresh must preserve watch item id');
+    assert.equal(panel.store.list()[0].watchStatus, 'normal');
+
+    // Subsequent stop sync with unchanged fingerprint must keep raw payload and report no change.
+    const changed = panel.store.reconcileItem('watch:img_a', {
+        ...image('gen_sync'),
+        name: 'img_a',
+        contentFingerprint: 'fp-1',
+        watchStatus: undefined
+    });
+    assert.equal(changed, false, 'unchanged watch item should not trigger redundant update');
+    assert.equal(panel.store.list()[0].id, initialId);
+    assert.equal(panel.store.list()[0].encoding, 'raw');
+    assert.equal(panel.store.list()[0].pixelData, rawBytes.buffer);
+});
+
+test('refreshWatchList while target is running preserves existing valid watch images', async () => {
+    const svc = service(async () => null);
+    svc.extractExpression = async (expr) => image(expr);
+    const { panel } = panelFixture(svc, 'running-refresh');
+    await panel.addToWatchList('live_img');
+    assert.equal(panel.store.list()[0].kind, 'image');
+
+    startDebugSession('running-refresh');
+    await panel.refreshWatchList();
+    assert.equal(panel.store.list().length, 1);
+    assert.equal(panel.store.list()[0].kind, 'image', 'running-session refresh must not replace valid image with error');
+    assert.equal(panel.store.list()[0].watchStatus, 'normal');
+});
+
+test('reconcileItem treats missing contentFingerprint as changed rather than identical', () => {
+    const store = new VisualizationStore();
+    const first = { ...image('id-1'), contentFingerprint: undefined };
+    const second = { ...image('id-2'), contentFingerprint: undefined };
+    assert.equal(store.reconcileItem('watch:image', first), true);
+    assert.equal(store.reconcileItem('watch:image', second), true,
+        'two images without fingerprints must not be considered identical');
+});
+
 (async () => {
     for (const { name, run } of tests) {
         await run();

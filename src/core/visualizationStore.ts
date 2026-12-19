@@ -52,28 +52,21 @@ export class VisualizationStore {
     }
 
     public reconcileItem(stableKey: string, incoming: VisualizationItem): boolean {
+        const normalized = this.normalizeIncoming(incoming);
         const existing = this.items.get(stableKey);
         if (!existing) {
-            this.items.set(stableKey, incoming);
+            this.items.set(stableKey, normalized);
             return true;
         }
 
-        const changed = !this.sameVisibleContent(existing, incoming);
-        this.items.set(stableKey, this.retainStableDebugItem(existing, incoming));
+        const changed = !this.sameVisibleContent(existing, normalized);
+        this.items.set(stableKey, this.retainStableDebugItem(existing, normalized));
         return changed;
     }
 
     public upsert(item: VisualizationItem, stableKey?: string): void {
         const key = stableKey ?? this.keyFor(item.source, item.name, item.id);
-        if (item.source === 'watch' && item.kind === 'image') {
-            this.items.set(key, {
-                ...item,
-                watchStatus: 'normal',
-                watchError: undefined
-            });
-            return;
-        }
-        this.items.set(key, item);
+        this.items.set(key, this.normalizeIncoming(item));
     }
 
     public addWatchExpression(expression: string): void {
@@ -114,7 +107,7 @@ export class VisualizationStore {
         return changed;
     }
 
-    public removeById(id: string): void {
+    public removeById(id: string): VisualizationItem | undefined {
         for (const [key, item] of this.items) {
             if (item.id !== id) { continue; }
             this.items.delete(key);
@@ -122,8 +115,9 @@ export class VisualizationStore {
                 this.watchExpressions.delete(item.name);
                 this.watchIds.delete(item.name);
             }
-            return;
+            return item;
         }
+        return undefined;
     }
 
     public reorder(orderedIds: readonly string[]): void {
@@ -151,6 +145,8 @@ export class VisualizationStore {
 
     public clearItems(): void {
         this.items.clear();
+        this.watchExpressions.clear();
+        this.watchIds.clear();
     }
 
     public clearDebugItems(): boolean {
@@ -172,6 +168,17 @@ export class VisualizationStore {
         return this.watchExpressions.size > 0;
     }
 
+    private normalizeIncoming(item: VisualizationItem): VisualizationItem {
+        if (item.source === 'watch' && item.kind === 'image') {
+            return {
+                ...item,
+                watchStatus: 'normal',
+                watchError: undefined
+            };
+        }
+        return item;
+    }
+
     private keyFor(source: VisualizationSource, name: string, id: string): string {
         return source === 'file' ? `file:${id}` : `${source}:${name}`;
     }
@@ -188,7 +195,8 @@ export class VisualizationStore {
         return current.width === incoming.width && current.height === incoming.height &&
             current.channels === incoming.channels && current.dtype === incoming.dtype &&
             current.channelOrder === incoming.channelOrder &&
-            current.contentFingerprint === incoming.contentFingerprint;
+            Boolean(current.contentFingerprint && incoming.contentFingerprint &&
+                current.contentFingerprint === incoming.contentFingerprint);
     }
 
     private retainStableDebugItem(current: VisualizationItem, incoming: VisualizationItem): VisualizationItem {

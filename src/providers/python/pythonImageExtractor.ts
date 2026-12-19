@@ -41,8 +41,11 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
             const outputDtype = this.outputDtype(metadata.dtype);
             const transformedArray = this.applyLayout(this.arrayExpression(target.expression), layout);
             const requiresConversion = outputDtype === 'uint8' && !this.isUint8(metadata.dtype);
-            const dataExpression = requiresConversion
-                ? this.normalizeToUint8(transformedArray)
+            const conversion = requiresConversion
+                ? await this.resolveUint8Conversion(transformedArray, layout, metadata.dtype, context)
+                : undefined;
+            const dataExpression = conversion
+                ? this.convertToUint8(transformedArray, conversion)
                 : `__import__('numpy').asarray(${transformedArray})`;
             const bytesPerSample = this.bytesPerSample(outputDtype);
             const expectedBytes = layout.width * layout.height * layout.channels * bytesPerSample;
@@ -52,12 +55,12 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
             const typeDetails = [target.type, metadata.dtype, metadata.device, shapeInfo].filter(Boolean).join(' | ');
             const dataSource: DapImageDataSource = {
                 kind: 'dap',
-                expression: requiresConversion ? transformedArray : dataExpression,
+                expression: conversion ? transformedArray : dataExpression,
                 frameId: context.frameId,
                 byteLength: expectedBytes,
-                conversion: requiresConversion ? 'normalize-uint8' : undefined
+                conversion
             };
-            const channelOrder = layout.channels === 1 ? 'gray' : this.channelOrder;
+            const channelOrder = this.resolveChannelOrder(layout.channels);
             const contentFingerprint = await fingerprintDapImage(context.dap, {
                 width: layout.width,
                 height: layout.height,
@@ -148,7 +151,41 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
         }
     }
 
-    private normalizeToUint8(arrayExpression: string): string {
+    private async resolveUint8Conversion(
+        transformedArray: string,
+        layout: ImageLayout,
+        sourceDtype: string | undefined,
+        context: ExtractionContext
+    ): Promise<NonNullable<DapImageDataSource['conversion']>> {
+        if (!this.isFloatDtype(sourceDtype)) { return 'clamp-uint8'; }
+        const stepY = Math.max(1, Math.ceil(layout.height / 64));
+        const stepX = Math.max(1, Math.ceil(layout.width / 64));
+        const sampleSlice = layout.channels === 1
+            ? `(${transformedArray})[::${stepY},::${stepX}]`
+            : `(${transformedArray})[::${stepY},::${stepX},:]`;
+        const probeExpression =
+            `(lambda a: '1' if (a.size and float(a.min()) >= 0 and float(a.max()) <= 1) else '0')(${sampleSlice})`;
+        try {
+            const probeResult = await context.dap.evaluate(probeExpression, context.frameId, 'watch');
+            const token = unwrapDebuggerString(probeResult.result);
+            if (token === '1') { return 'scale-255-uint8'; }
+            if (token === '0') { return 'clamp-uint8'; }
+        } catch {
+            // Fall back to per-request range detection if the adapter rejects the probe.
+        }
+        return 'normalize-uint8';
+    }
+
+    private convertToUint8(
+        arrayExpression: string,
+        conversion: NonNullable<DapImageDataSource['conversion']>
+    ): string {
+        if (conversion === 'scale-255-uint8') {
+            return `__import__('numpy').clip((${arrayExpression}) * 255, 0, 255).astype('uint8')`;
+        }
+        if (conversion === 'clamp-uint8') {
+            return `__import__('numpy').clip((${arrayExpression}), 0, 255).astype('uint8')`;
+        }
         return `(lambda a: __import__('numpy').clip(` +
             `(a * 255 if a.dtype.kind == 'f' and a.size and float(a.min()) >= 0 and float(a.max()) <= 1 else a), ` +
             `0, 255).astype('uint8'))(${arrayExpression})`;
@@ -165,7 +202,20 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
         return normalized === 'uint8' || normalized.endsWith('.uint8');
     }
 
+    private isFloatDtype(sourceDtype: string | undefined): boolean {
+        return String(sourceDtype ?? '').toLowerCase().includes('float');
+    }
+
     private bytesPerSample(dtype: ScalarType): number {
         return dtype === 'uint16' ? 2 : 1;
+    }
+
+    private resolveChannelOrder(channels: number): ChannelOrder {
+        if (channels === 1) { return 'gray'; }
+        if (channels === 4) {
+            if (this.channelOrder === 'rgb' || this.channelOrder === 'rgba') { return 'rgba'; }
+            if (this.channelOrder === 'bgr' || this.channelOrder === 'bgra') { return 'bgra'; }
+        }
+        return this.channelOrder;
     }
 }

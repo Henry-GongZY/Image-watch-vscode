@@ -168,6 +168,7 @@ export class ImageWatchPanel {
         this.removalVersion++;
         this.pendingDebugSync = undefined;
         this.pendingWatchRefresh = false;
+        this.watchTypeHints.clear();
         this.store.clearItems();
         this.fileImageData.clear();
         this.postItems();
@@ -212,6 +213,10 @@ export class ImageWatchPanel {
             this.postItems();
             return;
         }
+        if (!isDebugSessionStopped(session.id)) {
+            vscode.window.showInformationMessage('Pause the debugger before refreshing watch expressions.');
+            return;
+        }
 
         await this.runDebugOperation(async () => {
             this.postStatus('Refreshing...');
@@ -222,6 +227,17 @@ export class ImageWatchPanel {
                 this.postItems();
 
                 for (const expression of expressions) {
+                    if (removalVersion !== this.removalVersion) { return; }
+                    if (!isDebugSessionStopped(session.id)) {
+                        for (const remaining of expressions) {
+                            const existing = this.store.list().find(item => item.source === 'watch' && item.name === remaining);
+                            if (existing?.kind === 'image' && existing.watchStatus === 'refreshing') {
+                                this.store.setWatchStatus(remaining, 'normal');
+                            }
+                        }
+                        this.postItems();
+                        return;
+                    }
                     try {
                         const item = await this.visualizationService.extractExpression(
                             expression,
@@ -229,7 +245,7 @@ export class ImageWatchPanel {
                             undefined,
                             this.watchTypeHints.get(expression)
                         );
-                        if (removalVersion !== this.removalVersion) { return; }
+                        if (removalVersion !== this.removalVersion || !isDebugSessionStopped(session.id)) { return; }
                         if (!item) {
                             this.store.setWatchStatus(
                                 expression,
@@ -237,10 +253,10 @@ export class ImageWatchPanel {
                                 'Expression did not resolve to a supported image.'
                             );
                         } else {
-                            this.store.upsert(item, `watch:${expression}`);
+                            this.store.reconcileItem(`watch:${expression}`, item);
                         }
                     } catch (error) {
-                        if (removalVersion !== this.removalVersion) { return; }
+                        if (removalVersion !== this.removalVersion || !isDebugSessionStopped(session.id)) { return; }
                         this.store.setWatchStatus(expression, 'error', this.errorMessage(error));
                     }
                     this.postItems();
@@ -267,7 +283,8 @@ export class ImageWatchPanel {
             case 'removeImage':
                 if (typeof message.id === 'string') {
                     this.removalVersion++;
-                    this.store.removeById(message.id);
+                    const removed = this.store.removeById(message.id);
+                    if (removed?.source === 'watch') { this.watchTypeHints.delete(removed.name); }
                     this.fileImageData.remove(message.id);
                     this.postItems();
                 }
@@ -399,10 +416,6 @@ export class ImageWatchPanel {
             this.postItems();
             return;
         }
-        if (!isDebugSessionStopped(session.id)) {
-            this.pendingWatchRefresh = false;
-            return;
-        }
         this.store.setWatchStatus(normalized, 'refreshing');
         this.postItems();
         this.postStatus(`Fetching ${normalized}...`);
@@ -416,7 +429,7 @@ export class ImageWatchPanel {
                 );
                 if (removalVersion !== this.removalVersion) { return; }
                 if (item) {
-                    this.store.upsert(item, `watch:${normalized}`);
+                    this.store.reconcileItem(`watch:${normalized}`, item);
                 } else {
                     this.store.setWatchStatus(
                         normalized,

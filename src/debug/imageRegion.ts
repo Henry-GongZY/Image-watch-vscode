@@ -60,11 +60,15 @@ export async function readDapImageRegion(
     const slicedExpression = channels === 1
         ? `(${source.expression})[${region.y}:${endY}:${stepY},${region.x}:${endX}:${stepX}]`
         : `(${source.expression})[${region.y}:${endY}:${stepY},${region.x}:${endX}:${stepX},:]`;
-    const arrayExpression = source.conversion === 'normalize-uint8'
-        ? `(lambda a: __import__('numpy').clip(` +
-            `(a * 255 if a.dtype.kind == 'f' and a.size and float(a.min()) >= 0 and float(a.max()) <= 1 else a), ` +
-            `0, 255).astype('uint8'))(${slicedExpression})`
-        : slicedExpression;
+    const arrayExpression = source.conversion === 'scale-255-uint8'
+        ? `__import__('numpy').clip((${slicedExpression}) * 255, 0, 255).astype('uint8')`
+        : source.conversion === 'clamp-uint8'
+            ? `__import__('numpy').clip((${slicedExpression}), 0, 255).astype('uint8')`
+            : source.conversion === 'normalize-uint8'
+                ? `(lambda a: __import__('numpy').clip(` +
+                    `(a * 255 if a.dtype.kind == 'f' and a.size and float(a.min()) >= 0 and float(a.max()) <= 1 else a), ` +
+                    `0, 255).astype('uint8'))(${slicedExpression})`
+                : slicedExpression;
     const byteExpression = `__import__('numpy').ascontiguousarray(${arrayExpression}).view('uint8')`;
     const expectedBytes = region.width * region.height * channels * bytesPerSample(dtype);
 

@@ -106,7 +106,7 @@ export class DebugVariablesView implements vscode.TreeDataProvider<DebugVariable
         try {
             const variables = await new DapClient(session).getVariables(node.variable.variablesReference, MAX_CHILDREN);
             return variables
-                .filter(variable => this.isDisplayable(variable))
+                .filter(variable => this.isDisplayableChild(variable))
                 .map(variable => ({
                     sessionId: node.sessionId,
                     variable,
@@ -124,6 +124,20 @@ export class DebugVariablesView implements vscode.TreeDataProvider<DebugVariable
             (variable.variablesReference > 0 && IDENTIFIER.test(variable.name));
     }
 
+    private isDisplayableChild(variable: DapVariable): boolean {
+        if (this.isSupportedImage(variable)) { return true; }
+        if (variable.variablesReference <= 0) { return false; }
+        const name = variable.name.trim();
+        if (!name || /^(?:special|function|class|protected|private)\s+variables$|^\[(?:raw view|statics|members)\]$|^(?:len\(\)|__.*)$/i.test(name)) {
+            return false;
+        }
+        return Boolean(variable.evaluateName?.trim()) ||
+            IDENTIFIER.test(name) ||
+            /^\[\d+\]$/.test(name) ||
+            /^-?\d+$/.test(name) ||
+            /^(['"]).*\1$/.test(name);
+    }
+
     private isSupportedImage(variable: DapVariable): boolean {
         return SUPPORTED_IMAGE_TYPE.test(variable.type ?? '');
     }
@@ -134,10 +148,14 @@ export class DebugVariablesView implements vscode.TreeDataProvider<DebugVariable
 
     private childExpression(parentExpression: string, parent: DapVariable, child: DapVariable): string {
         if (child.evaluateName?.trim()) { return child.evaluateName.trim(); }
-        if (/^\[\d+\]$/.test(child.name)) { return `${parentExpression}${child.name}`; }
+        const name = child.name.trim();
+        if (/^\[\d+\]$/.test(name)) { return `${parentExpression}${name}`; }
+        if (/^-?\d+$/.test(name) || /^(['"]).*\1$/.test(name)) {
+            return `${parentExpression}[${name}]`;
+        }
         const accessor = /\*\s*(?:const|volatile)?\s*$/.test(parent.type ?? '') ? '->' : '.';
-        return IDENTIFIER.test(child.name)
-            ? `${parentExpression}${accessor}${child.name}`
-            : `${parentExpression}[${JSON.stringify(child.name)}]`;
+        return IDENTIFIER.test(name)
+            ? `${parentExpression}${accessor}${name}`
+            : `${parentExpression}[${JSON.stringify(name)}]`;
     }
 }

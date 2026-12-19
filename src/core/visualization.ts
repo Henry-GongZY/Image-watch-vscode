@@ -33,6 +33,7 @@ export interface NativeImageBuffer {
     thumbnailHeight?: number;
     thumbnailStepX?: number;
     thumbnailStepY?: number;
+    matTypeCode?: number;
 }
 
 export interface DapImageDataSource {
@@ -40,7 +41,7 @@ export interface DapImageDataSource {
     expression: string;
     frameId: number;
     byteLength: number;
-    conversion?: 'normalize-uint8';
+    conversion?: 'normalize-uint8' | 'scale-255-uint8' | 'clamp-uint8';
     /** Direct debugger memory backing for native containers such as cv::Mat. */
     memoryReference?: string;
     byteOffset?: number;

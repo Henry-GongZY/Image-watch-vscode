@@ -1,7 +1,11 @@
 require('./vscode-stub');
 const { NumpyExtractor } = require('../out/providers/python/numpyExtractor');
+const { PillowExtractor } = require('../out/providers/python/pillowExtractor');
+const { TorchTensorExtractor } = require('../out/providers/python/torchTensorExtractor');
 const { OpenCvMatExtractor } = require('../out/providers/cpp/openCvMatExtractor');
 const { CppVisualizationProvider } = require('../out/providers/cpp/cppProvider');
+const { DapClient, DapRequestTimeoutError, DapTargetRunningError } = require('../out/debug/dapClient');
+const { DebugVariablesView } = require('../out/debug/debugVariablesView');
 const { readMemoryBytes } = require('../out/debug/memory');
 const { readDapImageRegion } = require('../out/debug/imageRegion');
 const {
@@ -723,4 +727,492 @@ addTest('reads native C++ Mat regions using row stride and byte offset', async (
     assertEqual(calls[0].memoryReference, 'mat-data');
     assertEqual(calls[0].offset, 15);
     assertEqual(calls[0].count, 6);
+});
+
+addTest('emits rgba for 4-channel Pillow/Torch images and bgra for 4-channel NumPy images', async () => {
+    const raw = Buffer.alloc(2 * 2 * 4, 128);
+    const cases = [
+        { extractor: new PillowExtractor(), type: 'PIL.Image.Image', shape: [2, 2, 4], expected: 'rgba' },
+        { extractor: new TorchTensorExtractor(), type: 'torch.Tensor', shape: [4, 2, 2], expected: 'rgba' },
+        { extractor: new NumpyExtractor(), type: 'numpy.ndarray', shape: [2, 2, 4], expected: 'bgra' }
+    ];
+    for (const testCase of cases) {
+        const dap = {
+            session: { id: `py-ch4-${testCase.extractor.id}`, type: 'debugpy' },
+            async evaluate(expression) {
+                if (expression.includes("'shape'")) {
+                    return { result: JSON.stringify({ shape: testCase.shape, dtype: 'uint8' }) };
+                }
+                return { result: '<memory>', memoryReference: 'py-ch4' };
+            },
+            async readMemory(_ref, count, offset = 0) {
+                return { data: raw.subarray(offset, offset + count).toString('base64') };
+            }
+        };
+        const item = await testCase.extractor.extract(
+            { expression: 'rgba_img', type: testCase.type },
+            makeContext(dap)
+        );
+        assert(item, `${testCase.extractor.id} should extract 4-channel image`);
+        assertEqual(item.channels, 4, `${testCase.extractor.id} channels`);
+        assertEqual(item.channelOrder, testCase.expected, `${testCase.extractor.id} channelOrder`);
+    }
+});
+
+addTest('evaluates channels and elemSize1 when OpenCV watch target omits flags child', async () => {
+    const evaluated = [];
+    const dap = {
+        session: { id: 'cpp-no-flags-watch', type: 'cppvsdbg' },
+        async getVariables() { return []; },
+        async evaluate(expression) {
+            evaluated.push(expression);
+            if (expression.includes('.rows')) { return { result: '2' }; }
+            if (expression.includes('.cols')) { return { result: '2' }; }
+            if (expression.includes('.channels()')) { return { result: '3' }; }
+            if (expression.includes('.elemSize1()')) { return { result: '1' }; }
+            if (expression.includes('.step[0]')) { return { result: '6' }; }
+            if (expression.includes('.data')) { return { result: '0x2000', memoryReference: '0x2000' }; }
+            throw new Error(`unexpected evaluate: ${expression}`);
+        },
+        async readMemory(_ref, count) {
+            return { data: Buffer.alloc(count, 42).toString('base64') };
+        }
+    };
+
+    const item = await new OpenCvMatExtractor().extract(
+        { expression: 'bgr_watch', type: 'cv::Mat', variablesReference: 0 },
+        makeContext(dap)
+    );
+    assert(item, 'watch expression without flags should still extract');
+    assertEqual(item.channels, 3, 'channels should come from .channels() instead of flags=0 default');
+    assertEqual(item.channelOrder, 'bgr');
+    assert(evaluated.some(expr => expr.includes('.channels()')), 'must evaluate .channels()');
+    assert(evaluated.some(expr => expr.includes('.elemSize1()')), 'must evaluate .elemSize1()');
+});
+
+addTest('rejects 16-bit OpenCV watch and scan targets instead of defaulting missing flags to uint8', async () => {
+    const watchDap = {
+        session: { id: 'cpp-no-flags-u16-watch', type: 'cppdbg' },
+        async getVariables() { return []; },
+        async evaluate(expression) {
+            if (expression.includes('.rows')) { return { result: '2' }; }
+            if (expression.includes('.cols')) { return { result: '2' }; }
+            if (expression.includes('.channels()')) { return { result: '3' }; }
+            if (expression.includes('.elemSize1()')) { return { result: '2' }; }
+            throw new Error(`unexpected evaluate: ${expression}`);
+        }
+    };
+    const watchItem = await new OpenCvMatExtractor().extract(
+        { expression: 'u16_mat', type: 'cv::Mat', variablesReference: 0 },
+        makeContext(watchDap)
+    );
+    assertEqual(watchItem, null, '16-bit watch Mat without flags must be rejected');
+
+    const scanDap = {
+        session: { id: 'cpp-no-flags-u16-scan', type: 'cppdbg' },
+        async getVariables() {
+            return [
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'channels', value: '3', variablesReference: 0 },
+                { name: 'step', value: '12', variablesReference: 0 },
+                { name: 'data', value: '0x2000', variablesReference: 0, memoryReference: '0x2000' }
+            ];
+        },
+        async evaluate() { throw new Error('scan must not evaluate'); }
+    };
+    const scanContext = makeContext(scanDap);
+    scanContext.source = 'scan';
+    const scanItem = await new OpenCvMatExtractor().extract(
+        { expression: 'u16_scan_mat', type: 'cv::Mat', variablesReference: 10 },
+        scanContext
+    );
+    assertEqual(scanItem, null, '16-bit scan Mat without flags must not be misread as uint8');
+
+    const explicitZeroFlagsDap = {
+        session: { id: 'cpp-explicit-zero-flags', type: 'cppdbg' },
+        async getVariables() {
+            return [
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'flags', value: '0', variablesReference: 0 },
+                { name: 'step', value: '2', variablesReference: 0 },
+                { name: 'data', value: '0x2000', variablesReference: 0, memoryReference: '0x2000' }
+            ];
+        },
+        async readMemory(_ref, count) {
+            return { data: Buffer.alloc(count, 9).toString('base64') };
+        }
+    };
+    const zeroFlagsContext = makeContext(explicitZeroFlagsDap);
+    zeroFlagsContext.source = 'scan';
+    const grayItem = await new OpenCvMatExtractor().extract(
+        { expression: 'gray_mat', type: 'cv::Mat', variablesReference: 11 },
+        zeroFlagsContext
+    );
+    assert(grayItem, 'explicit flags=0 should still decode CV_8UC1');
+    assertEqual(grayItem.channels, 1);
+});
+
+addTest('serializes DapClient requests across separate instances for the same debug session', async () => {
+    const sessionId = 'dap-shared-queue-session';
+    pauseDebugSession(sessionId);
+    const events = [];
+    let releaseFirst;
+    let firstInFlight = false;
+    const session = {
+        id: sessionId,
+        type: 'debugpy',
+        customRequest(command, args) {
+            events.push(`start:${args.expression}`);
+            if (args.expression === 'first') {
+                firstInFlight = true;
+                return new Promise(resolve => {
+                    releaseFirst = () => {
+                        firstInFlight = false;
+                        events.push('end:first');
+                        resolve({ result: '1' });
+                    };
+                });
+            }
+            assert(!firstInFlight, 'second request started before first settled');
+            events.push(`end:${args.expression}`);
+            return Promise.resolve({ result: '2' });
+        }
+    };
+
+    const clientA = new DapClient(session);
+    const clientB = new DapClient(session);
+    const first = clientA.evaluate('first', 1);
+    const second = clientB.evaluate('second', 1);
+    await new Promise(resolve => setImmediate(resolve));
+    assertEqual(events.join(','), 'start:first', 'second client must wait behind first client');
+    releaseFirst();
+    await Promise.all([first, second]);
+    assertEqual(events.join(','), 'start:first,end:first,start:second,end:second');
+
+    // Separate debug sessions must remain independent and not block each other.
+    const otherSessionId = 'dap-independent-session';
+    pauseDebugSession(otherSessionId);
+    let releaseA;
+    let otherCompleted = false;
+    const sessionA = {
+        id: sessionId,
+        type: 'debugpy',
+        customRequest: () => new Promise(resolve => { releaseA = () => resolve({ result: 'a' }); })
+    };
+    const sessionB = {
+        id: otherSessionId,
+        type: 'debugpy',
+        customRequest: async () => { otherCompleted = true; return { result: 'b' }; }
+    };
+    const pendingA = new DapClient(sessionA).evaluate('slow', 1);
+    await new DapClient(sessionB).evaluate('fast', 1);
+    assert(otherCompleted, 'different session should not be blocked');
+    releaseA();
+    await pendingA;
+
+    // A timed-out request must hold the session queue until its underlying call finishes.
+    let releaseHung;
+    let nextStarted = false;
+    const timeoutSession = {
+        id: 'dap-timeout-queue-session',
+        type: 'debugpy',
+        customRequest(_cmd, args) {
+            if (args.expression === 'hung') {
+                return new Promise(resolve => { releaseHung = () => resolve({ result: 'late' }); });
+            }
+            nextStarted = true;
+            return Promise.resolve({ result: 'after-timeout' });
+        }
+    };
+    pauseDebugSession(timeoutSession.id);
+    let timedOut = false;
+    const hungPromise = new DapClient(timeoutSession)
+        .request('evaluate', { expression: 'hung', frameId: 1 }, 'hung', 10)
+        .catch(error => { timedOut = error instanceof DapRequestTimeoutError; });
+    const afterPromise = new DapClient(timeoutSession).evaluate('next', 1);
+    await hungPromise;
+    assert(timedOut, 'first request should time out');
+    await new Promise(resolve => setImmediate(resolve));
+    assert(!nextStarted, 'queued request must wait until hung adapter request settles');
+    releaseHung();
+    await afterPromise;
+    assert(nextStarted, 'queued request should run once hung request settles');
+});
+
+addTest('falls back to 256 KiB chunks when readMemory rejects oversized requests', async () => {
+    const totalBytes = 512 * 1024;
+    const raw = Buffer.alloc(totalBytes);
+    for (let i = 0; i < totalBytes; i++) { raw[i] = i & 0xff; }
+
+    const calls = [];
+    const reader = {
+        async readMemory(_ref, count, offset = 0) {
+            calls.push({ count, offset });
+            if (count > 256 * 1024) {
+                throw new Error('readMemory count exceeds adapter limit');
+            }
+            return { data: raw.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+
+    const bytes = await readMemoryBytes(reader, 'large-buf', totalBytes);
+    assert(bytes, 'fallback read should succeed');
+    assertEqual(Buffer.from(bytes).compare(raw), 0, 'fallback bytes must match exact payload');
+    assertEqual(calls.map(c => `${c.offset}:${c.count}`).join(','),
+        `0:${512 * 1024},0:${256 * 1024},${256 * 1024}:${256 * 1024}`);
+
+    // Target-running and timeout errors must propagate immediately without retrying.
+    let runningCalls = 0;
+    let runningThrew = false;
+    try {
+        await readMemoryBytes({
+            async readMemory() { runningCalls++; throw new DapTargetRunningError('readMemory'); }
+        }, 'large-buf', totalBytes);
+    } catch (error) {
+        runningThrew = error instanceof DapTargetRunningError;
+    }
+    assert(runningThrew && runningCalls === 1, 'DapTargetRunningError must not trigger chunk fallback');
+
+    // Small reads (<= 256 KiB) must not retry identically on truncation.
+    let smallCalls = 0;
+    const smallResult = await readMemoryBytes({
+        async readMemory() { smallCalls++; return { data: Buffer.from([1]).toString('base64') }; }
+    }, 'small-buf', 16);
+    assertEqual(smallResult, null);
+    assertEqual(smallCalls, 1, 'small truncated read must not retry with identical count');
+});
+
+addTest('expands nested list, dict, and vector containers in DebugVariablesView while skipping synthetic groups', async () => {
+    const sessionId = 'debug-vars-nested-session';
+    pauseDebugSession(sessionId);
+    const session = {
+        id: sessionId,
+        type: 'debugpy',
+        async customRequest(command, args) {
+            if (command === 'threads') { return { threads: [{ id: 1 }] }; }
+            if (command === 'stackTrace') { return { stackFrames: [{ id: 10 }] }; }
+            if (command === 'scopes') { return { scopes: [{ name: 'Locals', variablesReference: 1, expensive: false }] }; }
+            if (command === 'variables') {
+                if (args.variablesReference === 1) {
+                    return {
+                        variables: [
+                            { name: 'debug_image_registry', type: 'dict', variablesReference: 2 },
+                            { name: 'history', type: 'list', variablesReference: 3 },
+                            { name: 'special variables', type: '', variablesReference: 99 }
+                        ]
+                    };
+                }
+                if (args.variablesReference === 2) {
+                    return {
+                        variables: [
+                            { name: "'primary'", type: 'DebugFrame', variablesReference: 20 },
+                            { name: "'batch'", type: 'dict', variablesReference: 21, evaluateName: "debug_image_registry['batch']" },
+                            { name: 'special variables', type: '', variablesReference: 98 },
+                            { name: 'len()', type: 'int', variablesReference: 0 }
+                        ]
+                    };
+                }
+                if (args.variablesReference === 3) {
+                    return {
+                        variables: [
+                            { name: '0', type: 'DebugFrame', variablesReference: 30 },
+                            { name: '[1]', type: 'DebugFrame', variablesReference: 31 },
+                            { name: 'function variables', type: '', variablesReference: 97 },
+                            { name: '__class__', type: 'type', variablesReference: 96 }
+                        ]
+                    };
+                }
+                if (args.variablesReference === 20) {
+                    return {
+                        variables: [
+                            { name: 'image', type: 'numpy.ndarray', variablesReference: 200 }
+                        ]
+                    };
+                }
+            }
+            throw new Error(`unexpected request: ${command} ${JSON.stringify(args)}`);
+        }
+    };
+
+    const view = new DebugVariablesView();
+    await view.refresh(session);
+    const roots = await view.getChildren();
+    assertEqual(roots.map(n => n.variable.name).join(','), 'debug_image_registry,history',
+        'root view should include container variables and skip synthetic groups');
+
+    const dictChildren = await view.getChildren(roots[0]);
+    assertEqual(dictChildren.map(n => n.variable.name).join(','), "'primary','batch'",
+        'dict children should keep quoted keys and filter synthetic entries');
+    assertEqual(dictChildren[0].expression, "debug_image_registry['primary']");
+    assertEqual(dictChildren[1].expression, "debug_image_registry['batch']");
+
+    const frameChildren = await view.getChildren(dictChildren[0]);
+    assertEqual(frameChildren.length, 1);
+    assertEqual(frameChildren[0].expression, "debug_image_registry['primary'].image");
+
+    const listChildren = await view.getChildren(roots[1]);
+    assertEqual(listChildren.map(n => n.variable.name).join(','), '0,[1]',
+        'list/vector children should expose numeric and bracketed indices');
+    assertEqual(listChildren[0].expression, 'history[0]');
+    assertEqual(listChildren[1].expression, 'history[1]');
+});
+
+addTest('resolves lazy Python float image scaling once per image instead of per tile', async () => {
+    const unitCalls = [];
+    const unitDap = {
+        session: { id: 'py-float-unit', type: 'debugpy' },
+        async evaluate(expression) {
+            unitCalls.push(expression);
+            if (expression.includes("'shape'")) {
+                return { result: JSON.stringify({ shape: [4000, 4000, 3], dtype: 'float32' }) };
+            }
+            if (expression.includes("float(a.min()) >= 0 and float(a.max()) <= 1")) {
+                return { result: "'1'" };
+            }
+            return { result: '<memory>', memoryReference: 'float-unit-buf' };
+        },
+        async readMemory(_ref, count) {
+            return { data: Buffer.alloc(count, 10).toString('base64') };
+        }
+    };
+    const unitItem = await new NumpyExtractor().extract(
+        { expression: 'unit_float_img', type: 'numpy.ndarray' },
+        makeContext(unitDap)
+    );
+    assert(unitItem);
+    assertEqual(unitItem.encoding, 'dap');
+    assertEqual(unitItem.dataSource.conversion, 'scale-255-uint8');
+
+    const tileCalls = [];
+    const tileDap = {
+        async evaluate(expression) {
+            tileCalls.push(expression);
+            return { result: '<memory>', memoryReference: 'tile-mem' };
+        },
+        async readMemory(_ref, count) {
+            return { data: Buffer.alloc(count, 20).toString('base64') };
+        }
+    };
+    await readDapImageRegion(tileDap, unitItem.dataSource, { x: 0, y: 0, width: 4, height: 4 }, 3, 'uint8');
+    assert(tileCalls[0].includes('* 255') && !tileCalls[0].includes('a.min()'),
+        'unit float tile read must apply fixed * 255 scaling without per-tile min/max');
+
+    // A [0, 255] float32 image must resolve to clamp-uint8 so dark tiles never get multiplied by 255.
+    const hdrDap = {
+        session: { id: 'py-float-255', type: 'debugpy' },
+        async evaluate(expression) {
+            if (expression.includes("'shape'")) {
+                return { result: JSON.stringify({ shape: [4000, 4000, 3], dtype: 'float32' }) };
+            }
+            if (expression.includes("float(a.min()) >= 0 and float(a.max()) <= 1")) {
+                return { result: "'0'" };
+            }
+            return { result: '<memory>', memoryReference: 'float-255-buf' };
+        },
+        async readMemory(_ref, count) {
+            return { data: Buffer.alloc(count, 10).toString('base64') };
+        }
+    };
+    const hdrItem = await new NumpyExtractor().extract(
+        { expression: 'byte_range_float_img', type: 'numpy.ndarray' },
+        makeContext(hdrDap)
+    );
+    assert(hdrItem);
+    assertEqual(hdrItem.dataSource.conversion, 'clamp-uint8');
+    tileCalls.length = 0;
+    await readDapImageRegion(tileDap, hdrItem.dataSource, { x: 0, y: 0, width: 4, height: 4 }, 3, 'uint8');
+    assert(!tileCalls[0].includes('* 255') && !tileCalls[0].includes('a.min()'),
+        'non-unit float tile read must clamp directly without per-tile * 255 scaling');
+
+    // Non-float int32 images should use clamp-uint8 directly without issuing a float range probe.
+    const intCalls = [];
+    const intDap = {
+        session: { id: 'py-int32', type: 'debugpy' },
+        async evaluate(expression) {
+            intCalls.push(expression);
+            if (expression.includes("'shape'")) {
+                return { result: JSON.stringify({ shape: [6000, 6000, 1], dtype: 'int32' }) };
+            }
+            return { result: '<memory>', memoryReference: 'int32-buf' };
+        },
+        async readMemory(_ref, count) {
+            return { data: Buffer.alloc(count, 5).toString('base64') };
+        }
+    };
+    const intItem = await new NumpyExtractor().extract(
+        { expression: 'int_img', type: 'numpy.ndarray' },
+        makeContext(intDap)
+    );
+    assert(intItem);
+    assertEqual(intItem.dataSource.conversion, 'clamp-uint8');
+    assert(!intCalls.some(expr => expr.includes('a.min()')), 'int32 should not run float range probe');
+});
+
+addTest('uses OpenCV 5 typeCode for GpuMat operations and never returns thumbnail cache for same-size ROI', async () => {
+    const evaluateCalls = [];
+    let currentHostByte = 0x11;
+    const width = 20000;
+    const height = 20000;
+    const dap = {
+        session: { id: 'opencv5-gpu-roi-session', type: 'cppdbg' },
+        async getLoadedModules() { return ['libopencv_core.so', 'libopencv_cudawarping.so']; },
+        async getVariables() {
+            return [
+                { name: 'rows', value: String(height), variablesReference: 0 },
+                { name: 'cols', value: String(width), variablesReference: 0 },
+                // OpenCV 5 CV_8UC3: 0x42ff4040 -> typeCode = (3 - 1) << 5 = 64.
+                { name: 'flags', value: '1124024384', variablesReference: 0 },
+                { name: 'step', value: String(width * 3), variablesReference: 0 },
+                { name: 'data', value: '0xDEADBEEF', variablesReference: 0, memoryReference: 'gpu-dev' }
+            ];
+        },
+        async evaluate(expression) {
+            evaluateCalls.push(expression);
+            if (expression.includes('cv::fastMalloc')) { return { result: '0x8000' }; }
+            if (expression.includes('cv::cuda::resize')) {
+                currentHostByte = 0x11;
+                return { result: 'true' };
+            }
+            if (expression.includes('.download(')) {
+                currentHostByte = 0x77;
+                return { result: 'true' };
+            }
+            if (expression.includes('cv::fastFree')) { return { result: 'true' }; }
+            throw new Error(`unexpected evaluate: ${expression}`);
+        },
+        async readMemory(_ref, count) {
+            return { data: Buffer.alloc(count, currentHostByte).toString('base64') };
+        }
+    };
+
+    const extractor = new OpenCvMatExtractor();
+    const context = makeContext(dap);
+    context.source = 'scan';
+    const item = await extractor.extract(
+        { expression: 'cv5_gpu', type: 'cv::cuda::GpuMat', variablesReference: 91 },
+        context
+    );
+    assert(item);
+    assertEqual(item.dataSource.nativeBuffer.matTypeCode, 64, 'OpenCV 5 CV_8UC3 typeCode must be 64');
+    assert(evaluateCalls.some(expr => expr.includes('cv::Mat(1000, 1000, 64,')),
+        'OpenCV 5 thumbnail resize must pass typeCode 64');
+
+    // Request an exact 1000x1000 ROI (matching thumbnailWidth x thumbnailHeight) at non-zero offset.
+    pauseDebugSession(dap.session.id);
+    const session = makeDebugSession(dap);
+    const roi = await extractor.readImageRegion(item, session,
+        { x: 500, y: 500, width: 1000, height: 1000, stepX: 1, stepY: 1 });
+    assert(roi);
+    assertEqual(roi[0], 0x77, 'same-size GPU ROI must read freshly downloaded ROI bytes, not cached thumbnail');
+    assert(evaluateCalls.some(expr => expr.includes('rowRange(500, 1500)') && expr.includes('cv::Mat(1000, 1000, 64,')),
+        'OpenCV 5 ROI download must pass typeCode 64');
+
+    // Subsequent thumbnail request must still return the cached 0x11 thumbnail intact.
+    const thumb = await extractor.readImageRegion(item, session,
+        { x: 0, y: 0, width: 1000, height: 1000, stepX: 20, stepY: 20 });
+    assert(thumb);
+    assertEqual(thumb[0], 0x11, 'cached thumbnail must remain intact after ROI download');
+    await extractor.disposeSession(dap.session.id);
 });

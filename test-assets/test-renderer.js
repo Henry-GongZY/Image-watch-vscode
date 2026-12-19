@@ -1,7 +1,7 @@
 const { getImageRendererHelpersScript } = require('../out/webview/imageRendererScript');
 const { getViewportRendererScript } = require('../out/webview/viewportRendererScript');
 
-const helpers = new Function(`${getImageRendererHelpersScript()}; return { fillRgba, sampleValue, rawChannelValues, sampleToDisplayByte, prepareHiDpiCanvas };`)();
+const helpers = new Function(`${getImageRendererHelpersScript()}; return { fillRgba, sampleValue, rawChannelValues, sampleToDisplayByte, prepareHiDpiCanvas, pixelChannelValues };`)();
 const viewportRuntime = new Function(
     `${getImageRendererHelpersScript()}\n${getViewportRendererScript()}; ` +
     'return { createViewportRenderer, alignedTileDestination };'
@@ -269,6 +269,60 @@ test('uses the file region protocol for RAW display mode', () => {
         global.requestAnimationFrame = previousRequestAnimationFrame;
         global.cancelAnimationFrame = previousCancelAnimationFrame;
     }
+});
+
+test('keeps RGB order for 4-channel rgba and rgb payloads without swapping red and blue', () => {
+    const rawU8 = new Uint8Array([200, 100, 50, 180]);
+    for (const order of ['rgba', 'rgb']) {
+        const px = new Uint8Array(4);
+        helpers.fillRgba(px, rawU8, 4, order, 'uint8');
+        assertEqual(px[0], 200, `${order} R`);
+        assertEqual(px[1], 100, `${order} G`);
+        assertEqual(px[2], 50, `${order} B`);
+        assertEqual(px[3], 180, `${order} A`);
+    }
+
+    const rawU16 = new Uint8Array([0xff, 0xff, 0x00, 0x80, 0x00, 0x00, 0x80, 0x80]);
+    const pxU16 = new Uint8Array(4);
+    helpers.fillRgba(pxU16, rawU16, 4, 'rgba', 'uint16');
+    assertEqual(pxU16[0], 255, 'uint16 rgba R');
+    assertEqual(pxU16[1], 128, 'uint16 rgba G');
+    assertEqual(pxU16[2], 0, 'uint16 rgba B');
+    assertEqual(pxU16[3], 128, 'uint16 rgba A');
+
+    const pxBgr4 = new Uint8Array(4);
+    helpers.fillRgba(pxBgr4, new Uint8Array([50, 100, 200, 180]), 4, 'bgr', 'uint8');
+    assertEqual(pxBgr4[0], 200, '4-channel bgr R');
+    assertEqual(pxBgr4[1], 100, '4-channel bgr G');
+    assertEqual(pxBgr4[2], 50, '4-channel bgr B');
+    assertEqual(pxBgr4[3], 180, '4-channel bgr A');
+
+    assertEqual(
+        helpers.pixelChannelValues({ isFile: false, channels: 4, channelOrder: 'rgb' }, 200, 100, 50, 180).join(','),
+        '200,100,50,180',
+        'pixelChannelValues preserves RGB order for 4-channel rgb'
+    );
+    assertEqual(
+        helpers.pixelChannelValues({ isFile: false, channels: 4, channelOrder: 'bgra' }, 200, 100, 50, 180).join(','),
+        '50,100,200,180',
+        'pixelChannelValues keeps BGRA order for 4-channel bgra'
+    );
+});
+
+test('toggling heatmap before an image is active does not emit region requests', () => {
+    const requests = [];
+    const renderer = createViewportRenderer({
+        pane: { clientWidth: 400, clientHeight: 300 },
+        canvas: { style: {} },
+        pixelBar: { textContent: '' },
+        tooltip: { style: {} },
+        requestRegion: (image, region) => {
+            requests.push({ image, region });
+            return `req_${requests.length}`;
+        }
+    });
+    renderer.setHeatmap(true);
+    assertEqual(requests.length, 0, 'no region requests while idle');
 });
 
 console.log(`\nRenderer tests: ${passed} passed, ${failed} failed`);

@@ -1,3 +1,4 @@
+import { DapRequestTimeoutError, DapTargetRunningError } from './dapClient';
 import { DapReadMemoryResult } from './types';
 
 export interface MemoryReader {
@@ -29,7 +30,19 @@ export async function readMemoryBytes(
     let preferredChunkSize = Math.min(chunkSize, MAX_MEMORY_REQUEST_BYTES);
     while (offset < byteLength) {
         const count = Math.min(preferredChunkSize, byteLength - offset);
-        const response = await reader.readMemory(memoryReference, count, startOffset + offset);
+        let response: DapReadMemoryResult;
+        try {
+            response = await reader.readMemory(memoryReference, count, startOffset + offset);
+        } catch (error) {
+            if (error instanceof DapTargetRunningError || error instanceof DapRequestTimeoutError) {
+                throw error;
+            }
+            if (count > FALLBACK_MEMORY_CHUNK_BYTES && preferredChunkSize > FALLBACK_MEMORY_CHUNK_BYTES) {
+                preferredChunkSize = FALLBACK_MEMORY_CHUNK_BYTES;
+                continue;
+            }
+            throw error;
+        }
         const chunk = response.data ? Buffer.from(response.data, 'base64') : undefined;
         const readable = !!chunk && (response.unreadableBytes ?? 0) === 0 && chunk.length >= count;
         if (readable) {
@@ -43,7 +56,7 @@ export async function readMemoryBytes(
         // Some adapters reject a large request instead of returning a useful
         // error. Retry that same range at the conservative legacy size before
         // giving up. This keeps the fast path fast without losing portability.
-        if (preferredChunkSize > FALLBACK_MEMORY_CHUNK_BYTES) {
+        if (count > FALLBACK_MEMORY_CHUNK_BYTES && preferredChunkSize > FALLBACK_MEMORY_CHUNK_BYTES) {
             preferredChunkSize = FALLBACK_MEMORY_CHUNK_BYTES;
             continue;
         }

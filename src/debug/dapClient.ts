@@ -23,6 +23,8 @@ export class DapTargetRunningError extends Error {
     }
 }
 
+const sessionRequestTails = new Map<string, Promise<void>>();
+
 export class DapClient {
     private requestTail: Promise<void> = Promise.resolve();
 
@@ -38,11 +40,27 @@ export class DapClient {
         imageWatchLog(`[Image Watch][DAP] ${label} -> ${command}`, args);
 
         // DAP adapters generally process one request at a time while stopped.
-        // Keep the underlying request in the queue even if the UI-facing timeout
-        // fires, so a slow adapter cannot be flooded by concurrent scans.
-        const previous = this.requestTail;
+        // Share the queue per debug session so separate DapClient instances
+        // cannot flood a slow adapter concurrently, and keep timed-out requests
+        // in the queue until the underlying adapter call settles.
+        const sessionKey = typeof this.session.id === 'string' && this.session.id.length > 0
+            ? this.session.id
+            : null;
+        const previous = sessionKey
+            ? (sessionRequestTails.get(sessionKey) ?? Promise.resolve())
+            : this.requestTail;
         let release!: () => void;
-        this.requestTail = new Promise<void>(resolve => { release = resolve; });
+        const nextTail = new Promise<void>(resolve => { release = resolve; });
+        if (sessionKey) {
+            sessionRequestTails.set(sessionKey, nextTail);
+            void nextTail.then(() => {
+                if (sessionRequestTails.get(sessionKey) === nextTail) {
+                    sessionRequestTails.delete(sessionKey);
+                }
+            });
+        } else {
+            this.requestTail = nextTail;
+        }
 
         return await previous.then(async () => {
             if (STOPPED_ONLY_COMMANDS.has(command) && !isDebugSessionStopped(this.session.id)) {

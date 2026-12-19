@@ -652,8 +652,9 @@ function createViewportRenderer(options) {
   function setHeatmap(enabled) {
     const next = !!enabled;
     if (state.heatmap === next) return;
-    beginViewChange();
     state.heatmap = next;
+    if (!state.image) return;
+    beginViewChange();
     state.tileQueue.length = 0;
     state.pending.clear();
     state.tiles.clear();
