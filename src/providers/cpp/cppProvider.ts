@@ -87,7 +87,7 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
 
     private async extractTarget(target: ExtractionTarget, context: ExtractionContext): Promise<VisualizationItem | null> {
         for (const extractor of this.extractors) {
-            if (!extractor.canExtract(target)) { continue; }
+            if (!extractor.canExtract(target, context)) { continue; }
             const item = await extractor.extract(target, context);
             if (item) { return item; }
         }

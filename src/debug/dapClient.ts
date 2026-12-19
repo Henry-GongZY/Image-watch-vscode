@@ -1,13 +1,25 @@
 import * as vscode from 'vscode';
-import { isDebugSessionStopped } from './sessionState';
+import { getStoppedThreadId, isDebugSessionStopped } from './sessionState';
 import { DapEvaluateResult, DapReadMemoryResult, DapScope, DapVariable } from './types';
 import { imageWatchLog, imageWatchWarn } from './logger';
 
 export type EvaluationContext = 'watch' | 'hover' | 'repl' | 'clipboard';
 
-export const DEFAULT_DAP_REQUEST_TIMEOUT_MS = 3000;
+export const DEFAULT_DAP_REQUEST_TIMEOUT_MS = 10000;
+const MIN_DAP_REQUEST_TIMEOUT_MS = 1000;
+const MAX_DAP_REQUEST_TIMEOUT_MS = 120000;
 export const MAX_DAP_VARIABLES = 256;
 const STOPPED_ONLY_COMMANDS = new Set(['stackTrace', 'scopes', 'variables', 'evaluate', 'readMemory']);
+
+function getDefaultDapTimeoutMs(): number {
+    const configured = vscode.workspace
+        ?.getConfiguration?.('imageWatch')
+        ?.get<number>('dapRequestTimeoutMs');
+    if (typeof configured === 'number' && Number.isFinite(configured)) {
+        return Math.min(MAX_DAP_REQUEST_TIMEOUT_MS, Math.max(MIN_DAP_REQUEST_TIMEOUT_MS, Math.round(configured)));
+    }
+    return DEFAULT_DAP_REQUEST_TIMEOUT_MS;
+}
 
 export class DapRequestTimeoutError extends Error {
     public constructor(public readonly command: string, public readonly timeoutMs: number) {
@@ -34,7 +46,7 @@ export class DapClient {
         command: string,
         args: Record<string, unknown>,
         label: string,
-        timeoutMs = DEFAULT_DAP_REQUEST_TIMEOUT_MS
+        timeoutMs = getDefaultDapTimeoutMs()
     ): Promise<T> {
         const requestStarted = Date.now();
         imageWatchLog(`[Image Watch][DAP] ${label} -> ${command}`, args);
@@ -114,7 +126,7 @@ export class DapClient {
             threadId = activeItem.threadId;
             if ('frameId' in activeItem) { return activeItem.frameId; }
         } else {
-            threadId = await this.getFirstThreadId();
+            threadId = getStoppedThreadId(this.session.id) ?? await this.getFirstThreadId();
         }
 
         try {

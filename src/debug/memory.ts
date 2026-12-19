@@ -10,7 +10,15 @@ export const DEFAULT_MEMORY_CHUNK_BYTES = 1024 * 1024;
 // Keep the normal request count low, but fall back below when an adapter has a
 // smaller readMemory limit.
 export const MAX_MEMORY_REQUEST_BYTES = 1024 * 1024;
-const FALLBACK_MEMORY_CHUNK_BYTES = 256 * 1024;
+const FALLBACK_MEMORY_CHUNK_SIZES = [256 * 1024, 64 * 1024, 16 * 1024];
+
+function nextFallbackChunkSize(currentCount: number, preferredChunkSize: number): number | null {
+    const ceiling = Math.min(currentCount, preferredChunkSize);
+    for (const candidate of FALLBACK_MEMORY_CHUNK_SIZES) {
+        if (candidate < ceiling) { return candidate; }
+    }
+    return null;
+}
 
 export async function readMemoryBytes(
     reader: MemoryReader,
@@ -37,8 +45,9 @@ export async function readMemoryBytes(
             if (error instanceof DapTargetRunningError || error instanceof DapRequestTimeoutError) {
                 throw error;
             }
-            if (count > FALLBACK_MEMORY_CHUNK_BYTES && preferredChunkSize > FALLBACK_MEMORY_CHUNK_BYTES) {
-                preferredChunkSize = FALLBACK_MEMORY_CHUNK_BYTES;
+            const nextChunkSize = nextFallbackChunkSize(count, preferredChunkSize);
+            if (nextChunkSize !== null) {
+                preferredChunkSize = nextChunkSize;
                 continue;
             }
             throw error;
@@ -54,10 +63,11 @@ export async function readMemoryBytes(
         }
 
         // Some adapters reject a large request instead of returning a useful
-        // error. Retry that same range at the conservative legacy size before
-        // giving up. This keeps the fast path fast without losing portability.
-        if (count > FALLBACK_MEMORY_CHUNK_BYTES && preferredChunkSize > FALLBACK_MEMORY_CHUNK_BYTES) {
-            preferredChunkSize = FALLBACK_MEMORY_CHUNK_BYTES;
+        // error. Step down through smaller sizes (256 KiB -> 64 KiB -> 16 KiB)
+        // before giving up so strict adapters remain portable.
+        const nextChunkSize = nextFallbackChunkSize(count, preferredChunkSize);
+        if (nextChunkSize !== null) {
+            preferredChunkSize = nextChunkSize;
             continue;
         }
         return null;

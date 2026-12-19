@@ -60,12 +60,37 @@ export function isSupportedOpenCvChannels(channels: number): boolean {
     return IMAGE_CHANNELS.has(channels);
 }
 
+const EXCLUDED_OPENCV_HELPER_TYPE = /\b(?:UMat|SparseMat|MatExpr|MatSize|MatStep|MatAllocator|MatConstIterator|MatIterator|Matx\w*)\b/i;
+const SMART_POINTER_TYPE = /^(?:(?:const|volatile)\s+)*(?:std::(?:__1::)?(?:shared_ptr|unique_ptr)|cv::Ptr)\s*</i;
+
+function stripCppTypeQualifiers(type: string): string {
+    let normalized = type.trim();
+    let previous = '';
+    while (normalized !== previous) {
+        previous = normalized;
+        normalized = normalized
+            .replace(/^(?:const|volatile|struct|class)\s+/i, '')
+            .replace(/(?:\s*(?:const|volatile|\*|&)+)+$/i, '')
+            .trim();
+    }
+    return normalized;
+}
+
+export function isExcludedOpenCvHelperType(type?: string): boolean {
+    return Boolean(type && EXCLUDED_OPENCV_HELPER_TYPE.test(type));
+}
+
+export function isSmartPointerType(type?: string): boolean {
+    return Boolean(type && SMART_POINTER_TYPE.test(type.trim()));
+}
+
 export function isExplicitOpenCvMatType(type?: string): boolean {
     if (!type) { return false; }
-    if (/\b(?:UMat|SparseMat|MatExpr|MatSize|MatStep|MatAllocator|MatConstIterator|MatIterator|Matx\w*)\b/i.test(type)) {
+    const normalized = stripCppTypeQualifiers(type);
+    if (!normalized || isExcludedOpenCvHelperType(normalized)) {
         return false;
     }
-    return /GpuMat|cv::.*Mat\b|cv::.*Mat_|cv::Mat[1-4][bswifd]\b/i.test(type);
+    return /^(?:cv::(?:[a-zA-Z_]\w*::)*)?(?:GpuMat|Mat|Mat_\s*<.*>|Mat[1-4][bswifd])$/i.test(normalized);
 }
 
 export function isOpenCvMatType(type?: string): boolean {
@@ -99,25 +124,34 @@ export function decodeOpenCvFlags(
     hints: OpenCvFlagsDecodeHints = {}
 ): DecodedOpenCvFlags | null {
     const typeBits = flags & 0x0fff;
-    const explicitMajor: OpenCvMajorVersion | undefined = hints.hasDummyField ? 5 : hints.majorVersion;
+    const isUnambiguousCv4 = typeBits >= 16 && typeBits <= 31;
+    const isUnambiguousCv5 = (typeBits >= 64 && typeBits <= 78) || (typeBits >= 96 && typeBits <= 110);
 
-    // Type bits 8..14 collide between OpenCV 4 2-channel matrices (CV_8UC2..CV_64FC2,
-    // which are unsupported) and OpenCV 5 1-channel new depths (CV_16BF..CV_8F_E4M3FNUZ).
-    // Without OpenCV 5 evidence (dummy field, loaded module version, or knownChannels === 1),
-    // do not misinterpret OpenCV 4 2-channel matrices as OpenCV 5 single-channel depths.
-    if (explicitMajor === undefined && typeBits >= 8 && typeBits <= 14 && hints.knownChannels !== 1) {
-        return null;
+    // Prefer per-Mat layout signals over the session-cached majorVersion so
+    // processes that mix OpenCV 4 and OpenCV 5 modules decode each Mat accurately.
+    let layouts: ReadonlyArray<{ channelShift: 3 | 5; depthMask: number; maxDepth: number; cnMask: number }>;
+    if (hints.hasDummyField) {
+        layouts = [{ channelShift: 5, depthMask: 0x1f, maxDepth: 14, cnMask: 0x7f }];
+    } else if (isUnambiguousCv4) {
+        layouts = [{ channelShift: 3, depthMask: 0x07, maxDepth: 7, cnMask: 0x1ff }];
+    } else if (isUnambiguousCv5) {
+        layouts = [{ channelShift: 5, depthMask: 0x1f, maxDepth: 14, cnMask: 0x7f }];
+    } else if (typeBits >= 8 && typeBits <= 14) {
+        // Type bits 8..14 collide between OpenCV 4 2-channel matrices (CV_8UC2..CV_64FC2,
+        // which are unsupported) and OpenCV 5 1-channel new depths (CV_16BF..CV_8F_E4M3FNUZ).
+        if (hints.majorVersion === 5 || (hints.majorVersion === undefined && hints.knownChannels === 1)) {
+            layouts = [{ channelShift: 5, depthMask: 0x1f, maxDepth: 14, cnMask: 0x7f }];
+        } else {
+            return null;
+        }
+    } else if (hints.majorVersion === 5) {
+        layouts = [{ channelShift: 5, depthMask: 0x1f, maxDepth: 14, cnMask: 0x7f }];
+    } else {
+        layouts = [
+            { channelShift: 3, depthMask: 0x07, maxDepth: 7, cnMask: 0x1ff },
+            { channelShift: 5, depthMask: 0x1f, maxDepth: 14, cnMask: 0x7f }
+        ];
     }
-
-    const layouts: ReadonlyArray<{ channelShift: 3 | 5; depthMask: number; maxDepth: number; cnMask: number }> =
-        explicitMajor === 5
-            ? [{ channelShift: 5, depthMask: 0x1f, maxDepth: 14, cnMask: 0x7f }]
-            : explicitMajor === 4
-                ? [{ channelShift: 3, depthMask: 0x07, maxDepth: 7, cnMask: 0x1ff }]
-                : [
-                    { channelShift: 3, depthMask: 0x07, maxDepth: 7, cnMask: 0x1ff },
-                    { channelShift: 5, depthMask: 0x1f, maxDepth: 14, cnMask: 0x7f }
-                ];
 
     for (const layout of layouts) {
         const channels = ((typeBits >> layout.channelShift) & layout.cnMask) + 1;

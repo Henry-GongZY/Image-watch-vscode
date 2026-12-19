@@ -21,7 +21,7 @@ export interface ExtractionContext {
 
 export interface ContainerExtractor {
     readonly id: string;
-    canExtract(target: ExtractionTarget): boolean;
+    canExtract(target: ExtractionTarget, context?: ExtractionContext): boolean;
     extract(target: ExtractionTarget, context: ExtractionContext): Promise<VisualizationItem | null>;
     readImageRegion?(
         image: ImageVisualization,

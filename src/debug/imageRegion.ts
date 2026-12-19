@@ -126,6 +126,17 @@ export async function readRawNativeMemoryRegion(
     // locally, keeping DAP traffic bounded by the memory reader chunk size.
     if (stepX === 1 && stepY === 1) {
         const span = rowStride * (region.height - 1) + rowBytes;
+        const packedBytes = rowBytes * region.height;
+        if (region.height > 1 && rowStride > rowBytes && span > 256 * 1024 && span > packedBytes * 4) {
+            const packed = new Uint8Array(packedBytes);
+            for (let row = 0; row < region.height; row++) {
+                const offset = byteOffset + (region.y + row) * rowStride + region.x * pixelBytes;
+                const rawRow = await readMemoryBytes(dap, memoryReference, rowBytes, undefined, offset);
+                if (!rawRow) { return null; }
+                packed.set(rawRow, row * rowBytes);
+            }
+            return packed;
+        }
         const raw = await readMemoryBytes(
             dap,
             memoryReference,
@@ -135,7 +146,7 @@ export async function readRawNativeMemoryRegion(
         );
         if (!raw) { return null; }
         if (rowStride === rowBytes) { return raw; }
-        const packed = new Uint8Array(rowBytes * region.height);
+        const packed = new Uint8Array(packedBytes);
         for (let row = 0; row < region.height; row++) {
             packed.set(raw.subarray(row * rowStride, row * rowStride + rowBytes), row * rowBytes);
         }

@@ -25,6 +25,7 @@ const { readDapImageRegion } = require('../out/debug/imageRegion');
 const {
     isDebugSessionStopped,
     getDebugSessionStopSequence,
+    getStoppedThreadId,
     pauseDebugSession,
     startDebugSession,
     stopDebugSession,
@@ -1640,15 +1641,15 @@ addTest('unwraps cv::Mat_<T> base class, dereferences cv::Mat* pointers, and sup
     assert(evalExprs.some(expr => expr.includes('(*(imgPtr)).type()')), 'pointer watch must dereference before .type()');
 });
 
-addTest('sizes OpenCV 5 16-bit GpuMat staging buffer within 4 MiB and matches Linux libopencv_core.so.500', async () => {
-    const evaluateCalls = [];
+addTest('sizes OpenCV 5 16-bit GpuMat staging buffer within 4 MiB and gates {,,module} by dialect', async () => {
     const width = 4000;
     const height = 4000;
     // CV_16UC3: 6 bytes/pixel -> maxStagingDim = floor(sqrt(4194304 / 6)) = 836, rowStride = 836 * 6 = 5016
     // step = ceil(4000 / 836) = 5 -> thumbnail = 800x800
-    const dap = {
-        session: { id: 'cv5-16u-gpumat', type: 'cppdbg' },
-        async getLoadedModules() { return ['/usr/lib/libopencv_core.so.500']; },
+    const msvcCalls = [];
+    const msvcDap = {
+        session: { id: 'cv5-16u-gpumat-msvc', type: 'cppvsdbg' },
+        async getLoadedModules() { return ['C:\\opencv5\\bin\\opencv_world500d.dll']; },
         async getVariables() {
             return [
                 { name: 'rows', value: String(height), variablesReference: 0 },
@@ -1660,8 +1661,8 @@ addTest('sizes OpenCV 5 16-bit GpuMat staging buffer within 4 MiB and matches Li
             ];
         },
         async evaluate(expression) {
-            evaluateCalls.push(expression);
-            if (expression.includes('{,,libopencv_core.so.500}cv::fastMalloc')) { return { result: '0x9000' }; }
+            msvcCalls.push(expression);
+            if (expression.includes('{,,opencv_world500d.dll}cv::fastMalloc')) { return { result: '0x9000' }; }
             if (expression.includes('cv::fastMalloc')) { return { result: '0x0' }; }
             if (expression.includes('cv::cuda::resize')) { return { result: 'true' }; }
             if (expression.includes('cv::fastFree')) { return { result: 'true' }; }
@@ -1673,11 +1674,11 @@ addTest('sizes OpenCV 5 16-bit GpuMat staging buffer within 4 MiB and matches Li
     };
 
     const extractor = new OpenCvMatExtractor();
-    const ctx = makeContext(dap);
-    ctx.source = 'scan';
+    const msvcCtx = makeContext(msvcDap);
+    msvcCtx.source = 'scan';
     const item = await extractor.extract(
         { expression: 'gpu16', type: 'cv::cuda::GpuMat', variablesReference: 300 },
-        ctx
+        msvcCtx
     );
     assert(item, 'OpenCV 5 16-bit GpuMat must extract');
     assertEqual(item.dtype, 'uint16');
@@ -1687,13 +1688,438 @@ addTest('sizes OpenCV 5 16-bit GpuMat staging buffer within 4 MiB and matches Li
     assertEqual(item.dataSource.nativeBuffer.rowStride, 5016);
     assert(item.dataSource.nativeBuffer.thumbnailHeight * item.dataSource.nativeBuffer.rowStride <= 4 * 1024 * 1024,
         '16-bit GPU staging buffer must stay within 4 MiB');
-    assert(evaluateCalls.some(expr => expr.includes('{,,libopencv_core.so.500}cv::fastMalloc(4194304)')),
-        'Linux libopencv_core.so.500 module basename must be tried for fastMalloc');
-    assert(evaluateCalls.some(expr => expr.includes('cv::Mat(800, 800, 66, (void*)0x9000, (size_t)5016)')),
+    assert(msvcCalls.some(expr => expr.includes('{,,opencv_world500d.dll}cv::fastMalloc(4194304)')),
+        'MSVC must try {,,opencv_world500d.dll} for fastMalloc');
+    assert(msvcCalls.some(expr => expr.includes('cv::Mat(800, 800, 66, (void*)0x9000, (size_t)5016)')),
         '16-bit OpenCV 5 GPU resize must pass typeCode 66 and 5016-byte rowStride');
 
-    pauseDebugSession(dap.session.id);
-    await extractor.disposeSession(dap.session.id);
-    assert(evaluateCalls.some(expr => expr.includes('{,,libopencv_core.so.500}cv::fastFree((void*)0x9000)')),
-        'cleanup must free via matched Linux OpenCV 5 module');
+    pauseDebugSession(msvcDap.session.id);
+    await extractor.disposeSession(msvcDap.session.id);
+    assert(msvcCalls.some(expr => expr.includes('{,,opencv_world500d.dll}cv::fastFree((void*)0x9000)')),
+        'MSVC cleanup must free via matched OpenCV 5 module');
+
+    // GDB (cppdbg) must still detect OpenCV 5 from libopencv_core.so.500 but NEVER emit {,,...} syntax.
+    const gdbCalls = [];
+    const gdbDap = {
+        session: { id: 'cv5-16u-gpumat-gdb', type: 'cppdbg' },
+        async getLoadedModules() { return ['/usr/lib/libopencv_core.so.500']; },
+        async getVariables() {
+            return [
+                { name: 'rows', value: String(height), variablesReference: 0 },
+                { name: 'cols', value: String(width), variablesReference: 0 },
+                { name: 'flags', value: String(0x42ff4042), variablesReference: 0 },
+                { name: 'step', value: String(width * 6), variablesReference: 0 },
+                { name: 'data', value: '0xCAFE', variablesReference: 0, memoryReference: 'gpu-16u-gdb' }
+            ];
+        },
+        async evaluate(expression) {
+            gdbCalls.push(expression);
+            if (expression.includes('{,,')) { throw new Error(`GDB must not receive MSVC module operator: ${expression}`); }
+            if (expression.includes('cv::fastMalloc')) { return { result: '0x9100' }; }
+            if (expression.includes('cv::cuda::resize')) { return { result: 'true' }; }
+            if (expression.includes('cv::fastFree')) { return { result: 'true' }; }
+            throw new Error(`unexpected evaluate: ${expression}`);
+        },
+        async readMemory(_ref, count) {
+            return { data: Buffer.alloc(count, 0x44).toString('base64') };
+        }
+    };
+    const gdbCtx = makeContext(gdbDap);
+    gdbCtx.source = 'scan';
+    const gdbItem = await extractor.extract(
+        { expression: 'gpu16_gdb', type: 'cv::cuda::GpuMat', variablesReference: 301 },
+        gdbCtx
+    );
+    assert(gdbItem, 'GDB OpenCV 5 16-bit GpuMat must extract without {,,module}');
+    assertEqual(gdbItem.dataSource.nativeBuffer.matTypeCode, 66);
+    assert(!gdbCalls.some(expr => expr.includes('{,,')), 'GDB must never emit {,,module} operator');
+    pauseDebugSession(gdbDap.session.id);
+    await extractor.disposeSession(gdbDap.session.id);
+});
+
+addTest('excludes STL containers and smart pointers from OpenCV Mat type match so DebugVariablesView can expand them', async () => {
+    for (const container of [
+        'std::vector<cv::Mat>',
+        'const std::vector<cv::Mat> &',
+        'std::shared_ptr<cv::Mat>',
+        'std::unique_ptr<cv::Mat>',
+        'std::optional<cv::Mat>',
+        'std::map<std::string, cv::Mat>',
+        'std::unordered_map<int, cv::cuda::GpuMat>',
+        'cv::Ptr<cv::Mat>'
+    ]) {
+        assert(!isExplicitOpenCvMatType(container), `container ${container} must NOT match as a Mat`);
+        assert(!isOpenCvMatType(container), `container ${container} must fail isOpenCvMatType`);
+    }
+
+    const view = new DebugVariablesView();
+    const vecNode = {
+        sessionId: 'cpp-vec-view',
+        variable: { name: 'frames', type: 'std::vector<cv::Mat>', value: 'size=1', variablesReference: 50 },
+        expression: 'frames'
+    };
+    const treeItem = view.getTreeItem(vecNode);
+    assertEqual(treeItem.collapsibleState, 1, 'std::vector<cv::Mat> must remain expandable (Collapsed)');
+
+    const session = {
+        id: 'cpp-vec-view',
+        type: 'cppdbg',
+        async customRequest(command, args) {
+            if (command === 'threads') { return { threads: [{ id: 1 }] }; }
+            if (command === 'stackTrace') { return { stackFrames: [{ id: 10 }] }; }
+            if (command === 'scopes') { return { scopes: [{ name: 'Locals', variablesReference: 1, expensive: false }] }; }
+            if (command === 'variables') {
+                if (args.variablesReference === 1) { return { variables: [vecNode.variable] }; }
+                if (args.variablesReference === 50) {
+                    return { variables: [{ name: '[0]', type: 'cv::Mat', value: '{...}', variablesReference: 51 }] };
+                }
+            }
+            return { variables: [] };
+        }
+    };
+    pauseDebugSession(session.id);
+    await view.refresh(session);
+    const roots = await view.getChildren();
+    assertEqual(roots.length, 1);
+    const children = await view.getChildren(roots[0]);
+    assertEqual(children.length, 1, 'std::vector<cv::Mat> must expand to its element cv::Mat');
+    assertEqual(children[0].expression, 'frames[0]');
+    assertEqual(view.getTreeItem(children[0]).collapsibleState, 0, 'element cv::Mat should be a visualizable leaf');
+    stopDebugSession(session.id);
+});
+
+addTest('never falls back to cv::Mat stack memoryReference when data child has pointer value or is missing', async () => {
+    const readRefs = [];
+    const raw = Buffer.alloc(2 * 2 * 3, 0x33);
+    const dapValueOnly = {
+        session: { id: 'cv-data-no-stack-fallback', type: 'codelldb' },
+        async getVariables() {
+            return [
+                { name: 'flags', value: String(0x42ff4010), variablesReference: 0 },
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'step', value: '6', variablesReference: 0 },
+                { name: 'data', value: '0x7f001000 "\\x33"', variablesReference: 0 }
+            ];
+        },
+        async readMemory(ref, count, offset = 0) {
+            readRefs.push(ref);
+            return { data: raw.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const ctx = makeContext(dapValueOnly);
+    ctx.source = 'scan';
+    const item = await new OpenCvMatExtractor().extract(
+        {
+            expression: 'img',
+            type: 'cv::Mat',
+            variablesReference: 60,
+            variable: { name: 'img', type: 'cv::Mat', value: '{...}', variablesReference: 60, memoryReference: '0xSTACK' }
+        },
+        ctx
+    );
+    assert(item, 'must extract using pointer parsed from data.value');
+    assertEqual(item.dataSource.memoryReference, '0x7f001000');
+    assert(readRefs.every(ref => ref !== '0xSTACK'), 'must NEVER read from stack header memoryReference');
+
+    const dapMissingData = {
+        session: { id: 'cv-missing-data-no-stack', type: 'codelldb' },
+        async getVariables() {
+            return [
+                { name: 'flags', value: String(0x42ff4010), variablesReference: 0 },
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'step', value: '6', variablesReference: 0 },
+                { name: 'data', value: '<optimized out>', variablesReference: 0 }
+            ];
+        },
+        async readMemory() { throw new Error('must not attempt readMemory on stack address'); }
+    };
+    const scanMissingCtx = makeContext(dapMissingData);
+    scanMissingCtx.source = 'scan';
+    const missingItem = await new OpenCvMatExtractor().extract(
+        {
+            expression: 'opt_img',
+            type: 'cv::Mat',
+            variablesReference: 61,
+            variable: { name: 'opt_img', type: 'cv::Mat', value: '{...}', variablesReference: 61, memoryReference: '0xSTACK' }
+        },
+        scanMissingCtx
+    );
+    assertEqual(missingItem, null, 'missing data address in scan mode must return null rather than reading &mat');
+});
+
+addTest('merges Natvis [Raw View], unwraps shared_ptr<cv::Mat>, and evaluates raw fields for custom typedefs', async () => {
+    const rawRgb = Buffer.alloc(2 * 2 * 3, 0x55);
+
+    // 1. Natvis view with top-level rows/cols and [Raw View] containing flags/step/dummy/data
+    let natvisEvals = 0;
+    const natvisDap = {
+        session: { id: 'cv-natvis-raw-view', type: 'cppvsdbg' },
+        async evaluate() { natvisEvals++; throw new Error('passive scan must not evaluate'); },
+        async getVariables(ref) {
+            if (ref === 70) {
+                return [
+                    { name: 'rows', value: '2', variablesReference: 0 },
+                    { name: 'cols', value: '2', variablesReference: 0 },
+                    { name: '[Raw View]', value: '{...}', variablesReference: 71 }
+                ];
+            }
+            if (ref === 71) {
+                return [
+                    { name: 'flags', value: String(0x42ff4040), variablesReference: 0 }, // CV5 CV_8UC3
+                    { name: 'dummy', value: '153', variablesReference: 0 },
+                    { name: 'step', value: '6', variablesReference: 0 },
+                    { name: 'data', value: '0x6000', variablesReference: 0, memoryReference: '0x6000' }
+                ];
+            }
+            throw new Error(`unexpected ref ${ref}`);
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawRgb.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const natvisCtx = makeContext(natvisDap);
+    natvisCtx.source = 'scan';
+    const natvisItem = await new OpenCvMatExtractor().extract(
+        { expression: 'nv_img', type: 'cv::Mat', variablesReference: 70 },
+        natvisCtx
+    );
+    assert(natvisItem, 'Natvis Mat with [Raw View] must extract in passive scan');
+    assertEqual(natvisEvals, 0);
+    assertEqual(natvisItem.channels, 3);
+    assertEqual(natvisItem.dataSource.nativeBuffer.matTypeCode, 64);
+
+    // 2. std::shared_ptr<cv::Mat> in watch mode unwraps _M_ptr and dereferences (*(sp_img))
+    const spDap = {
+        session: { id: 'cv-shared-ptr-watch', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 80) {
+                return [{ name: '_M_ptr', type: 'cv::Mat *', value: '0x8000', variablesReference: 81 }];
+            }
+            if (ref === 81) {
+                return [
+                    { name: 'flags', value: String(0x42ff4010), variablesReference: 0 }, // CV4 CV_8UC3
+                    { name: 'rows', value: '2', variablesReference: 0 },
+                    { name: 'cols', value: '2', variablesReference: 0 },
+                    { name: 'step', value: '6', variablesReference: 0 },
+                    { name: 'data', value: '0x8100', variablesReference: 0, memoryReference: '0x8100' }
+                ];
+            }
+            return [];
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawRgb.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const extractor = new OpenCvMatExtractor();
+    const spCtx = makeContext(spDap);
+    assert(extractor.canExtract({ expression: 'sp_img', type: 'std::shared_ptr<cv::Mat>' }, spCtx),
+        'watch mode must allow std::shared_ptr<cv::Mat>');
+    const spItem = await extractor.extract(
+        { expression: 'sp_img', type: 'std::shared_ptr<cv::Mat>', variablesReference: 80 },
+        spCtx
+    );
+    assert(spItem, 'std::shared_ptr<cv::Mat> must extract in watch mode');
+    assertEqual(spItem.dataSource.expression, '(*(sp_img))');
+    assertEqual(spItem.channels, 3);
+
+    // 3. Custom typedef MyCustomFrame succeeds in watch mode via raw .flags and .step.buf[0]
+    const aliasCalls = [];
+    const aliasDap = {
+        session: { id: 'cv-custom-alias-watch', type: 'cppdbg' },
+        async getVariables() { return []; },
+        async evaluate(expression) {
+            aliasCalls.push(expression);
+            if (expression.includes('my_frame.rows')) { return { result: '2' }; }
+            if (expression.includes('my_frame.cols')) { return { result: '2' }; }
+            if (expression.includes('my_frame.flags')) { return { result: String(0x42ff4010) }; }
+            if (expression.includes('my_frame.step.buf[0]')) { return { result: '6' }; }
+            if (expression.includes('my_frame.data')) { return { result: '0x8200', memoryReference: '0x8200' }; }
+            throw new Error(`must not call inline method: ${expression}`);
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawRgb.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const aliasCtx = makeContext(aliasDap);
+    assert(extractor.canExtract({ expression: 'my_frame', type: 'MyCustomFrame' }, aliasCtx),
+        'watch mode must allow custom typedef/subclass names');
+    const aliasItem = await extractor.extract(
+        { expression: 'my_frame', type: 'MyCustomFrame' },
+        aliasCtx
+    );
+    assert(aliasItem, 'custom typedef watch must extract via raw .flags/.step.buf[0]');
+    assertEqual(aliasItem.channels, 3);
+    assert(aliasCalls.some(expr => expr.includes('my_frame.flags')));
+    assert(aliasCalls.some(expr => expr.includes('my_frame.step.buf[0]')));
+    assert(!aliasCalls.some(expr => expr.includes('.type()') || expr.includes('.channels()') || expr.includes('.step[0]')),
+        'raw fields must be preferred before inline methods');
+});
+
+addTest('decodes mixed OpenCV 4 and OpenCV 5 Mats accurately in the same session', async () => {
+    const cv4DecodedWithCv5Hint = decodeOpenCvFlags(0x42ff4010, { majorVersion: 5 });
+    assert(cv4DecodedWithCv5Hint, 'unambiguous CV4 CV_8UC3 (16) must decode even with CV5 session hint');
+    assertEqual(cv4DecodedWithCv5Hint.channelShift, 3);
+    assertEqual(cv4DecodedWithCv5Hint.channels, 3);
+
+    const cv5DecodedWithCv4Hint = decodeOpenCvFlags(0x42ff4040, { majorVersion: 4 });
+    assert(cv5DecodedWithCv4Hint, 'unambiguous CV5 CV_8UC3 (64) must decode even with CV4 session hint');
+    assertEqual(cv5DecodedWithCv4Hint.channelShift, 5);
+    assertEqual(cv5DecodedWithCv4Hint.channels, 3);
+
+    const rawRgb = Buffer.alloc(2 * 2 * 3, 0x66);
+    const mixedDap = {
+        session: { id: 'mixed-cv4-cv5-session', type: 'cppdbg' },
+        async getLoadedModules() { return ['libopencv_core.so.500']; },
+        async getVariables(ref) {
+            if (ref === 90) {
+                return [
+                    { name: 'flags', value: String(0x42ff4040), variablesReference: 0 }, // CV5 CV_8UC3
+                    { name: 'rows', value: '2', variablesReference: 0 },
+                    { name: 'cols', value: '2', variablesReference: 0 },
+                    { name: 'step', value: '6', variablesReference: 0 },
+                    { name: 'data', value: '0x9000', variablesReference: 0, memoryReference: '0x9000' }
+                ];
+            }
+            return [
+                { name: 'flags', value: String(0x42ff4010), variablesReference: 0 }, // CV4 CV_8UC3
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'step', value: '6', variablesReference: 0 },
+                { name: 'data', value: '0x9100', variablesReference: 0, memoryReference: '0x9100' }
+            ];
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: rawRgb.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const extractor = new OpenCvMatExtractor();
+    const ctx = makeContext(mixedDap);
+    ctx.source = 'scan';
+    const cv5Item = await extractor.extract({ expression: 'm5', type: 'cv::Mat', variablesReference: 90 }, ctx);
+    const cv4Item = await extractor.extract({ expression: 'm4', type: 'cv::Mat', variablesReference: 91 }, ctx);
+    assert(cv5Item && cv4Item, 'both CV5 and CV4 Mats must extract in the same mixed session');
+    assertEqual(cv5Item.dataSource.nativeBuffer.matTypeCode, 64);
+    assertEqual(cv4Item.dataSource.nativeBuffer.matTypeCode, 16);
+});
+
+addTest('steps readMemoryBytes down through 256 KiB -> 64 KiB -> 16 KiB fallback ladder', async () => {
+    const requestedSizes = [];
+    const totalBytes = 40 * 1024;
+    const payload = Buffer.alloc(totalBytes, 0x2a);
+    const reader = {
+        async readMemory(_ref, count, offset = 0) {
+            requestedSizes.push(count);
+            if (count > 16 * 1024) {
+                throw new Error(`chunk ${count} too large`);
+            }
+            return { data: payload.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const bytes = await readMemoryBytes(reader, '0x1000', totalBytes, 1024 * 1024);
+    assert(bytes, 'must succeed after stepping down to 16 KiB chunks');
+    assertEqual(bytes.length, totalBytes);
+    assert(requestedSizes.includes(totalBytes), 'tries initial request size');
+    assert(requestedSizes.includes(16 * 1024), 'falls back to 16 KiB');
+    assertEqual(bytes[0], 0x2a);
+    assertEqual(bytes[totalBytes - 1], 0x2a);
+
+    const bigRequested = [];
+    const bigBytes = 1024 * 1024;
+    const bigPayload = Buffer.alloc(bigBytes, 0x1f);
+    const bigReader = {
+        async readMemory(_ref, count, offset = 0) {
+            bigRequested.push(count);
+            if (count > 16 * 1024) {
+                return { data: '', unreadableBytes: count };
+            }
+            return { data: bigPayload.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const result = await readMemoryBytes(bigReader, '0x2000', bigBytes);
+    assert(result, 'must step down from 1 MiB through 256/64/16 KiB on unreadable response');
+    assertEqual(bigRequested[0], 1024 * 1024);
+    assertEqual(bigRequested[1], 256 * 1024);
+    assertEqual(bigRequested[2], 64 * 1024);
+    assertEqual(bigRequested[3], 16 * 1024);
+});
+
+addTest('reads narrow heavily padded ROI row-by-row instead of fetching a huge contiguous span', async () => {
+    const calls = [];
+    const rowStride = 60000;
+    const dap = {
+        async readMemory(_ref, count, offset = 0) {
+            calls.push({ count, offset });
+            const rowIndex = Math.floor(offset / rowStride);
+            return { data: Buffer.alloc(count, rowIndex & 0xff).toString('base64') };
+        }
+    };
+    const source = {
+        kind: 'dap',
+        expression: 'huge_img',
+        frameId: 1,
+        byteLength: rowStride * 500,
+        memoryReference: '0xA000',
+        rowStride,
+        elementBytes: 1,
+        nativeFormat: 'uint8'
+    };
+    const roi = await readDapImageRegion(dap, source, { x: 10, y: 2, width: 10, height: 400, stepX: 1, stepY: 1 }, 3, 'uint8');
+    assert(roi, 'narrow vertical ROI must read cleanly');
+    assertEqual(roi.length, 10 * 3 * 400);
+    assertEqual(calls.length, 400, 'must issue one compact 30-byte read per row');
+    assert(calls.every(call => call.count === 30), 'each row read must be exactly rowBytes (30)');
+    assertEqual(calls[0].offset, 2 * rowStride + 30);
+    assertEqual(calls[399].offset, 401 * rowStride + 30);
+    assertEqual(roi[0], 2);
+    assertEqual(roi[roi.length - 1], 401 & 0xff);
+});
+
+addTest('tracks stopped threadId and ignores single-thread continued events from other threads', async () => {
+    const sessionId = 'mt-session-1';
+    startDebugSession(sessionId);
+    updateDebugSessionState(sessionId, { type: 'event', event: 'stopped', body: { threadId: 7 } });
+    assert(isDebugSessionStopped(sessionId));
+    assertEqual(getStoppedThreadId(sessionId), 7);
+
+    // A different thread continuing with allThreadsContinued: false must keep the session stopped on thread 7.
+    updateDebugSessionState(sessionId, {
+        type: 'event',
+        event: 'continued',
+        body: { threadId: 3, allThreadsContinued: false }
+    });
+    assert(isDebugSessionStopped(sessionId), 'other thread continued event must not mark paused session running');
+    assertEqual(getStoppedThreadId(sessionId), 7);
+
+    const calls = [];
+    const client = new DapClient({
+        id: sessionId,
+        type: 'cppdbg',
+        async customRequest(command, args) {
+            calls.push({ command, args });
+            if (command === 'stackTrace') {
+                return { stackFrames: [{ id: 77 }] };
+            }
+            if (command === 'threads') {
+                return { threads: [{ id: 1 }, { id: 7 }] };
+            }
+            throw new Error(`unexpected command ${command}`);
+        }
+    });
+    const frameId = await client.getActiveFrameId();
+    assertEqual(frameId, 77);
+    assert(calls.some(call => call.command === 'stackTrace' && call.args.threadId === 7),
+        'getActiveFrameId must query stopped thread 7 instead of threads[0]');
+    assert(!calls.some(call => call.command === 'threads'), 'should not fall back to threads when stoppedThreadId is known');
+
+    // Full continue clears stopped state and stoppedThreadId.
+    updateDebugSessionState(sessionId, {
+        type: 'event',
+        event: 'continued',
+        body: { threadId: 7, allThreadsContinued: true }
+    });
+    assert(!isDebugSessionStopped(sessionId));
+    assertEqual(getStoppedThreadId(sessionId), undefined);
+    stopDebugSession(sessionId);
 });

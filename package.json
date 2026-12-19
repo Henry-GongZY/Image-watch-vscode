@@ -90,7 +90,7 @@
       "debug/variables/context": [
         {
           "command": "image-watch-vscode.visualizeDebugVariable",
-          "when": "debugState == stopped && ((debugType =~ /cpp|gdb|lldb/i && variableType =~ /GpuMat|cv::.*Mat/i && !(variableType =~ /\\b(UMat|SparseMat|MatExpr|MatSize|MatStep|MatAllocator|MatConstIterator|MatIterator|Matx\\w*)\\b/i)) || (debugType =~ /python|debugpy/i && variableType =~ /ndarray|numpy|tensor|torch|PIL|Image\\.Image/i))",
+          "when": "debugState == stopped && ((debugType =~ /cpp|gdb|lldb/i && variableType =~ /GpuMat|cv::.*Mat/i && !(variableType =~ /\\b(vector|list|deque|map|unordered_map|set|array|pair|tuple|optional|variant|shared_ptr|unique_ptr|weak_ptr|Ptr|UMat|SparseMat|MatExpr|MatSize|MatStep|MatAllocator|MatConstIterator|MatIterator|Matx\\w*)\\b/i)) || (debugType =~ /python|debugpy/i && variableType =~ /ndarray|numpy|tensor|torch|PIL|Image\\.Image/i))",
           "group": "inline@10"
         }
       ],
@@ -141,6 +141,13 @@
           "type": "boolean",
           "default": false,
           "description": "Automatically open Image Watch and scan the active frame at the first breakpoint of each debug session."
+        },
+        "imageWatch.dapRequestTimeoutMs": {
+          "type": "number",
+          "default": 10000,
+          "minimum": 1000,
+          "maximum": 120000,
+          "description": "Timeout in milliseconds for DAP requests such as scopes, variables, evaluate, modules, and readMemory. Increase for large C++/OpenCV projects with heavy debug symbols."
         }
       }
     }
