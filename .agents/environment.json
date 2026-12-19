@@ -1,0 +1,3 @@
+{
+  "install": "npm ci --replace-registry-host=always --no-audit --no-fund && npm run compile"
+}
