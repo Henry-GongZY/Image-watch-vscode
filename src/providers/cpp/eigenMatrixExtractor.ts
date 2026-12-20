@@ -8,6 +8,7 @@ import {
     ScalarType
 } from '../../core/visualization';
 import { readMemoryBytes } from '../../debug/memory';
+import { displayDtypeForNativeFormat } from '../../debug/nativeScalar';
 import { DapVariable } from '../../debug/types';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
@@ -37,36 +38,40 @@ export interface EigenTypeDescriptor {
 
 const EIGEN_EXCLUDED = /\b(?:aligned_allocator|DenseStorage|Quaternion|Transform|AngleAxis|SparseMatrix|SparseVector|Block|Cwise\w*|Transpose|Inverse|Product|DiagonalWrapper|TriangularView|SelfAdjointView|JacobiSVD|FullPivLU|PartialPivLU|LLT|LDLT|Ref)\b/i;
 
+function es(nativeFormat: NativeScalarFormat, elementBytes: number, label: string): EigenScalarDescriptor {
+    return { nativeFormat, displayDtype: displayDtypeForNativeFormat(nativeFormat), elementBytes, label };
+}
+
 const EIGEN_SCALAR_MAP: Readonly<Record<string, EigenScalarDescriptor>> = {
-    float: { nativeFormat: 'float32', displayDtype: 'uint8', elementBytes: 4, label: 'float' },
-    double: { nativeFormat: 'float64', displayDtype: 'uint8', elementBytes: 8, label: 'double' },
-    'unsigned char': { nativeFormat: 'uint8', displayDtype: 'uint8', elementBytes: 1, label: 'uchar' },
-    uint8_t: { nativeFormat: 'uint8', displayDtype: 'uint8', elementBytes: 1, label: 'uint8_t' },
-    'std::uint8_t': { nativeFormat: 'uint8', displayDtype: 'uint8', elementBytes: 1, label: 'uint8_t' },
-    uchar: { nativeFormat: 'uint8', displayDtype: 'uint8', elementBytes: 1, label: 'uint8_t' },
-    'signed char': { nativeFormat: 'int8', displayDtype: 'uint8', elementBytes: 1, label: 'int8_t' },
-    int8_t: { nativeFormat: 'int8', displayDtype: 'uint8', elementBytes: 1, label: 'int8_t' },
-    'std::int8_t': { nativeFormat: 'int8', displayDtype: 'uint8', elementBytes: 1, label: 'int8_t' },
-    char: { nativeFormat: 'int8', displayDtype: 'uint8', elementBytes: 1, label: 'char' },
-    bool: { nativeFormat: 'bool', displayDtype: 'uint8', elementBytes: 1, label: 'bool' },
-    'unsigned short': { nativeFormat: 'uint16', displayDtype: 'uint16', elementBytes: 2, label: 'uint16_t' },
-    uint16_t: { nativeFormat: 'uint16', displayDtype: 'uint16', elementBytes: 2, label: 'uint16_t' },
-    'std::uint16_t': { nativeFormat: 'uint16', displayDtype: 'uint16', elementBytes: 2, label: 'uint16_t' },
-    short: { nativeFormat: 'int16', displayDtype: 'uint8', elementBytes: 2, label: 'int16_t' },
-    int16_t: { nativeFormat: 'int16', displayDtype: 'uint8', elementBytes: 2, label: 'int16_t' },
-    'std::int16_t': { nativeFormat: 'int16', displayDtype: 'uint8', elementBytes: 2, label: 'int16_t' },
-    int: { nativeFormat: 'int32', displayDtype: 'uint8', elementBytes: 4, label: 'int32_t' },
-    int32_t: { nativeFormat: 'int32', displayDtype: 'uint8', elementBytes: 4, label: 'int32_t' },
-    'std::int32_t': { nativeFormat: 'int32', displayDtype: 'uint8', elementBytes: 4, label: 'int32_t' },
-    'unsigned int': { nativeFormat: 'uint32', displayDtype: 'uint8', elementBytes: 4, label: 'uint32_t' },
-    uint32_t: { nativeFormat: 'uint32', displayDtype: 'uint8', elementBytes: 4, label: 'uint32_t' },
-    'std::uint32_t': { nativeFormat: 'uint32', displayDtype: 'uint8', elementBytes: 4, label: 'uint32_t' },
-    'long long': { nativeFormat: 'int64', displayDtype: 'uint8', elementBytes: 8, label: 'int64_t' },
-    int64_t: { nativeFormat: 'int64', displayDtype: 'uint8', elementBytes: 8, label: 'int64_t' },
-    'std::int64_t': { nativeFormat: 'int64', displayDtype: 'uint8', elementBytes: 8, label: 'int64_t' },
-    'unsigned long long': { nativeFormat: 'uint64', displayDtype: 'uint8', elementBytes: 8, label: 'uint64_t' },
-    uint64_t: { nativeFormat: 'uint64', displayDtype: 'uint8', elementBytes: 8, label: 'uint64_t' },
-    'std::uint64_t': { nativeFormat: 'uint64', displayDtype: 'uint8', elementBytes: 8, label: 'uint64_t' }
+    float: es('float32', 4, 'float'),
+    double: es('float64', 8, 'double'),
+    'unsigned char': es('uint8', 1, 'uchar'),
+    uint8_t: es('uint8', 1, 'uint8_t'),
+    'std::uint8_t': es('uint8', 1, 'uint8_t'),
+    uchar: es('uint8', 1, 'uint8_t'),
+    'signed char': es('int8', 1, 'int8_t'),
+    int8_t: es('int8', 1, 'int8_t'),
+    'std::int8_t': es('int8', 1, 'int8_t'),
+    char: es('int8', 1, 'char'),
+    bool: es('bool', 1, 'bool'),
+    'unsigned short': es('uint16', 2, 'uint16_t'),
+    uint16_t: es('uint16', 2, 'uint16_t'),
+    'std::uint16_t': es('uint16', 2, 'uint16_t'),
+    short: es('int16', 2, 'int16_t'),
+    int16_t: es('int16', 2, 'int16_t'),
+    'std::int16_t': es('int16', 2, 'int16_t'),
+    int: es('int32', 4, 'int32_t'),
+    int32_t: es('int32', 4, 'int32_t'),
+    'std::int32_t': es('int32', 4, 'int32_t'),
+    'unsigned int': es('uint32', 4, 'uint32_t'),
+    uint32_t: es('uint32', 4, 'uint32_t'),
+    'std::uint32_t': es('uint32', 4, 'uint32_t'),
+    'long long': es('int64', 8, 'int64_t'),
+    int64_t: es('int64', 8, 'int64_t'),
+    'std::int64_t': es('int64', 8, 'int64_t'),
+    'unsigned long long': es('uint64', 8, 'uint64_t'),
+    uint64_t: es('uint64', 8, 'uint64_t'),
+    'std::uint64_t': es('uint64', 8, 'uint64_t')
 };
 
 const EIGEN_SUFFIX_SCALAR: Readonly<Record<string, EigenScalarDescriptor>> = {

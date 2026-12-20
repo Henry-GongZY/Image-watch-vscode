@@ -1,4 +1,4 @@
-import { NativeScalarFormat } from '../core/visualization';
+import { DapImageDataSource, NativeScalarFormat, ScalarType } from '../core/visualization';
 
 export function isFloatNativeFormat(format?: NativeScalarFormat): boolean {
     return format === 'float16' || format === 'bfloat16' || format === 'float32' ||
@@ -156,6 +156,102 @@ export function convertNativePixels(
         output[index] = scaled <= 0 ? 0 : (scaled >= 255 ? 255 : Math.round(scaled));
     }
     return output;
+}
+
+export function bytesForScalarType(dtype: ScalarType): number {
+    switch (dtype) {
+        case 'uint16':
+        case 'int16':
+        case 'float16':
+            return 2;
+        case 'int32':
+        case 'float32':
+            return 4;
+        case 'float64':
+            return 8;
+        default:
+            return 1;
+    }
+}
+
+export function displayDtypeForNativeFormat(format: NativeScalarFormat): ScalarType {
+    switch (format) {
+        case 'uint8':
+        case 'bool':
+            return 'uint8';
+        case 'uint16':
+            return 'uint16';
+        case 'int8':
+        case 'int16':
+            return 'int16';
+        case 'int32':
+            return 'int32';
+        case 'float64':
+            return 'float64';
+        case 'float16':
+        case 'bfloat16':
+        case 'float32':
+        case 'float8_e4m3fn':
+        case 'float8_e4m3fnuz':
+        case 'uint32':
+        case 'int64':
+        case 'uint64':
+            return 'float32';
+    }
+}
+
+export function encodeNativePixelsForDisplay(
+    raw: Uint8Array,
+    format: NativeScalarFormat,
+    targetDtype: ScalarType,
+    conversion?: DapImageDataSource['conversion']
+): Uint8Array {
+    if (targetDtype === format) { return raw; }
+    if (targetDtype === 'uint8') {
+        const legacy = conversion === 'scale-255-uint8' || conversion === 'clamp-uint8' || conversion === 'normalize-uint8'
+            ? conversion
+            : undefined;
+        return convertNativePixels(raw, format, legacy);
+    }
+
+    const stride = bytesForNativeFormat(format);
+    const count = Math.floor(raw.byteLength / stride);
+    const srcView = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+
+    if (targetDtype === 'int16') {
+        const out = new Uint8Array(count * 2);
+        const dstView = new DataView(out.buffer);
+        for (let index = 0; index < count; index++) {
+            const value = readNativeSampleNumber(srcView, index * stride, format);
+            const clamped = Number.isFinite(value)
+                ? Math.max(-32768, Math.min(32767, Math.round(value)))
+                : 0;
+            dstView.setInt16(index * 2, clamped, true);
+        }
+        return out;
+    }
+
+    if (targetDtype === 'float32') {
+        const out = new Uint8Array(count * 4);
+        const dstView = new DataView(out.buffer);
+        for (let index = 0; index < count; index++) {
+            const value = readNativeSampleNumber(srcView, index * stride, format);
+            dstView.setFloat32(index * 4, value, true);
+        }
+        return out;
+    }
+
+    if (targetDtype === 'float64') {
+        const out = new Uint8Array(count * 8);
+        const dstView = new DataView(out.buffer);
+        for (let index = 0; index < count; index++) {
+            const value = readNativeSampleNumber(srcView, index * stride, format);
+            dstView.setFloat64(index * 8, value, true);
+        }
+        return out;
+    }
+
+    return convertNativePixels(raw, format);
 }
 
 export interface NativeFloatHealth {

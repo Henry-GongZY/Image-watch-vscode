@@ -1,7 +1,7 @@
 import { inferImageLayout, isValidImageSize } from '../../core/imageLayout';
 import { ChannelOrder, DapImageDataSource, ImageVisualization } from '../../core/visualization';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
-import { fingerprintDirectNativeImage, isNullPointer, splitTopLevelTemplateArgs } from '../cpp/cppMemoryHelpers';
+import { fingerprintDirectNativeImageWithHealth, isNullPointer, splitTopLevelTemplateArgs } from '../cpp/cppMemoryHelpers';
 import {
     followNestedPointerField,
     parseRustScalarType,
@@ -56,18 +56,41 @@ export class RustNdarrayExtractor implements ContainerExtractor {
         const ptrVar = children.find(v => v.name === 'ptr') ?? children.find(v => v.name === 'data');
         if (!dimVar || !ptrVar) { return null; }
 
-        const dims = await readRustIntegerChildren(dimVar.variablesReference, context);
-        if (!dims || dims.length < 2 || dims.length > 4) { return null; }
-        const layout = inferImageLayout(dims);
-        if (!layout || !isValidImageSize(layout)) { return null; }
+        const rawDims = await readRustIntegerChildren(dimVar.variablesReference, context);
+        if (!rawDims || rawDims.length < 2 || rawDims.length > 4) { return null; }
 
-        const strides = stridesVar?.variablesReference
+        const rawStrides = stridesVar?.variablesReference
             ? await readRustIntegerChildren(stridesVar.variablesReference, context)
             : null;
         const dataPointer = await followNestedPointerField(ptrVar, context);
         if (!dataPointer || isNullPointer(dataPointer)) { return null; }
 
         const elemBytes = scalar.elementBytes;
+        let dims = rawDims;
+        let strides = rawStrides;
+        let extraByteOffset = 0;
+        let sliceLabel = '';
+        if (context.sliceIndices && context.sliceIndices.length > 0) {
+            const count = context.sliceIndices.length;
+            if (rawDims.length - count < 2) { return null; }
+            for (let axis = 0; axis < count; axis++) {
+                const idx = context.sliceIndices[axis];
+                if (!Number.isInteger(idx) || idx < 0 || idx >= rawDims[axis]) { return null; }
+                let axisStride = rawStrides?.[axis];
+                if (axisStride === undefined) {
+                    axisStride = 1;
+                    for (let k = axis + 1; k < rawDims.length; k++) { axisStride *= rawDims[k]; }
+                }
+                extraByteOffset += idx * axisStride * elemBytes;
+            }
+            dims = rawDims.slice(count);
+            strides = rawStrides ? rawStrides.slice(count) : null;
+            sliceLabel = `[${context.sliceIndices.join(',')}]`;
+        }
+
+        const layout = inferImageLayout(dims);
+        if (!layout || !isValidImageSize(layout)) { return null; }
+
         const ndim = dims.length;
         const isPlanar = layout.transform === 'chw' || layout.transform === 'nchw-first';
         const isColumnMajor = ndim === 2 &&
@@ -105,6 +128,7 @@ export class RustNdarrayExtractor implements ContainerExtractor {
             frameId: context.frameId,
             byteLength,
             memoryReference: dataPointer,
+            byteOffset: extraByteOffset > 0 ? extraByteOffset : undefined,
             rowStride,
             planeStride,
             columnMajor: isColumnMajor ? true : undefined,
@@ -112,7 +136,7 @@ export class RustNdarrayExtractor implements ContainerExtractor {
             nativeFormat: scalar.nativeFormat
         };
 
-        const fingerprint = await fingerprintDirectNativeImage(
+        const fp = await fingerprintDirectNativeImageWithHealth(
             context.dap,
             layout.width,
             layout.height,
@@ -122,7 +146,7 @@ export class RustNdarrayExtractor implements ContainerExtractor {
             scalar.nativeFormat,
             dataSource
         );
-        if (!fingerprint) { return null; }
+        if (!fp) { return null; }
 
         const orderLabel = isColumnMajor ? 'F-order' : layout.transform;
         return {
@@ -136,10 +160,10 @@ export class RustNdarrayExtractor implements ContainerExtractor {
             channelOrder,
             encoding: 'dap',
             dataSource,
-            contentFingerprint: fingerprint,
+            contentFingerprint: fp.fingerprint,
             isFile: false,
             source: context.source,
-            typeInfo: `Rust ndarray [${dims.join('x')}] ${scalar.label} (${orderLabel})`,
+            typeInfo: `Rust ndarray [${rawDims.join('x')}]${sliceLabel} ${scalar.label} (${orderLabel})${fp.healthWarning}`,
             origin: {
                 providerId: 'rust',
                 extractorId: this.id,

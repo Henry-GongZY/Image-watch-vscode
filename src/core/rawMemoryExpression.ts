@@ -1,9 +1,10 @@
-import { ChannelOrder, NativeScalarFormat } from './visualization';
+import { ChannelOrder, NativeScalarFormat, ScalarType } from './visualization';
+import { displayDtypeForNativeFormat } from '../debug/nativeScalar';
 
 export interface RawMemoryFormatSpec {
     nativeFormat: NativeScalarFormat;
     elementBytes: number;
-    displayDtype: 'uint8' | 'uint16';
+    displayDtype: ScalarType;
     label: string;
 }
 
@@ -17,46 +18,50 @@ export interface ParsedRawMemoryExpression {
     strideExpr?: string;
 }
 
+function fmt(nativeFormat: NativeScalarFormat, elementBytes: number, label: string): RawMemoryFormatSpec {
+    return { nativeFormat, elementBytes, displayDtype: displayDtypeForNativeFormat(nativeFormat), label };
+}
+
 const FORMAT_TABLE: Readonly<Record<string, RawMemoryFormatSpec>> = {
-    uint8: { nativeFormat: 'uint8', elementBytes: 1, displayDtype: 'uint8', label: 'uint8' },
-    u8: { nativeFormat: 'uint8', elementBytes: 1, displayDtype: 'uint8', label: 'uint8' },
-    '8u': { nativeFormat: 'uint8', elementBytes: 1, displayDtype: 'uint8', label: 'uint8' },
-    uchar: { nativeFormat: 'uint8', elementBytes: 1, displayDtype: 'uint8', label: 'uint8' },
-    int8: { nativeFormat: 'int8', elementBytes: 1, displayDtype: 'uint8', label: 'int8' },
-    i8: { nativeFormat: 'int8', elementBytes: 1, displayDtype: 'uint8', label: 'int8' },
-    s8: { nativeFormat: 'int8', elementBytes: 1, displayDtype: 'uint8', label: 'int8' },
-    '8s': { nativeFormat: 'int8', elementBytes: 1, displayDtype: 'uint8', label: 'int8' },
-    bool: { nativeFormat: 'bool', elementBytes: 1, displayDtype: 'uint8', label: 'bool' },
-    uint16: { nativeFormat: 'uint16', elementBytes: 2, displayDtype: 'uint16', label: 'uint16' },
-    u16: { nativeFormat: 'uint16', elementBytes: 2, displayDtype: 'uint16', label: 'uint16' },
-    '16u': { nativeFormat: 'uint16', elementBytes: 2, displayDtype: 'uint16', label: 'uint16' },
-    ushort: { nativeFormat: 'uint16', elementBytes: 2, displayDtype: 'uint16', label: 'uint16' },
-    int16: { nativeFormat: 'int16', elementBytes: 2, displayDtype: 'uint8', label: 'int16' },
-    i16: { nativeFormat: 'int16', elementBytes: 2, displayDtype: 'uint8', label: 'int16' },
-    s16: { nativeFormat: 'int16', elementBytes: 2, displayDtype: 'uint8', label: 'int16' },
-    '16s': { nativeFormat: 'int16', elementBytes: 2, displayDtype: 'uint8', label: 'int16' },
-    int32: { nativeFormat: 'int32', elementBytes: 4, displayDtype: 'uint8', label: 'int32' },
-    i32: { nativeFormat: 'int32', elementBytes: 4, displayDtype: 'uint8', label: 'int32' },
-    s32: { nativeFormat: 'int32', elementBytes: 4, displayDtype: 'uint8', label: 'int32' },
-    '32s': { nativeFormat: 'int32', elementBytes: 4, displayDtype: 'uint8', label: 'int32' },
-    uint32: { nativeFormat: 'uint32', elementBytes: 4, displayDtype: 'uint8', label: 'uint32' },
-    u32: { nativeFormat: 'uint32', elementBytes: 4, displayDtype: 'uint8', label: 'uint32' },
-    '32u': { nativeFormat: 'uint32', elementBytes: 4, displayDtype: 'uint8', label: 'uint32' },
-    int64: { nativeFormat: 'int64', elementBytes: 8, displayDtype: 'uint8', label: 'int64' },
-    i64: { nativeFormat: 'int64', elementBytes: 8, displayDtype: 'uint8', label: 'int64' },
-    uint64: { nativeFormat: 'uint64', elementBytes: 8, displayDtype: 'uint8', label: 'uint64' },
-    u64: { nativeFormat: 'uint64', elementBytes: 8, displayDtype: 'uint8', label: 'uint64' },
-    float16: { nativeFormat: 'float16', elementBytes: 2, displayDtype: 'uint8', label: 'float16' },
-    f16: { nativeFormat: 'float16', elementBytes: 2, displayDtype: 'uint8', label: 'float16' },
-    half: { nativeFormat: 'float16', elementBytes: 2, displayDtype: 'uint8', label: 'float16' },
-    bfloat16: { nativeFormat: 'bfloat16', elementBytes: 2, displayDtype: 'uint8', label: 'bfloat16' },
-    bf16: { nativeFormat: 'bfloat16', elementBytes: 2, displayDtype: 'uint8', label: 'bfloat16' },
-    float32: { nativeFormat: 'float32', elementBytes: 4, displayDtype: 'uint8', label: 'float32' },
-    f32: { nativeFormat: 'float32', elementBytes: 4, displayDtype: 'uint8', label: 'float32' },
-    float: { nativeFormat: 'float32', elementBytes: 4, displayDtype: 'uint8', label: 'float32' },
-    float64: { nativeFormat: 'float64', elementBytes: 8, displayDtype: 'uint8', label: 'float64' },
-    f64: { nativeFormat: 'float64', elementBytes: 8, displayDtype: 'uint8', label: 'float64' },
-    double: { nativeFormat: 'float64', elementBytes: 8, displayDtype: 'uint8', label: 'float64' }
+    uint8: fmt('uint8', 1, 'uint8'),
+    u8: fmt('uint8', 1, 'uint8'),
+    '8u': fmt('uint8', 1, 'uint8'),
+    uchar: fmt('uint8', 1, 'uint8'),
+    int8: fmt('int8', 1, 'int8'),
+    i8: fmt('int8', 1, 'int8'),
+    s8: fmt('int8', 1, 'int8'),
+    '8s': fmt('int8', 1, 'int8'),
+    bool: fmt('bool', 1, 'bool'),
+    uint16: fmt('uint16', 2, 'uint16'),
+    u16: fmt('uint16', 2, 'uint16'),
+    '16u': fmt('uint16', 2, 'uint16'),
+    ushort: fmt('uint16', 2, 'uint16'),
+    int16: fmt('int16', 2, 'int16'),
+    i16: fmt('int16', 2, 'int16'),
+    s16: fmt('int16', 2, 'int16'),
+    '16s': fmt('int16', 2, 'int16'),
+    int32: fmt('int32', 4, 'int32'),
+    i32: fmt('int32', 4, 'int32'),
+    s32: fmt('int32', 4, 'int32'),
+    '32s': fmt('int32', 4, 'int32'),
+    uint32: fmt('uint32', 4, 'uint32'),
+    u32: fmt('uint32', 4, 'uint32'),
+    '32u': fmt('uint32', 4, 'uint32'),
+    int64: fmt('int64', 8, 'int64'),
+    i64: fmt('int64', 8, 'int64'),
+    uint64: fmt('uint64', 8, 'uint64'),
+    u64: fmt('uint64', 8, 'uint64'),
+    float16: fmt('float16', 2, 'float16'),
+    f16: fmt('float16', 2, 'float16'),
+    half: fmt('float16', 2, 'float16'),
+    bfloat16: fmt('bfloat16', 2, 'bfloat16'),
+    bf16: fmt('bfloat16', 2, 'bfloat16'),
+    float32: fmt('float32', 4, 'float32'),
+    f32: fmt('float32', 4, 'float32'),
+    float: fmt('float32', 4, 'float32'),
+    float64: fmt('float64', 8, 'float64'),
+    f64: fmt('float64', 8, 'float64'),
+    double: fmt('float64', 8, 'float64')
 };
 
 const CHANNEL_TABLE: Readonly<Record<string, { channels: number; channelOrder: ChannelOrder }>> = {

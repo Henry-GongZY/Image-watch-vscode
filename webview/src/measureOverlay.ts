@@ -1,4 +1,4 @@
-import { computeRoiStats, prepareHiDpiCanvas, sampleLineProfile } from './imageRenderer';
+import { computeRoiStats, formatSampleValue, prepareHiDpiCanvas, sampleLineProfile } from './imageRenderer';
 import type { ChannelOrder, LineProfile, MeasureDrag, ScalarType } from './types';
 
 export interface MeasureOverlayContext {
@@ -17,7 +17,21 @@ export interface MeasureOverlayContext {
         channels: number;
         dtype: ScalarType;
         channelOrder: ChannelOrder | string | undefined;
+        originX?: number;
+        originY?: number;
+        stepX?: number;
+        stepY?: number;
+        loading?: boolean;
+        error?: string;
     } | null;
+}
+
+function formatAxisTick(value: number): string {
+    if (!Number.isFinite(value)) { return '0'; }
+    if (value === 0) { return '0'; }
+    const abs = Math.abs(value);
+    if (abs >= 1000 || abs < 0.01) { return value.toExponential(1); }
+    return Number.isInteger(value) ? String(value) : value.toFixed(2).replace(/\.?0+$/, '');
 }
 
 export function drawLineProfileChart(canvas: HTMLCanvasElement, profile: LineProfile): void {
@@ -27,13 +41,17 @@ export function drawLineProfileChart(canvas: HTMLCanvasElement, profile: LinePro
     const ctx = prepared.context;
     ctx.clearRect(0, 0, width, height);
 
-    const padL = 28;
+    const padL = 38;
     const padR = 6;
     const padT = 8;
     const padB = 14;
     const plotW = width - padL - padR;
     const plotH = height - padT - padB;
     const baseY = padT + plotH;
+
+    const minV = Number.isFinite(profile.minValue) ? profile.minValue : 0;
+    const maxV = Number.isFinite(profile.maxValue) && profile.maxValue > minV ? profile.maxValue : minV + 1;
+    const span = maxV - minV;
 
     ctx.strokeStyle = 'rgba(255,255,255,0.16)';
     ctx.lineWidth = 1;
@@ -47,18 +65,29 @@ export function drawLineProfileChart(canvas: HTMLCanvasElement, profile: LinePro
     ctx.font = '9px monospace';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
-    ctx.fillText(String(profile.maxValue), padL - 3, padT + 2);
-    ctx.fillText('0', padL - 3, baseY);
+    ctx.fillText(formatAxisTick(maxV), padL - 3, padT + 2);
+    ctx.fillText(formatAxisTick(minV), padL - 3, baseY);
 
-    const maxV = Math.max(1, profile.maxValue);
     for (const channel of profile.channels) {
         const values = channel.values;
         if (values.length < 2) { continue; }
         ctx.beginPath();
+        let started = false;
         for (let i = 0; i < values.length; i++) {
+            const v = values[i];
+            if (!Number.isFinite(v)) {
+                started = false;
+                continue;
+            }
             const x = padL + (i / (values.length - 1)) * plotW;
-            const y = baseY - (values[i] / maxV) * plotH;
-            if (i === 0) { ctx.moveTo(x, y); } else { ctx.lineTo(x, y); }
+            const t = Math.max(0, Math.min(1, (v - minV) / span));
+            const y = baseY - t * plotH;
+            if (!started) {
+                ctx.moveTo(x, y);
+                started = true;
+            } else {
+                ctx.lineTo(x, y);
+            }
         }
         ctx.strokeStyle = channel.color;
         ctx.lineWidth = 1.25;
@@ -88,6 +117,10 @@ export function renderMeasureOverlay(context: MeasureOverlayContext): string {
 
     const p0 = imageCoordToScreen(drag.x0, drag.y0);
     const p1 = imageCoordToScreen(drag.x1, drag.y1);
+    const originX = source?.originX ?? 0;
+    const originY = source?.originY ?? 0;
+    const stepX = Math.max(1, source?.stepX ?? 1);
+    const stepY = Math.max(1, source?.stepY ?? 1);
 
     if (drag.tool === 'ruler') {
         ctx.strokeStyle = 'rgba(80,220,255,0.95)';
@@ -106,9 +139,14 @@ export function renderMeasureOverlay(context: MeasureOverlayContext): string {
         const dy = drag.y1 - drag.y0;
         const dist = Math.hypot(dx, dy);
         const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
-        const text = `Ruler (${drag.x0.toFixed(1)},${drag.y0.toFixed(1)}) -> (${drag.x1.toFixed(1)},${drag.y1.toFixed(1)})\n` +
+        let text = `Ruler (${drag.x0.toFixed(1)},${drag.y0.toFixed(1)}) -> (${drag.x1.toFixed(1)},${drag.y1.toFixed(1)})\n` +
             `dx=${dx.toFixed(1)}  dy=${dy.toFixed(1)}\n` +
             `dist=${dist.toFixed(2)} px  angle=${angle.toFixed(1)} deg`;
+        if (!source?.raw && source?.loading) {
+            text += '\nLoading intensity profile...';
+        } else if (!source?.raw && source?.error) {
+            text += `\n${source.error}`;
+        }
         statsBox.style.display = 'block';
         statsBox.hidden = false;
         statsTitle.textContent = 'Ruler & Profile';
@@ -122,10 +160,10 @@ export function renderMeasureOverlay(context: MeasureOverlayContext): string {
                 source.channels,
                 source.dtype,
                 source.channelOrder,
-                drag.x0,
-                drag.y0,
-                drag.x1,
-                drag.y1
+                (drag.x0 - originX) / stepX,
+                (drag.y0 - originY) / stepY,
+                (drag.x1 - originX) / stepX,
+                (drag.y1 - originY) / stepY
             );
             if (profile) {
                 profileCanvas.style.display = 'block';
@@ -158,10 +196,28 @@ export function renderMeasureOverlay(context: MeasureOverlayContext): string {
     ctx.restore();
 
     if (!source?.raw) {
+        if (source?.loading || source?.error) {
+            const text = source.loading ? 'Loading ROI stats...' : (source.error ?? '');
+            statsBox.style.display = 'block';
+            statsBox.hidden = false;
+            statsTitle.textContent = 'ROI Stats';
+            statsBody.textContent = text;
+            return text;
+        }
         statsBox.style.display = 'none';
         return '';
     }
 
+    const fullX = Math.floor(Math.min(drag.x0, drag.x1));
+    const fullY = Math.floor(Math.min(drag.y0, drag.y1));
+    const fullW = Math.max(1, Math.ceil(Math.abs(drag.x1 - drag.x0)));
+    const fullH = Math.max(1, Math.ceil(Math.abs(drag.y1 - drag.y0)));
+    const localRect = {
+        x: (Math.min(drag.x0, drag.x1) - originX) / stepX,
+        y: (Math.min(drag.y0, drag.y1) - originY) / stepY,
+        width: Math.max(1, Math.abs(drag.x1 - drag.x0) / stepX),
+        height: Math.max(1, Math.abs(drag.y1 - drag.y0) / stepY)
+    };
     const stats = computeRoiStats(
         source.raw,
         source.width,
@@ -169,17 +225,24 @@ export function renderMeasureOverlay(context: MeasureOverlayContext): string {
         source.channels,
         source.dtype,
         source.channelOrder,
-        {
-            x: Math.min(drag.x0, drag.x1),
-            y: Math.min(drag.y0, drag.y1),
-            width: Math.max(1, Math.abs(drag.x1 - drag.x0)),
-            height: Math.max(1, Math.abs(drag.y1 - drag.y0))
-        }
+        localRect
     );
     if (!stats) { return ''; }
-    const lines = [`(${stats.x},${stats.y}) ${stats.width}x${stats.height} (${stats.count} px)`];
+    const isSubsampled = stepX > 1 || stepY > 1;
+    const header = isSubsampled || originX > 0 || originY > 0
+        ? `(${fullX},${fullY}) ${fullW}x${fullH} (${stats.count} sampled px${isSubsampled ? `, step ${stepX}x${stepY}` : ''})`
+        : `(${stats.x},${stats.y}) ${stats.width}x${stats.height} (${stats.count} px)`;
+    const lines = [header];
+    const fmt = (v: number) => (Number.isFinite(v) ? formatSampleValue(v, source.dtype, 'dec') : 'NaN');
     for (const ch of stats.channels) {
-        lines.push(`${ch.label}: min=${ch.min} max=${ch.max} mean=${ch.mean.toFixed(1)} std=${ch.std.toFixed(1)}`);
+        let line = `${ch.label}: min=${fmt(ch.min)} max=${fmt(ch.max)} mean=${Number.isFinite(ch.mean) ? ch.mean.toFixed(source.dtype === 'float32' || source.dtype === 'float64' ? 3 : 1) : 'NaN'} std=${Number.isFinite(ch.std) ? ch.std.toFixed(source.dtype === 'float32' || source.dtype === 'float64' ? 3 : 1) : 'NaN'}`;
+        if ((ch.nanCount ?? 0) > 0 || (ch.infCount ?? 0) > 0) {
+            const notes: string[] = [];
+            if ((ch.nanCount ?? 0) > 0) { notes.push(`NaN:${ch.nanCount}`); }
+            if ((ch.infCount ?? 0) > 0) { notes.push(`Inf:${ch.infCount}`); }
+            line += ` [${notes.join(' ')}]`;
+        }
+        lines.push(line);
     }
     const text = lines.join('\n');
     statsBox.style.display = 'block';

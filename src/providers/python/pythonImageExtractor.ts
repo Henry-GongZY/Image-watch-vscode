@@ -3,6 +3,7 @@ import { exactArrayBuffer } from '../../core/binary';
 import { ImageLayout, inferImageLayout, isValidBase64ByteLength, isValidImageSize } from '../../core/imageLayout';
 import { fingerprintDapImage } from '../../debug/imageFingerprint';
 import { readMemoryBytes } from '../../debug/memory';
+import { bytesForScalarType } from '../../debug/nativeScalar';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { parseDebuggerJson, unwrapDebuggerString } from './pythonResult';
 
@@ -40,19 +41,19 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
 
             const outputDtype = this.outputDtype(metadata.dtype);
             const transformedArray = this.applyLayout(this.arrayExpression(target.expression), layout);
-            const requiresConversion = outputDtype === 'uint8' && !this.isUint8(metadata.dtype);
-            const conversion = requiresConversion
-                ? await this.resolveUint8Conversion(transformedArray, layout, metadata.dtype, context)
-                : undefined;
+            const conversion = this.resolveConversion(metadata.dtype, outputDtype);
             const dataExpression = conversion
-                ? this.convertToUint8(transformedArray, conversion)
+                ? this.applyConversion(transformedArray, conversion)
                 : `__import__('numpy').asarray(${transformedArray})`;
             const bytesPerSample = this.bytesPerSample(outputDtype);
             const expectedBytes = layout.width * layout.height * layout.channels * bytesPerSample;
             if (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0) { return null; }
 
+            const healthWarning = this.isFloatDtype(metadata.dtype)
+                ? await this.probeFloatHealth(transformedArray, layout, context)
+                : '';
             const shapeInfo = `shape=${metadata.shape.join('x')} (${layout.transform})`;
-            const typeDetails = [target.type, metadata.dtype, metadata.device, shapeInfo].filter(Boolean).join(' | ');
+            const typeDetails = `${[target.type, metadata.dtype, metadata.device, shapeInfo].filter(Boolean).join(' | ')}${healthWarning}`;
             const dataSource: DapImageDataSource = {
                 kind: 'dap',
                 expression: conversion ? transformedArray : dataExpression,
@@ -151,35 +152,35 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
         }
     }
 
-    private async resolveUint8Conversion(
-        transformedArray: string,
-        layout: ImageLayout,
+    private resolveConversion(
         sourceDtype: string | undefined,
-        context: ExtractionContext
-    ): Promise<NonNullable<DapImageDataSource['conversion']>> {
-        if (!this.isFloatDtype(sourceDtype)) { return 'clamp-uint8'; }
-        const stepY = Math.max(1, Math.ceil(layout.height / 64));
-        const stepX = Math.max(1, Math.ceil(layout.width / 64));
-        const sampleSlice = layout.channels === 1
-            ? `(${transformedArray})[::${stepY},::${stepX}]`
-            : `(${transformedArray})[::${stepY},::${stepX},:]`;
-        const probeExpression =
-            `(lambda a: '1' if (a.size and float(a.min()) >= 0 and float(a.max()) <= 1) else '0')(${sampleSlice})`;
-        try {
-            const probeResult = await context.dap.evaluate(probeExpression, context.frameId, 'watch');
-            const token = unwrapDebuggerString(probeResult.result);
-            if (token === '1') { return 'scale-255-uint8'; }
-            if (token === '0') { return 'clamp-uint8'; }
-        } catch {
-            // Fall back to per-request range detection if the adapter rejects the probe.
-        }
-        return 'normalize-uint8';
+        outputDtype: ScalarType
+    ): DapImageDataSource['conversion'] {
+        const normalized = String(sourceDtype ?? '').toLowerCase().replace(/^.*\./, '');
+        if (!normalized || normalized === outputDtype) { return undefined; }
+        if (normalized === 'bool') { return 'bool-uint8'; }
+        if (outputDtype === 'int16') { return 'cast-int16'; }
+        if (outputDtype === 'float32') { return 'cast-float32'; }
+        if (outputDtype === 'float64') { return undefined; }
+        return 'cast-uint8';
     }
 
-    private convertToUint8(
+    private applyConversion(
         arrayExpression: string,
         conversion: NonNullable<DapImageDataSource['conversion']>
     ): string {
+        if (conversion === 'cast-float32') {
+            return `__import__('numpy').asarray(${arrayExpression}, dtype='<f4')`;
+        }
+        if (conversion === 'cast-int16') {
+            return `__import__('numpy').asarray(${arrayExpression}, dtype='<i2')`;
+        }
+        if (conversion === 'cast-uint8') {
+            return `__import__('numpy').asarray(${arrayExpression}, dtype='uint8')`;
+        }
+        if (conversion === 'bool-uint8') {
+            return `(__import__('numpy').asarray(${arrayExpression}, dtype='uint8') * 255)`;
+        }
         if (conversion === 'scale-255-uint8') {
             return `__import__('numpy').clip((${arrayExpression}) * 255, 0, 255).astype('uint8')`;
         }
@@ -191,15 +192,46 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
             `0, 255).astype('uint8'))(${arrayExpression})`;
     }
 
-    private outputDtype(sourceDtype: string | undefined): ScalarType {
-        const normalized = String(sourceDtype ?? '').toLowerCase();
-        if (normalized === 'uint16' || normalized.endsWith('.uint16')) { return 'uint16'; }
-        return 'uint8';
+    private async probeFloatHealth(
+        transformedArray: string,
+        layout: ImageLayout,
+        context: ExtractionContext
+    ): Promise<string> {
+        const stepY = Math.max(1, Math.ceil(layout.height / 64));
+        const stepX = Math.max(1, Math.ceil(layout.width / 64));
+        const sampleSlice = layout.channels === 1
+            ? `(${transformedArray})[::${stepY},::${stepX}]`
+            : `(${transformedArray})[::${stepY},::${stepX},:]`;
+        const probeExpression =
+            `(lambda a: f"{int(__import__('numpy').isnan(a).sum())},{int(__import__('numpy').isinf(a).sum())}")(${sampleSlice})`;
+        try {
+            const probeResult = await context.dap.evaluate(probeExpression, context.frameId, 'watch');
+            const token = unwrapDebuggerString(probeResult.result).trim();
+            const match = /^(\d+),(\d+)$/.exec(token);
+            if (!match) { return ''; }
+            const nanCount = Number.parseInt(match[1], 10);
+            const infCount = Number.parseInt(match[2], 10);
+            const parts: string[] = [];
+            if (nanCount > 0) { parts.push(`NaN:${nanCount}`); }
+            if (infCount > 0) { parts.push(`Inf:${infCount}`); }
+            return parts.length > 0 ? ` [${parts.join(' ')}]` : '';
+        } catch {
+            return '';
+        }
     }
 
-    private isUint8(sourceDtype: string | undefined): boolean {
-        const normalized = String(sourceDtype ?? '').toLowerCase();
-        return normalized === 'uint8' || normalized.endsWith('.uint8');
+    private outputDtype(sourceDtype: string | undefined): ScalarType {
+        const normalized = String(sourceDtype ?? '').toLowerCase().replace(/^.*\./, '');
+        if (normalized === 'uint16') { return 'uint16'; }
+        if (normalized === 'int8' || normalized === 'int16') { return 'int16'; }
+        if (normalized === 'int32') { return 'int32'; }
+        if (normalized === 'float64') { return 'float64'; }
+        if (normalized === 'float16' || normalized === 'bfloat16' || normalized === 'float32' ||
+            normalized === 'uint32' || normalized === 'int64' || normalized === 'uint64' ||
+            normalized.includes('float')) {
+            return 'float32';
+        }
+        return 'uint8';
     }
 
     private isFloatDtype(sourceDtype: string | undefined): boolean {
@@ -207,7 +239,7 @@ export abstract class PythonImageExtractor implements ContainerExtractor {
     }
 
     private bytesPerSample(dtype: ScalarType): number {
-        return dtype === 'uint16' ? 2 : 1;
+        return bytesForScalarType(dtype);
     }
 
     private resolveChannelOrder(channels: number): ChannelOrder {

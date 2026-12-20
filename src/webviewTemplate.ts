@@ -77,9 +77,24 @@ function getBody(): string {
         <option value="viridis">Viridis</option>
         <option value="magma">Magma</option>
         <option value="inferno">Inferno</option>
+        <option value="label">Label</option>
       </select>
+      <select id="imgRangeMode" title="Dynamic range">
+        <option value="auto">Range: Auto</option>
+        <option value="p1-99">P1-P99</option>
+        <option value="manual">Manual</option>
+      </select>
+      <input id="imgRangeMin" type="number" step="any" placeholder="Min" title="Manual range minimum" hidden>
+      <input id="imgRangeMax" type="number" step="any" placeholder="Max" title="Manual range maximum" hidden>
+      <select id="imgToneCurve" title="Tone curve">
+        <option value="linear">Linear</option>
+        <option value="log">Log</option>
+        <option value="gamma">Gamma</option>
+      </select>
+      <input id="imgGamma" type="number" min="0.1" max="5" step="0.1" value="1.0" title="Gamma value" hidden>
       <button id="btnAutoContrast" type="button" title="Toggle auto contrast stretch">Auto</button>
       <button id="btnClipHighlight" type="button" title="Highlight underflow (0, blue) and saturation (max, red)">Clip</button>
+      <button id="btnNanHighlight" type="button" class="active" title="Highlight NaN (magenta) and Inf (cyan) pixels">NaN</button>
       <button id="btnHistogram" type="button" title="Toggle RGB / grayscale histogram">Hist</button>
       <select id="imgOrderOverride" title="Channel order override">
         <option value="auto">Order: Auto</option>

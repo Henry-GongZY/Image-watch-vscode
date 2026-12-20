@@ -3,6 +3,7 @@ import { computeHistogramFromRaw } from './histogram';
 import {
     b64ToU8,
     binaryPixels,
+    bytesPerSample,
     fillRgbaWithOptions,
     formatSampleValue,
     prepareHiDpiCanvas,
@@ -102,6 +103,21 @@ function defaultRawBytes(image: Pick<ImageVisualization, 'isFile' | 'pixelData' 
     return null;
 }
 
+const DEFAULT_DISPLAY_OPTIONS: DisplayOptions = {
+    channelMode: 'all',
+    colormap: 'none',
+    channelOrderOverride: 'auto',
+    autoContrast: false,
+    clipHighlight: false,
+    nanHighlight: true,
+    rangeMode: 'auto',
+    rangeMin: null,
+    rangeMax: null,
+    toneCurve: 'linear',
+    gamma: 1,
+    valueFormat: 'dec'
+};
+
 export function drawRawThumbnail(
     canvas: HTMLCanvasElement,
     image: Pick<ImageVisualization, 'width' | 'height' | 'channels' | 'dtype' | 'channelOrder' | 'isFile' | 'pixelData' | 'base64Data'>,
@@ -127,36 +143,19 @@ export function drawRawThumbnail(
     const ctx = canvas.getContext('2d');
     if (!ctx) { return; }
     const pixels = ctx.createImageData(width, height);
+    const bps = bytesPerSample(image.dtype);
+    const ch = image.channels;
+    const sampled = new Uint8Array(width * height * ch * bps);
     for (let y = 0; y < height; y++) {
         const sourceY = Math.min(image.height - 1, Math.floor((y + 0.5) / ratio));
         for (let x = 0; x < width; x++) {
             const sourceX = Math.min(image.width - 1, Math.floor((x + 0.5) / ratio));
-            const sourceIndex = (sourceY * image.width + sourceX) * image.channels;
-            const targetIndex = (y * width + x) * 4;
-            const values: number[] = [];
-            for (let channel = 0; channel < image.channels; channel++) {
-                values.push(sampleValue(raw, sourceIndex + channel, image.dtype));
-            }
-            const display = (value: number) => (image.dtype === 'uint16' ? Math.round(value / 257) : value);
-            const order = image.channelOrder || 'rgb';
-            if (image.channels === 1) {
-                pixels.data[targetIndex] = pixels.data[targetIndex + 1] = pixels.data[targetIndex + 2] = display(values[0]);
-            } else if (image.channels === 2) {
-                pixels.data[targetIndex] = display(values[0]);
-                pixels.data[targetIndex + 1] = display(values[1]);
-                pixels.data[targetIndex + 2] = 0;
-            } else if (order === 'rgb' || order === 'rgba') {
-                pixels.data[targetIndex] = display(values[0]);
-                pixels.data[targetIndex + 1] = display(values[1]);
-                pixels.data[targetIndex + 2] = display(values[2]);
-            } else {
-                pixels.data[targetIndex] = display(values[2]);
-                pixels.data[targetIndex + 1] = display(values[1]);
-                pixels.data[targetIndex + 2] = display(values[0]);
-            }
-            pixels.data[targetIndex + 3] = image.channels === 4 ? display(values[3]) : 255;
+            const srcOff = (sourceY * image.width + sourceX) * ch * bps;
+            const dstOff = (y * width + x) * ch * bps;
+            sampled.set(raw.subarray(srcOff, srcOff + ch * bps), dstOff);
         }
     }
+    fillRgbaWithOptions(pixels.data, sampled, ch, image.channelOrder, image.dtype, DEFAULT_DISPLAY_OPTIONS);
     ctx.putImageData(pixels, 0, 0);
 }
 
@@ -232,14 +231,7 @@ export function createViewportRenderer(
         hoverX: 0,
         hoverY: 0,
         heatmap: false,
-        displayOptions: {
-            channelMode: 'all',
-            colormap: 'none',
-            channelOrderOverride: 'auto',
-            autoContrast: false,
-            clipHighlight: false,
-            valueFormat: 'dec'
-        },
+        displayOptions: { ...DEFAULT_DISPLAY_OPTIONS },
         histogramData: null
     };
 
@@ -507,11 +499,11 @@ export function createViewportRenderer(
             existing.usedAt = Date.now();
             return existing;
         }
-        const bytesPerSample = state.image.dtype === 'uint16' ? 2 : 1;
-        const raw = new Uint8Array(width * height * state.image.channels * bytesPerSample);
-        const rowBytes = width * state.image.channels * bytesPerSample;
+        const bps = bytesPerSample(state.image.dtype);
+        const raw = new Uint8Array(width * height * state.image.channels * bps);
+        const rowBytes = width * state.image.channels * bps;
         for (let y = 0; y < height; y++) {
-            const sourceStart = ((top + y) * state.image.width + left) * state.image.channels * bytesPerSample;
+            const sourceStart = ((top + y) * state.image.width + left) * state.image.channels * bps;
             raw.set(state.raw.subarray(sourceStart, sourceStart + rowBytes), y * rowBytes);
         }
         const entry: TileEntry = existing ?? {
@@ -649,16 +641,16 @@ export function createViewportRenderer(
         const ctx = output.getContext('2d');
         if (!ctx) { return output; }
         const pixels = ctx.createImageData(width, height);
-        const bytesPerSample = state.image.dtype === 'uint16' ? 2 : 1;
+        const bps = bytesPerSample(state.image.dtype);
         const ch = state.image.channels;
-        const sampled = new Uint8Array(width * height * ch * bytesPerSample);
+        const sampled = new Uint8Array(width * height * ch * bps);
         for (let y = 0; y < height; y++) {
             const sourceY = Math.min(state.image.height - 1, Math.floor((y + 0.5) / ratio));
             for (let x = 0; x < width; x++) {
                 const sourceX = Math.min(state.image.width - 1, Math.floor((x + 0.5) / ratio));
-                const srcOff = (sourceY * state.image.width + sourceX) * ch * bytesPerSample;
-                const dstOff = (y * width + x) * ch * bytesPerSample;
-                sampled.set(state.raw.subarray(srcOff, srcOff + ch * bytesPerSample), dstOff);
+                const srcOff = (sourceY * state.image.width + sourceX) * ch * bps;
+                const dstOff = (y * width + x) * ch * bps;
+                sampled.set(state.raw.subarray(srcOff, srcOff + ch * bps), dstOff);
             }
         }
         const activeOpts: DisplayOptions = {
@@ -716,7 +708,12 @@ export function createViewportRenderer(
         ctx.font = `${fontSize}px Consolas, "Courier New", monospace`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        const labelWidth = Math.ceil(ctx.measureText(state.image.dtype === 'uint16' ? '65535' : '255').width) + 8;
+        const sampleProbe = state.image.dtype === 'uint16'
+            ? '65535'
+            : (state.image.dtype === 'int16' || state.image.dtype === 'int32' || state.image.dtype === 'float32' || state.image.dtype === 'float64'
+                ? '-1.23e+2'
+                : '255');
+        const labelWidth = Math.ceil(ctx.measureText(sampleProbe).width) + 8;
         for (let y = rect.y0; y < rect.y1; y++) {
             for (let x = rect.x0; x < rect.x1; x++) {
                 const values: number[] = [];
@@ -739,7 +736,11 @@ export function createViewportRenderer(
                 ctx.strokeRect(labelX + 0.5, labelY + 0.5, labelWidth - 1, labelHeight - 1);
                 ctx.fillStyle = 'rgba(12,12,12,0.96)';
                 for (let index = 0; index < values.length; index++) {
-                    ctx.fillText(String(values[index]), labelX + labelWidth / 2, labelY + 2 + lineHeight * (index + 0.5));
+                    ctx.fillText(
+                        formatSampleValue(values[index], state.image.dtype, state.displayOptions.valueFormat),
+                        labelX + labelWidth / 2,
+                        labelY + 2 + lineHeight * (index + 0.5)
+                    );
                 }
             }
         }
@@ -890,6 +891,12 @@ export function createViewportRenderer(
             next.channelOrderOverride !== state.displayOptions.channelOrderOverride ||
             next.autoContrast !== state.displayOptions.autoContrast ||
             next.clipHighlight !== state.displayOptions.clipHighlight ||
+            next.nanHighlight !== state.displayOptions.nanHighlight ||
+            next.rangeMode !== state.displayOptions.rangeMode ||
+            next.rangeMin !== state.displayOptions.rangeMin ||
+            next.rangeMax !== state.displayOptions.rangeMax ||
+            next.toneCurve !== state.displayOptions.toneCurve ||
+            next.gamma !== state.displayOptions.gamma ||
             next.valueFormat !== state.displayOptions.valueFormat;
         state.displayOptions = next;
         state.heatmap = next.colormap === 'jet';

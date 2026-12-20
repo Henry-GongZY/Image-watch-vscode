@@ -2,7 +2,7 @@ import { createHash } from 'crypto';
 import { ChannelOrder, DapImageDataSource, NativeScalarFormat, ScalarType } from '../../core/visualization';
 import { DapClient } from '../../debug/dapClient';
 import { readRawNativeMemoryRegion } from '../../debug/imageRegion';
-import { isFloatNativeFormat, convertNativePixels, formatFloatHealthWarning, shouldScaleFloatTo255 } from '../../debug/nativeScalar';
+import { isFloatNativeFormat, encodeNativePixelsForDisplay, formatFloatHealthWarning, shouldScaleFloatTo255 } from '../../debug/nativeScalar';
 import { DapVariable } from '../../debug/types';
 import { ExtractionContext } from '../types';
 
@@ -277,11 +277,11 @@ export async function fingerprintDirectNativeImageWithHealth(
         displayDtype
     );
     if (!rawSample) { return null; }
-    if (isFloatNativeFormat(nativeFormat)) {
+    if (displayDtype === 'uint8' && isFloatNativeFormat(nativeFormat)) {
         dataSource.conversion = shouldScaleFloatTo255(rawSample, nativeFormat) ? 'scale-255-uint8' : 'clamp-uint8';
     }
     const healthWarning = formatFloatHealthWarning(rawSample, nativeFormat);
-    const displaySample = convertNativePixels(rawSample, nativeFormat, dataSource.conversion);
+    const displaySample = encodeNativePixelsForDisplay(rawSample, nativeFormat, displayDtype, dataSource.conversion);
     const hash = createHash('sha256');
     hash.update(`${width}x${height}:${channels}:${displayDtype}:${channelOrder}:`);
     hash.update(displaySample);

@@ -442,15 +442,24 @@ body {
 }
 
 .img-tools-bar select,
-.img-tools-bar button {
+.img-tools-bar button,
+.img-tools-bar input[type='number'] {
   height: 21px;
   padding: 0 5px;
   border-radius: 3px;
   font-size: 11px;
-  cursor: pointer;
   background: var(--vscode-input-background, #3c3c3c);
   color: var(--vscode-input-foreground, #e0e0e0);
   border: 1px solid var(--vscode-input-border, #555);
+}
+
+.img-tools-bar select,
+.img-tools-bar button {
+  cursor: pointer;
+}
+
+.img-tools-bar input[type='number'] {
+  width: 58px;
 }
 
 .img-tools-bar button:hover {

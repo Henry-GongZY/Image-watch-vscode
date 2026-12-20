@@ -17,6 +17,12 @@ function test(name, fn) {
     }
 }
 
+function assert(condition, message) {
+    if (!condition) {
+        throw new Error(message || 'assertion failed');
+    }
+}
+
 function assertEqual(actual, expected, message) {
     if (actual !== expected) {
         throw new Error(`${message || 'value'}: expected ${expected}, got ${actual}`);
@@ -532,6 +538,86 @@ test('computes single-channel and multi-channel RGB/RGBA histograms', () => {
     assertEqual(rgbaHist.r[50], 1);
     assertEqual(rgbaHist.g[100], 1);
     assertEqual(rgbaHist.b[150], 1);
+});
+
+test('renders float32/int16 precision with window/level, tone curves, label LUT, and NaN/Inf highlights', () => {
+    const f32 = new Float32Array([-10, 0, 10, Number.NaN, Infinity, -Infinity]);
+    const f32Bytes = new Uint8Array(f32.buffer);
+    assertEqual(helpers.sampleValue(f32Bytes, 0, 'float32'), -10);
+    assert(Number.isNaN(helpers.sampleValue(f32Bytes, 3, 'float32')));
+    assertEqual(helpers.sampleValue(f32Bytes, 4, 'float32'), Infinity);
+
+    const outNanOn = new Uint8ClampedArray(6 * 4);
+    helpers.fillRgbaWithOptions(outNanOn, f32Bytes, 1, 'gray', 'float32', {
+        channelMode: 'all', colormap: 'none', channelOrderOverride: 'auto',
+        autoContrast: false, clipHighlight: false, nanHighlight: true,
+        rangeMode: 'auto', rangeMin: null, rangeMax: null, toneCurve: 'linear', gamma: 1, valueFormat: 'dec'
+    });
+    assertEqual(outNanOn[0], 0);
+    assertEqual(outNanOn[4], 128);
+    assertEqual(outNanOn[8], 255);
+    // NaN -> magenta (255, 0, 255)
+    assertEqual(`${outNanOn[12]},${outNanOn[13]},${outNanOn[14]}`, '255,0,255');
+    // +Inf -> cyan (0, 255, 255)
+    assertEqual(`${outNanOn[16]},${outNanOn[17]},${outNanOn[18]}`, '0,255,255');
+    // -Inf -> blue (0, 160, 255)
+    assertEqual(`${outNanOn[20]},${outNanOn[21]},${outNanOn[22]}`, '0,160,255');
+
+    const outManualGamma = new Uint8ClampedArray(6 * 4);
+    helpers.fillRgbaWithOptions(outManualGamma, f32Bytes, 1, 'gray', 'float32', {
+        channelMode: 'all', colormap: 'none', channelOrderOverride: 'auto',
+        autoContrast: false, clipHighlight: false, nanHighlight: false,
+        rangeMode: 'manual', rangeMin: 0, rangeMax: 20, toneCurve: 'gamma', gamma: 2.0, valueFormat: 'dec'
+    });
+    assertEqual(outManualGamma[0], 0);
+    assertEqual(outManualGamma[4], 0);
+    // 10 in [0,20] -> t=0.5 -> gamma 2.0 -> 0.5^(1/2) ≈ 0.707 -> 180 (or 0.5^2=64)
+    assert(outManualGamma[8] > 30 && outManualGamma[8] < 220, `unexpected gamma output ${outManualGamma[8]}`);
+
+    const outLog = new Uint8ClampedArray(6 * 4);
+    helpers.fillRgbaWithOptions(outLog, f32Bytes, 1, 'gray', 'float32', {
+        channelMode: 'all', colormap: 'none', channelOrderOverride: 'auto',
+        autoContrast: false, clipHighlight: false, nanHighlight: false,
+        rangeMode: 'manual', rangeMin: 0, rangeMax: 100, toneCurve: 'log', gamma: 1, valueFormat: 'dec'
+    });
+    assert(outLog[8] > Math.round((10 / 100) * 255), 'log curve must brighten low positive values');
+
+    const labelPx = new Uint8Array([0, 1, 2, 3]);
+    const outLabel = new Uint8ClampedArray(4 * 4);
+    helpers.fillRgbaWithOptions(outLabel, labelPx, 1, 'gray', 'uint8', {
+        channelMode: 'all', colormap: 'label', channelOrderOverride: 'auto',
+        autoContrast: false, clipHighlight: false, nanHighlight: true,
+        rangeMode: 'auto', rangeMin: null, rangeMax: null, toneCurve: 'linear', gamma: 1, valueFormat: 'dec'
+    });
+    assertEqual(`${outLabel[0]},${outLabel[1]},${outLabel[2]}`, '0,0,0');
+    assert(outLabel[4] !== outLabel[8] || outLabel[5] !== outLabel[9], 'distinct labels must produce distinct colors');
+
+    const roi = helpers.computeRoiStats(f32Bytes, 3, 2, 1, 'float32', 'gray', { x: 0, y: 0, width: 3, height: 2 });
+    assertEqual(roi.channels[0].min, -10);
+    assertEqual(roi.channels[0].max, 10);
+    assertEqual(roi.channels[0].nanCount, 1);
+    assertEqual(roi.channels[0].infCount, 2);
+
+    const prof = helpers.sampleLineProfile(f32Bytes, 3, 2, 1, 'float32', 'gray', 0, 0, 2, 0);
+    assertEqual(prof.minValue, -10);
+    assertEqual(prof.maxValue, 10);
+
+    const i16 = new Int16Array([-1000, 0, 1000, 2000]);
+    const i16Bytes = new Uint8Array(i16.buffer);
+    assertEqual(helpers.sampleValue(i16Bytes, 0, 'int16'), -1000);
+    const outI16 = new Uint8ClampedArray(4 * 4);
+    helpers.fillRgbaWithOptions(outI16, i16Bytes, 1, 'gray', 'int16', {
+        channelMode: 'all', colormap: 'none', channelOrderOverride: 'auto',
+        autoContrast: false, clipHighlight: false, nanHighlight: true,
+        rangeMode: 'p1-99', rangeMin: null, rangeMax: null, toneCurve: 'linear', gamma: 1, valueFormat: 'dec'
+    });
+    assertEqual(outI16[0], 0);
+    assertEqual(outI16[12], 255);
+
+    const fHist = computeHistogramFromRaw(f32Bytes, 6, 1, 'float32', 'gray');
+    assertEqual(fHist.total, 3);
+    assertEqual(fHist.minVal, -10);
+    assertEqual(fHist.rangeMax, 10);
 });
 
 console.log(`\nRenderer tests: ${passed} passed, ${failed} failed`);

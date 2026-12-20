@@ -17,6 +17,7 @@ export interface ExtractionContext {
     source: VisualizationSource;
     createId(prefix: string, name: string): string;
     previousContentFingerprint?(expression: string): string | undefined;
+    sliceIndices?: readonly number[];
 }
 
 export interface ContainerExtractor {

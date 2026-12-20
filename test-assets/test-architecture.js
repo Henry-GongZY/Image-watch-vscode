@@ -765,6 +765,121 @@ test('contributes editor visualizeSelection command and context menu', () => {
     assert(paletteMenu && paletteMenu.when.includes('editorHasSelection'));
 });
 
+test('preserves native float/signed precision in displayDtypeForNativeFormat and encodeNativePixelsForDisplay', () => {
+    const { displayDtypeForNativeFormat, encodeNativePixelsForDisplay } = require('../out/debug/nativeScalar');
+    assertEqual(displayDtypeForNativeFormat('uint8'), 'uint8');
+    assertEqual(displayDtypeForNativeFormat('bool'), 'uint8');
+    assertEqual(displayDtypeForNativeFormat('uint16'), 'uint16');
+    assertEqual(displayDtypeForNativeFormat('int8'), 'int16');
+    assertEqual(displayDtypeForNativeFormat('int16'), 'int16');
+    assertEqual(displayDtypeForNativeFormat('int32'), 'int32');
+    assertEqual(displayDtypeForNativeFormat('float16'), 'float32');
+    assertEqual(displayDtypeForNativeFormat('bfloat16'), 'float32');
+    assertEqual(displayDtypeForNativeFormat('float32'), 'float32');
+    assertEqual(displayDtypeForNativeFormat('float64'), 'float64');
+
+    const srcF32 = new Float32Array([-2.5, 0, 1.25, 42.0]);
+    const encF32 = encodeNativePixelsForDisplay(new Uint8Array(srcF32.buffer), 'float32', 'float32');
+    assertEqual(Array.from(new Float32Array(encF32.buffer, encF32.byteOffset, 4)).join(','), '-2.5,0,1.25,42');
+
+    const srcI16 = new Int16Array([-1024, 0, 512, 32000]);
+    const encI16 = encodeNativePixelsForDisplay(new Uint8Array(srcI16.buffer), 'int16', 'int16');
+    assertEqual(Array.from(new Int16Array(encI16.buffer, encI16.byteOffset, 4)).join(','), '-1024,0,512,32000');
+
+    // float16 1.0 = 0x3C00, -2.0 = 0xC000
+    const f16 = new Uint16Array([0x3c00, 0xc000]);
+    const encF16 = encodeNativePixelsForDisplay(new Uint8Array(f16.buffer), 'float16', 'float32');
+    assertEqual(Array.from(new Float32Array(encF16.buffer, encF16.byteOffset, 2)).join(','), '1,-2');
+});
+
+test('exports float32 and int16 images cleanly with encodeNpy and finite-range imageVisualizationToRgba', () => {
+    const { encodeNpy, imageVisualizationToRgba } = require('../out/core/exportEncoder');
+    const f32 = new Float32Array([-1.0, 0.0, 1.0, Number.NaN]);
+    const npyF32 = encodeNpy([2, 2], 'float32', new Uint8Array(f32.buffer));
+    const headerLenF = npyF32[8] | (npyF32[9] << 8);
+    const headerF = Buffer.from(npyF32.subarray(10, 10 + headerLenF)).toString('latin1');
+    assert(headerF.includes("'<f4'"), `expected '<f4' in NPY header, got ${headerF}`);
+    const payloadF = npyF32.subarray(10 + headerLenF);
+    const roundF = new Float32Array(payloadF.buffer.slice(payloadF.byteOffset, payloadF.byteOffset + payloadF.byteLength));
+    assertEqual(roundF[0], -1.0);
+    assert(Number.isNaN(roundF[3]));
+
+    const rgbaF = imageVisualizationToRgba({ width: 2, height: 2, channels: 1, dtype: 'float32', channelOrder: 'gray' }, new Uint8Array(f32.buffer));
+    assertEqual(rgbaF[0], 0);
+    assertEqual(rgbaF[4], 128);
+    assertEqual(rgbaF[8], 255);
+
+    const i16 = new Int16Array([-100, 0, 100, 300]);
+    const npyI16 = encodeNpy([2, 2], 'int16', new Uint8Array(i16.buffer));
+    const headerLenI = npyI16[8] | (npyI16[9] << 8);
+    const headerI = Buffer.from(npyI16.subarray(10, 10 + headerLenI)).toString('latin1');
+    assert(headerI.includes("'<i2'"), `expected '<i2' in NPY header, got ${headerI}`);
+    const rgbaI = imageVisualizationToRgba({ width: 2, height: 2, channels: 1, dtype: 'int16', channelOrder: 'gray' }, new Uint8Array(i16.buffer));
+    assertEqual(rgbaI[0], 0);
+    assertEqual(rgbaI[12], 255);
+});
+
+test('supports @overlay, @slice, @grid parsing and float/overlay/stitch execution', () => {
+    const {
+        applyOverlay,
+        applyWatchOperator,
+        parseWatchOperator,
+        stitchImageGrid
+    } = require('../out/core/watchOperators');
+
+    const sliceAst = parseWatchOperator('@slice(tensor, 2, 1)');
+    assert(sliceAst && sliceAst.name === 'slice');
+    assertEqual(sliceAst.params.join(','), '2,1');
+
+    const gridAst = parseWatchOperator('@grid(tensor, 3, 9)');
+    assert(gridAst && gridAst.name === 'grid');
+    assertEqual(gridAst.params.join(','), '3,9');
+
+    const overlayAst = parseWatchOperator('@overlay(img, mask, 0.5)');
+    assert(overlayAst && overlayAst.name === 'overlay');
+    assertEqual(overlayAst.imageExpressions.length, 2);
+    assertEqual(overlayAst.params[0], '0.5');
+
+    const img = {
+        id: 'base', kind: 'image', name: 'base', source: 'watch',
+        width: 2, height: 1, channels: 1, dtype: 'uint8', channelOrder: 'gray',
+        encoding: 'raw', isFile: false,
+        pixelData: new Uint8Array([0, 100]).buffer
+    };
+    const mask = {
+        id: 'mask', kind: 'image', name: 'mask', source: 'watch',
+        width: 2, height: 1, channels: 1, dtype: 'uint8', channelOrder: 'gray',
+        encoding: 'raw', isFile: false,
+        pixelData: new Uint8Array([0, 2]).buffer
+    };
+    const overlaid = applyOverlay(img, mask, 0.5, { id: 'ov', name: '@overlay(base, mask, 0.5)' });
+    const oBytes = new Uint8Array(overlaid.pixelData);
+    assertEqual(overlaid.channels, 3);
+    assertEqual(oBytes[0], 0);
+    assert(oBytes[3] !== 100 || oBytes[4] !== 100 || oBytes[5] !== 100, 'non-zero mask pixel must be tinted');
+
+    const s0 = { ...img, id: 's0', pixelData: new Uint8Array([10, 20]).buffer };
+    const s1 = { ...img, id: 's1', pixelData: new Uint8Array([30, 40]).buffer };
+    const s2 = { ...img, id: 's2', pixelData: new Uint8Array([50, 60]).buffer };
+    const grid = stitchImageGrid([s0, s1, s2], 2, { id: 'gr', name: '@grid(t, 2, 3)' });
+    // gap = 1 -> outW = 2*2 + 1 = 5, outH = 2*1 + 1 = 3
+    assertEqual(grid.width, 5);
+    assertEqual(grid.height, 3);
+    const gBytes = new Uint8Array(grid.pixelData);
+    assertEqual(gBytes[0], 10);
+    assertEqual(gBytes[1], 20);
+    assertEqual(gBytes[3], 30);
+    assertEqual(gBytes[4], 40);
+    assertEqual(gBytes[10], 50);
+
+    // Float32 @diff preserves float32 precision with signed values.
+    const fA = { ...img, dtype: 'float32', pixelData: new Float32Array([1.5, -2.0]).buffer };
+    const fB = { ...img, dtype: 'float32', pixelData: new Float32Array([0.5, 1.0]).buffer };
+    const fDiff = applyWatchOperator(parseWatchOperator('@diff(a,b)'), [fA, fB], { id: 'df', name: '@diff(a,b)' });
+    assertEqual(fDiff.dtype, 'float32');
+    assertEqual(Array.from(new Float32Array(fDiff.pixelData)).join(','), '1,3');
+});
+
 Promise.all(pendingTests).then(() => {
     console.log(`\nArchitecture tests: ${passed} passed, ${failed} failed`);
     if (failed > 0) { process.exit(1); }

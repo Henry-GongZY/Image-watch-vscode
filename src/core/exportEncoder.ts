@@ -35,13 +35,65 @@ function pngChunk(type: string, data: Uint8Array): Buffer {
     return Buffer.concat([lenBuf, typeBuf, Buffer.from(data.buffer, data.byteOffset, data.byteLength), crcBuf]);
 }
 
-function sampleToDisplayByte(raw: Uint8Array, index: number, dtype: ScalarType): number {
+function readExportSample(raw: Uint8Array, view: DataView, index: number, dtype: ScalarType): number {
+    switch (dtype) {
+        case 'uint16':
+            return view.getUint16(index * 2, true);
+        case 'int16':
+            return view.getInt16(index * 2, true);
+        case 'int32':
+            return view.getInt32(index * 4, true);
+        case 'float32':
+            return view.getFloat32(index * 4, true);
+        case 'float64':
+            return view.getFloat64(index * 8, true);
+        default:
+            return raw[index] ?? 0;
+    }
+}
+
+function computeExportWindow(raw: Uint8Array, totalSamples: number, dtype: ScalarType): { lo: number; hi: number; isFloat: boolean } {
+    if (dtype === 'uint8') { return { lo: 0, hi: 255, isFloat: false }; }
+    if (dtype === 'uint16') { return { lo: 0, hi: 65535, isFloat: false }; }
+    const isFloat = dtype === 'float32' || dtype === 'float64';
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    let minVal = Infinity;
+    let maxVal = -Infinity;
+    let sawFinite = false;
+    for (let i = 0; i < totalSamples; i++) {
+        const v = readExportSample(raw, view, i, dtype);
+        if (!Number.isFinite(v)) { continue; }
+        sawFinite = true;
+        if (v < minVal) { minVal = v; }
+        if (v > maxVal) { maxVal = v; }
+    }
+    if (!sawFinite) { return { lo: 0, hi: 1, isFloat }; }
+    if (isFloat) {
+        if (minVal >= 0 && maxVal <= 1) { return { lo: 0, hi: 1, isFloat: true }; }
+        if (minVal >= 0 && maxVal <= 255) { return { lo: 0, hi: 255, isFloat: true }; }
+        return { lo: minVal, hi: maxVal > minVal ? maxVal : minVal + 1, isFloat: true };
+    }
+    if (minVal >= 0 && maxVal <= 255) { return { lo: 0, hi: 255, isFloat: false }; }
+    return { lo: minVal, hi: maxVal > minVal ? maxVal : minVal + 1, isFloat: false };
+}
+
+function sampleToExportByte(
+    raw: Uint8Array,
+    view: DataView,
+    index: number,
+    dtype: ScalarType,
+    win: { lo: number; hi: number; isFloat: boolean }
+): number {
+    if (dtype === 'uint8') { return raw[index] ?? 0; }
     if (dtype === 'uint16') {
-        const offset = index * 2;
-        const val = raw[offset] | (raw[offset + 1] << 8);
+        const val = view.getUint16(index * 2, true);
         return Math.max(0, Math.min(255, Math.round(val / 257)));
     }
-    return raw[index] ?? 0;
+    const v = readExportSample(raw, view, index, dtype);
+    if (!Number.isFinite(v)) { return 0; }
+    const span = win.hi - win.lo;
+    if (!(span > 0)) { return 0; }
+    return Math.max(0, Math.min(255, Math.round(((v - win.lo) / span) * 255)));
 }
 
 export function imageVisualizationToRgba(
@@ -52,31 +104,33 @@ export function imageVisualizationToRgba(
     const pixelCount = width * height;
     const out = new Uint8Array(pixelCount * 4);
     const isRgb = channelOrder === 'rgb' || channelOrder === 'rgba';
+    const view = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+    const win = computeExportWindow(rawBytes, pixelCount * channels, dtype);
 
     for (let i = 0; i < pixelCount; i++) {
         const s = i * channels;
         const d = i * 4;
         if (channels === 1) {
-            const v = sampleToDisplayByte(rawBytes, s, dtype);
+            const v = sampleToExportByte(rawBytes, view, s, dtype, win);
             out[d] = v;
             out[d + 1] = v;
             out[d + 2] = v;
             out[d + 3] = 255;
         } else if (channels === 2) {
-            out[d] = sampleToDisplayByte(rawBytes, s, dtype);
-            out[d + 1] = sampleToDisplayByte(rawBytes, s + 1, dtype);
+            out[d] = sampleToExportByte(rawBytes, view, s, dtype, win);
+            out[d + 1] = sampleToExportByte(rawBytes, view, s + 1, dtype, win);
             out[d + 2] = 0;
             out[d + 3] = 255;
         } else if (channels === 3) {
-            out[d] = sampleToDisplayByte(rawBytes, s + (isRgb ? 0 : 2), dtype);
-            out[d + 1] = sampleToDisplayByte(rawBytes, s + 1, dtype);
-            out[d + 2] = sampleToDisplayByte(rawBytes, s + (isRgb ? 2 : 0), dtype);
+            out[d] = sampleToExportByte(rawBytes, view, s + (isRgb ? 0 : 2), dtype, win);
+            out[d + 1] = sampleToExportByte(rawBytes, view, s + 1, dtype, win);
+            out[d + 2] = sampleToExportByte(rawBytes, view, s + (isRgb ? 2 : 0), dtype, win);
             out[d + 3] = 255;
         } else {
-            out[d] = sampleToDisplayByte(rawBytes, s + (isRgb ? 0 : 2), dtype);
-            out[d + 1] = sampleToDisplayByte(rawBytes, s + 1, dtype);
-            out[d + 2] = sampleToDisplayByte(rawBytes, s + (isRgb ? 2 : 0), dtype);
-            out[d + 3] = sampleToDisplayByte(rawBytes, s + 3, dtype);
+            out[d] = sampleToExportByte(rawBytes, view, s + (isRgb ? 0 : 2), dtype, win);
+            out[d + 1] = sampleToExportByte(rawBytes, view, s + 1, dtype, win);
+            out[d + 2] = sampleToExportByte(rawBytes, view, s + (isRgb ? 2 : 0), dtype, win);
+            out[d + 3] = sampleToExportByte(rawBytes, view, s + 3, dtype, win);
         }
     }
     return out;

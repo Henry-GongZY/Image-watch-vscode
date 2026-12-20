@@ -3,7 +3,7 @@ import { isValidImageSize } from '../../core/imageLayout';
 import { isRawMemoryExpression, parseRawMemoryExpression } from '../../core/rawMemoryExpression';
 import { DapImageDataSource, ImageVisualization } from '../../core/visualization';
 import { readRawNativeMemoryRegion } from '../../debug/imageRegion';
-import { convertNativePixels, formatFloatHealthWarning } from '../../debug/nativeScalar';
+import { encodeNativePixelsForDisplay, formatFloatHealthWarning } from '../../debug/nativeScalar';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import {
     fingerprintDirectNativeImage,
@@ -110,7 +110,7 @@ export class RawMemoryExtractor implements ContainerExtractor {
                 throw new Error(`Failed to read ${packedBytes} bytes from ${memoryReference}.`);
             }
             const healthWarning = formatFloatHealthWarning(rawBytes, parsed.format.nativeFormat);
-            const displayBytes = convertNativePixels(rawBytes, parsed.format.nativeFormat, dataSource.conversion);
+            const displayBytes = encodeNativePixelsForDisplay(rawBytes, parsed.format.nativeFormat, parsed.format.displayDtype, dataSource.conversion);
             return {
                 id,
                 kind: 'image',

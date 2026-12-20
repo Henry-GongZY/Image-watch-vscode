@@ -17,6 +17,7 @@ import {
 } from './histogram';
 import {
     b64ToU8,
+    binaryPixels,
     fillRgbaWithOptions,
     formatSampleValue,
     pixelChannelValues,
@@ -36,6 +37,8 @@ import type {
     HistogramView,
     MeasureDrag,
     MeasureTool,
+    RangeMode,
+    ToneCurve,
     ValueFormat,
     ViewState
 } from './types';
@@ -55,7 +58,10 @@ function hasDefaultDisplayOptions(opts: DisplayOptions): boolean {
         opts.colormap === 'none' &&
         opts.channelOrderOverride === 'auto' &&
         !opts.autoContrast &&
-        !opts.clipHighlight;
+        !opts.clipHighlight &&
+        opts.rangeMode === 'auto' &&
+        opts.toneCurve === 'linear' &&
+        opts.gamma === 1;
 }
 
 interface DecodedFileMeta {
@@ -91,8 +97,14 @@ const previewEmpty = byId<HTMLDivElement>('previewEmpty');
 const imgToolsBar = byId<HTMLDivElement>('imgToolsBar');
 const imgChannelMode = byId<HTMLSelectElement>('imgChannelMode');
 const imgColormap = byId<HTMLSelectElement>('imgColormap');
+const imgRangeMode = byId<HTMLSelectElement>('imgRangeMode');
+const imgRangeMin = byId<HTMLInputElement>('imgRangeMin');
+const imgRangeMax = byId<HTMLInputElement>('imgRangeMax');
+const imgToneCurve = byId<HTMLSelectElement>('imgToneCurve');
+const imgGamma = byId<HTMLInputElement>('imgGamma');
 const btnAutoContrast = byId<HTMLButtonElement>('btnAutoContrast');
 const btnClipHighlight = byId<HTMLButtonElement>('btnClipHighlight');
+const btnNanHighlight = byId<HTMLButtonElement>('btnNanHighlight');
 const btnHistogram = byId<HTMLButtonElement>('btnHistogram');
 const imgOrderOverride = byId<HTMLSelectElement>('imgOrderOverride');
 const imgValueFmt = byId<HTMLSelectElement>('imgValueFmt');
@@ -236,13 +248,48 @@ const displayOptions: DisplayOptions = {
     channelOrderOverride: 'auto',
     autoContrast: false,
     clipHighlight: false,
+    nanHighlight: true,
+    rangeMode: 'auto',
+    rangeMin: null,
+    rangeMax: null,
+    toneCurve: 'linear',
+    gamma: 1,
     valueFormat: 'dec'
 };
+
+interface LazyMeasureBuffer {
+    imageId: string;
+    raw: Uint8Array;
+    originX: number;
+    originY: number;
+    width: number;
+    height: number;
+    stepX: number;
+    stepY: number;
+}
+
+interface PendingMeasureRequest {
+    requestId: string;
+    imageId: string;
+    originX: number;
+    originY: number;
+    stepX: number;
+    stepY: number;
+}
 
 let measureTool: MeasureTool = 'pan';
 let measureDrag: MeasureDrag | null = null;
 let measuring = false;
 let lastMeasureText = '';
+let lazyMeasureBuffer: LazyMeasureBuffer | null = null;
+let pendingMeasureRequest: PendingMeasureRequest | null = null;
+let lazyMeasureError = '';
+
+function clearLazyMeasure(): void {
+    lazyMeasureBuffer = null;
+    pendingMeasureRequest = null;
+    lazyMeasureError = '';
+}
 
 const fileCanvas = {
     loaded: false,
@@ -466,6 +513,44 @@ function screenToImageCoord(sx: number, sy: number): { x: number; y: number } | 
     };
 }
 
+function requestLazyMeasureRegion(item: ImageVisualization, drag: MeasureDrag): void {
+    const meta = getEffectiveMeta(item);
+    if (meta.width <= 0 || meta.height <= 0) { return; }
+    const x0 = Math.max(0, Math.min(meta.width - 1, Math.floor(Math.min(drag.x0, drag.x1))));
+    const y0 = Math.max(0, Math.min(meta.height - 1, Math.floor(Math.min(drag.y0, drag.y1))));
+    const x1 = Math.max(x0, Math.min(meta.width - 1, Math.ceil(Math.max(drag.x0, drag.x1))));
+    const y1 = Math.max(y0, Math.min(meta.height - 1, Math.ceil(Math.max(drag.y0, drag.y1))));
+    const spanW = x1 - x0 + 1;
+    const spanH = y1 - y0 + 1;
+    const step = Math.max(1, Math.ceil(Math.max(spanW, spanH) / 512));
+    const width = Math.max(1, Math.ceil(spanW / step));
+    const height = Math.max(1, Math.ceil(spanH / step));
+    const requestId = `measure_${++requestCounter}`;
+    lazyMeasureBuffer = null;
+    lazyMeasureError = '';
+    pendingMeasureRequest = {
+        requestId,
+        imageId: item.id,
+        originX: x0,
+        originY: y0,
+        stepX: step,
+        stepY: step
+    };
+    vscode.postMessage({
+        type: 'readImageRegion',
+        requestId,
+        imageId: item.id,
+        x: x0,
+        y: y0,
+        width,
+        height,
+        stepX: step,
+        stepY: step,
+        mode: getDisplayMode(item)
+    });
+    updateMeasureOverlay();
+}
+
 function updateMeasureOverlay(): void {
     const item = getSelectedItem();
     if (!item || item.kind !== 'image' || !measureDrag) {
@@ -485,16 +570,41 @@ function updateMeasureOverlay(): void {
 
     const meta = getEffectiveMeta(item);
     let raw: ArrayLike<number> | null = null;
+    let sourceWidth = meta.width;
+    let sourceHeight = meta.height;
+    let originX = 0;
+    let originY = 0;
+    let stepX = 1;
+    let stepY = 1;
+    let loading = false;
+    let error: string | undefined;
     let channels = meta.channels;
     let dtype: ScalarType = meta.dtype;
     let channelOrder: ChannelOrder = meta.channelOrder;
 
     if (usesViewport(item)) {
         raw = viewportRenderer.getRawBuffer();
+        if (!raw) {
+            if (lazyMeasureBuffer && lazyMeasureBuffer.imageId === item.id) {
+                raw = lazyMeasureBuffer.raw;
+                sourceWidth = lazyMeasureBuffer.width;
+                sourceHeight = lazyMeasureBuffer.height;
+                originX = lazyMeasureBuffer.originX;
+                originY = lazyMeasureBuffer.originY;
+                stepX = lazyMeasureBuffer.stepX;
+                stepY = lazyMeasureBuffer.stepY;
+            } else if (pendingMeasureRequest && pendingMeasureRequest.imageId === item.id) {
+                loading = true;
+            } else if (lazyMeasureError) {
+                error = lazyMeasureError;
+            }
+        }
     } else {
         const cached = imageRgbaCache.get(item.id);
         if (cached) {
             raw = cached.rgba;
+            sourceWidth = cached.width;
+            sourceHeight = cached.height;
             channels = 4;
             dtype = 'uint8';
             channelOrder = 'rgba';
@@ -516,11 +626,17 @@ function updateMeasureOverlay(): void {
         imageCoordToScreen,
         source: {
             raw,
-            width: meta.width,
-            height: meta.height,
+            width: sourceWidth,
+            height: sourceHeight,
             channels,
             dtype,
-            channelOrder: effectiveOrder
+            channelOrder: effectiveOrder,
+            originX,
+            originY,
+            stepX,
+            stepY,
+            loading,
+            error
         }
     });
 }
@@ -583,11 +699,30 @@ function setHistogramScale(scale: HistogramScale): void {
 function syncToolbarButtons(): void {
     imgChannelMode.value = displayOptions.channelMode;
     imgColormap.value = displayOptions.colormap;
+    imgRangeMode.value = displayOptions.rangeMode;
+    const isManual = displayOptions.rangeMode === 'manual';
+    setDisplay(imgRangeMin, isManual ? 'block' : 'none');
+    setDisplay(imgRangeMax, isManual ? 'block' : 'none');
+    if (isManual) {
+        if (displayOptions.rangeMin !== null && document.activeElement !== imgRangeMin) {
+            imgRangeMin.value = String(displayOptions.rangeMin);
+        }
+        if (displayOptions.rangeMax !== null && document.activeElement !== imgRangeMax) {
+            imgRangeMax.value = String(displayOptions.rangeMax);
+        }
+    }
+    imgToneCurve.value = displayOptions.toneCurve;
+    const isGamma = displayOptions.toneCurve === 'gamma';
+    setDisplay(imgGamma, isGamma ? 'block' : 'none');
+    if (isGamma && document.activeElement !== imgGamma) {
+        imgGamma.value = String(displayOptions.gamma);
+    }
     imgOrderOverride.value = displayOptions.channelOrderOverride;
     imgValueFmt.value = displayOptions.valueFormat;
     imgMeasureTool.value = measureTool;
     btnAutoContrast.classList.toggle('active', displayOptions.autoContrast);
     btnClipHighlight.classList.toggle('active', displayOptions.clipHighlight);
+    btnNanHighlight.classList.toggle('active', displayOptions.nanHighlight);
     btnHistogram.classList.toggle('active', rgbHistogramEnabled);
     ctxHeatmap.classList.toggle('checked', displayOptions.colormap === 'jet');
     ctxHistogram.classList.toggle('checked', histogramEnabled || rgbHistogramEnabled);
@@ -749,6 +884,7 @@ function clearPreview(): void {
     fileCanvas.loaded = false;
     fileCanvas.activeId = null;
     measureDrag = null;
+    clearLazyMeasure();
     setDisplay(canvasWrap, 'none');
     setDisplay(viewportCv, 'none');
     setDisplay(pixelOverlayCv, 'none');
@@ -778,6 +914,7 @@ function showItem(item: VisualizationItem | null): void {
         fileCanvas.loaded = false;
         fileCanvas.activeId = null;
         measureDrag = null;
+        clearLazyMeasure();
         setDisplay(previewEmpty, 'none');
         setDisplay(canvasWrap, 'none');
         setDisplay(viewportCv, 'none');
@@ -798,6 +935,7 @@ function showItem(item: VisualizationItem | null): void {
 
     showRawModeButtons(item);
     measureDrag = null;
+    clearLazyMeasure();
     updateMeasureOverlay();
     syncToolbarButtons();
 
@@ -1303,12 +1441,51 @@ imgColormap.addEventListener('change', () => {
     displayOptions.colormap = imgColormap.value as ColormapName;
     applyDisplayOptions();
 });
+imgRangeMode.addEventListener('change', () => {
+    const mode = imgRangeMode.value as RangeMode;
+    displayOptions.rangeMode = mode;
+    if (mode === 'manual') {
+        const minParsed = Number.parseFloat(imgRangeMin.value);
+        const maxParsed = Number.parseFloat(imgRangeMax.value);
+        displayOptions.rangeMin = Number.isFinite(minParsed) ? minParsed : displayOptions.rangeMin;
+        displayOptions.rangeMax = Number.isFinite(maxParsed) ? maxParsed : displayOptions.rangeMax;
+    }
+    applyDisplayOptions();
+});
+const onManualRangeInput = () => {
+    const minParsed = Number.parseFloat(imgRangeMin.value);
+    const maxParsed = Number.parseFloat(imgRangeMax.value);
+    displayOptions.rangeMin = Number.isFinite(minParsed) ? minParsed : null;
+    displayOptions.rangeMax = Number.isFinite(maxParsed) ? maxParsed : null;
+    if (displayOptions.rangeMode === 'manual') {
+        applyDisplayOptions();
+    }
+};
+imgRangeMin.addEventListener('input', onManualRangeInput);
+imgRangeMax.addEventListener('input', onManualRangeInput);
+imgToneCurve.addEventListener('change', () => {
+    displayOptions.toneCurve = imgToneCurve.value as ToneCurve;
+    applyDisplayOptions();
+});
+imgGamma.addEventListener('input', () => {
+    const parsed = Number.parseFloat(imgGamma.value);
+    if (Number.isFinite(parsed) && parsed > 0) {
+        displayOptions.gamma = Math.max(0.1, Math.min(5, parsed));
+        if (displayOptions.toneCurve === 'gamma') {
+            applyDisplayOptions();
+        }
+    }
+});
 btnAutoContrast.addEventListener('click', () => {
     displayOptions.autoContrast = !displayOptions.autoContrast;
     applyDisplayOptions();
 });
 btnClipHighlight.addEventListener('click', () => {
     displayOptions.clipHighlight = !displayOptions.clipHighlight;
+    applyDisplayOptions();
+});
+btnNanHighlight.addEventListener('click', () => {
+    displayOptions.nanHighlight = !displayOptions.nanHighlight;
     applyDisplayOptions();
 });
 btnHistogram.addEventListener('click', () => {
@@ -1332,6 +1509,7 @@ imgMeasureTool.addEventListener('change', () => {
     if (measureTool === 'pan') {
         measureDrag = null;
         measuring = false;
+        clearLazyMeasure();
         updateMeasureOverlay();
     }
 });
@@ -1518,6 +1696,7 @@ previewPane.addEventListener('mousedown', event => {
         const pt = screenToImageCoord(event.clientX - rect.left, event.clientY - rect.top);
         if (pt) {
             measuring = true;
+            clearLazyMeasure();
             measureDrag = { tool: measureTool, x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y };
             updateMeasureOverlay();
             event.preventDefault();
@@ -1666,6 +1845,10 @@ window.addEventListener('mouseup', () => {
     }
     if (measuring) {
         measuring = false;
+        const item = getSelectedItem();
+        if (item && item.kind === 'image' && measureDrag && usesViewport(item) && !viewportRenderer.getRawBuffer()) {
+            requestLazyMeasureRegion(item, measureDrag);
+        }
     }
     if (viewportRenderer.isDragging()) {
         viewportRenderer.handleMouseUp();
@@ -1695,6 +1878,7 @@ window.addEventListener('keydown', event => {
         if (measureDrag) {
             measureDrag = null;
             measuring = false;
+            clearLazyMeasure();
             updateMeasureOverlay();
         }
         if (editingWatchId !== null) {
@@ -1736,6 +1920,32 @@ window.addEventListener('message', event => {
     } else if (message.type === 'status') {
         statusTxt.textContent = message.message;
     } else if (message.type === 'imageRegion' || message.type === 'imageRegionError') {
+        if (message.requestId.startsWith('measure_')) {
+            const pending = pendingMeasureRequest;
+            if (!pending || pending.requestId !== message.requestId) { return; }
+            pendingMeasureRequest = null;
+            if (message.type === 'imageRegionError') {
+                lazyMeasureError = message.message || 'Failed to read region data.';
+            } else {
+                const raw = binaryPixels(message);
+                if (raw && message.imageId === pending.imageId) {
+                    lazyMeasureBuffer = {
+                        imageId: pending.imageId,
+                        raw,
+                        originX: pending.originX,
+                        originY: pending.originY,
+                        width: message.width,
+                        height: message.height,
+                        stepX: pending.stepX,
+                        stepY: pending.stepY
+                    };
+                } else {
+                    lazyMeasureError = 'Region data unavailable.';
+                }
+            }
+            updateMeasureOverlay();
+            return;
+        }
         if (thumbnailLoader.handleThumbnailMessage(message)) { return; }
         viewportRenderer.handleRegionMessage(message);
     }

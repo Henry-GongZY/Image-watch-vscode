@@ -7,7 +7,9 @@ import type {
 import type { DisplayMode } from '../../src/shared/webviewProtocol';
 
 export type ChannelMode = 'all' | 'r' | 'g' | 'b' | 'a' | 'luma' | 'flow';
-export type ColormapName = 'none' | 'jet' | 'turbo' | 'viridis' | 'magma' | 'inferno';
+export type ColormapName = 'none' | 'jet' | 'turbo' | 'viridis' | 'magma' | 'inferno' | 'label';
+export type RangeMode = 'auto' | 'p1-99' | 'manual';
+export type ToneCurve = 'linear' | 'log' | 'gamma';
 export type ChannelOrderOverride = 'auto' | 'bgr' | 'rgb';
 export type ValueFormat = 'dec' | 'hex' | 'norm';
 export type MeasureTool = 'pan' | 'roi' | 'ruler';
@@ -21,6 +23,12 @@ export interface DisplayOptions {
     channelOrderOverride: ChannelOrderOverride;
     autoContrast: boolean;
     clipHighlight: boolean;
+    nanHighlight: boolean;
+    rangeMode: RangeMode;
+    rangeMin: number | null;
+    rangeMax: number | null;
+    toneCurve: ToneCurve;
+    gamma: number;
     valueFormat: ValueFormat;
 }
 
@@ -54,6 +62,8 @@ export interface RoiChannelStats {
     max: number;
     mean: number;
     std: number;
+    nanCount?: number;
+    infCount?: number;
 }
 
 export interface RoiStats {
@@ -73,6 +83,7 @@ export interface LineProfileChannel {
 
 export interface LineProfile {
     distance: number;
+    minValue: number;
     maxValue: number;
     channels: LineProfileChannel[];
 }
@@ -81,6 +92,9 @@ export interface HistogramData {
     mode: 'gray' | 'rgb';
     total: number;
     maxVal: number;
+    minVal?: number;
+    rangeMax?: number;
+    dtype?: ScalarType;
     gray?: Uint32Array;
     r?: Uint32Array;
     g?: Uint32Array;

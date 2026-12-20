@@ -1,4 +1,5 @@
 import { NativeScalarFormat, ScalarType } from '../../core/visualization';
+import { displayDtypeForNativeFormat } from '../../debug/nativeScalar';
 
 export type OpenCvMajorVersion = 4 | 5;
 
@@ -35,21 +36,21 @@ const IMAGE_CHANNELS = new Set([1, 2, 3, 4]);
 
 // Exact depth enum values from OpenCV 4.x and OpenCV 5.x (opencv2/core/hal/interface.h).
 const DEPTH_DESCRIPTORS: ReadonlyMap<number, OpenCvDepthDescriptor> = new Map([
-    [0, { depth: 0, name: 'CV_8U', elementBytes: 1, scalarFormat: 'uint8', displayDtype: 'uint8', openCv5Only: false, supportsCpuResize: true, supportsGpuResize: true }],
-    [1, { depth: 1, name: 'CV_8S', elementBytes: 1, scalarFormat: 'int8', displayDtype: 'uint8', openCv5Only: false, supportsCpuResize: false, supportsGpuResize: false }],
-    [2, { depth: 2, name: 'CV_16U', elementBytes: 2, scalarFormat: 'uint16', displayDtype: 'uint16', openCv5Only: false, supportsCpuResize: true, supportsGpuResize: true }],
-    [3, { depth: 3, name: 'CV_16S', elementBytes: 2, scalarFormat: 'int16', displayDtype: 'uint8', openCv5Only: false, supportsCpuResize: true, supportsGpuResize: false }],
-    [4, { depth: 4, name: 'CV_32S', elementBytes: 4, scalarFormat: 'int32', displayDtype: 'uint8', openCv5Only: false, supportsCpuResize: false, supportsGpuResize: false }],
-    [5, { depth: 5, name: 'CV_32F', elementBytes: 4, scalarFormat: 'float32', displayDtype: 'uint8', openCv5Only: false, supportsCpuResize: true, supportsGpuResize: true }],
-    [6, { depth: 6, name: 'CV_64F', elementBytes: 8, scalarFormat: 'float64', displayDtype: 'uint8', openCv5Only: false, supportsCpuResize: true, supportsGpuResize: false }],
-    [7, { depth: 7, name: 'CV_16F', elementBytes: 2, scalarFormat: 'float16', displayDtype: 'uint8', openCv5Only: false, supportsCpuResize: false, supportsGpuResize: false }],
-    [8, { depth: 8, name: 'CV_16BF', elementBytes: 2, scalarFormat: 'bfloat16', displayDtype: 'uint8', openCv5Only: true, supportsCpuResize: false, supportsGpuResize: false }],
-    [9, { depth: 9, name: 'CV_Bool', elementBytes: 1, scalarFormat: 'bool', displayDtype: 'uint8', openCv5Only: true, supportsCpuResize: false, supportsGpuResize: false }],
-    [10, { depth: 10, name: 'CV_64U', elementBytes: 8, scalarFormat: 'uint64', displayDtype: 'uint8', openCv5Only: true, supportsCpuResize: false, supportsGpuResize: false }],
-    [11, { depth: 11, name: 'CV_64S', elementBytes: 8, scalarFormat: 'int64', displayDtype: 'uint8', openCv5Only: true, supportsCpuResize: false, supportsGpuResize: false }],
-    [12, { depth: 12, name: 'CV_32U', elementBytes: 4, scalarFormat: 'uint32', displayDtype: 'uint8', openCv5Only: true, supportsCpuResize: false, supportsGpuResize: false }],
-    [13, { depth: 13, name: 'CV_8F_E4M3FN', elementBytes: 1, scalarFormat: 'float8_e4m3fn', displayDtype: 'uint8', openCv5Only: true, supportsCpuResize: false, supportsGpuResize: false }],
-    [14, { depth: 14, name: 'CV_8F_E4M3FNUZ', elementBytes: 1, scalarFormat: 'float8_e4m3fnuz', displayDtype: 'uint8', openCv5Only: true, supportsCpuResize: false, supportsGpuResize: false }]
+    [0, { depth: 0, name: 'CV_8U', elementBytes: 1, scalarFormat: 'uint8', displayDtype: displayDtypeForNativeFormat('uint8'), openCv5Only: false, supportsCpuResize: true, supportsGpuResize: true }],
+    [1, { depth: 1, name: 'CV_8S', elementBytes: 1, scalarFormat: 'int8', displayDtype: displayDtypeForNativeFormat('int8'), openCv5Only: false, supportsCpuResize: false, supportsGpuResize: false }],
+    [2, { depth: 2, name: 'CV_16U', elementBytes: 2, scalarFormat: 'uint16', displayDtype: displayDtypeForNativeFormat('uint16'), openCv5Only: false, supportsCpuResize: true, supportsGpuResize: true }],
+    [3, { depth: 3, name: 'CV_16S', elementBytes: 2, scalarFormat: 'int16', displayDtype: displayDtypeForNativeFormat('int16'), openCv5Only: false, supportsCpuResize: true, supportsGpuResize: false }],
+    [4, { depth: 4, name: 'CV_32S', elementBytes: 4, scalarFormat: 'int32', displayDtype: displayDtypeForNativeFormat('int32'), openCv5Only: false, supportsCpuResize: false, supportsGpuResize: false }],
+    [5, { depth: 5, name: 'CV_32F', elementBytes: 4, scalarFormat: 'float32', displayDtype: displayDtypeForNativeFormat('float32'), openCv5Only: false, supportsCpuResize: true, supportsGpuResize: true }],
+    [6, { depth: 6, name: 'CV_64F', elementBytes: 8, scalarFormat: 'float64', displayDtype: displayDtypeForNativeFormat('float64'), openCv5Only: false, supportsCpuResize: true, supportsGpuResize: false }],
+    [7, { depth: 7, name: 'CV_16F', elementBytes: 2, scalarFormat: 'float16', displayDtype: displayDtypeForNativeFormat('float16'), openCv5Only: false, supportsCpuResize: false, supportsGpuResize: false }],
+    [8, { depth: 8, name: 'CV_16BF', elementBytes: 2, scalarFormat: 'bfloat16', displayDtype: displayDtypeForNativeFormat('bfloat16'), openCv5Only: true, supportsCpuResize: false, supportsGpuResize: false }],
+    [9, { depth: 9, name: 'CV_Bool', elementBytes: 1, scalarFormat: 'bool', displayDtype: displayDtypeForNativeFormat('bool'), openCv5Only: true, supportsCpuResize: false, supportsGpuResize: false }],
+    [10, { depth: 10, name: 'CV_64U', elementBytes: 8, scalarFormat: 'uint64', displayDtype: displayDtypeForNativeFormat('uint64'), openCv5Only: true, supportsCpuResize: false, supportsGpuResize: false }],
+    [11, { depth: 11, name: 'CV_64S', elementBytes: 8, scalarFormat: 'int64', displayDtype: displayDtypeForNativeFormat('int64'), openCv5Only: true, supportsCpuResize: false, supportsGpuResize: false }],
+    [12, { depth: 12, name: 'CV_32U', elementBytes: 4, scalarFormat: 'uint32', displayDtype: displayDtypeForNativeFormat('uint32'), openCv5Only: true, supportsCpuResize: false, supportsGpuResize: false }],
+    [13, { depth: 13, name: 'CV_8F_E4M3FN', elementBytes: 1, scalarFormat: 'float8_e4m3fn', displayDtype: displayDtypeForNativeFormat('float8_e4m3fn'), openCv5Only: true, supportsCpuResize: false, supportsGpuResize: false }],
+    [14, { depth: 14, name: 'CV_8F_E4M3FNUZ', elementBytes: 1, scalarFormat: 'float8_e4m3fnuz', displayDtype: displayDtypeForNativeFormat('float8_e4m3fnuz'), openCv5Only: true, supportsCpuResize: false, supportsGpuResize: false }]
 ]);
 
 export function getOpenCvDepthDescriptor(depth: number): OpenCvDepthDescriptor | undefined {

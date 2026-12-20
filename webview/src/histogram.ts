@@ -1,4 +1,4 @@
-import { sampleToDisplayByte } from './imageRenderer';
+import { isFloatScalar, isSignedScalar, sampleToDisplayByte, sampleValue } from './imageRenderer';
 import type { ChannelOrder, HistogramData, HistogramScale, HistogramView, ScalarType } from './types';
 
 function themeColor(name: string, fallback: string): string {
@@ -14,6 +14,18 @@ export function formatHistogramCount(value: number): string {
     return Math.round(value).toString();
 }
 
+function formatRangeTick(value: number): string {
+    if (!Number.isFinite(value)) { return '0'; }
+    if (value === 0) { return '0'; }
+    const abs = Math.abs(value);
+    if (abs >= 10000 || abs < 0.001) { return value.toExponential(1); }
+    return Number.isInteger(value) ? String(value) : value.toFixed(2).replace(/\.?0+$/, '');
+}
+
+function hasWideDynamicRange(dtype: ScalarType): boolean {
+    return isFloatScalar(dtype) || isSignedScalar(dtype);
+}
+
 export function computeHistogramFromRaw(
     raw: ArrayLike<number>,
     pixelCount: number,
@@ -21,6 +33,69 @@ export function computeHistogramFromRaw(
     dtype: ScalarType,
     channelOrder?: ChannelOrder | string
 ): HistogramData {
+    if (hasWideDynamicRange(dtype)) {
+        let lo = Infinity;
+        let hi = -Infinity;
+        const sampleCount = pixelCount * channels;
+        for (let i = 0; i < sampleCount; i++) {
+            const v = sampleValue(raw, i, dtype);
+            if (!Number.isFinite(v)) { continue; }
+            if (v < lo) { lo = v; }
+            if (v > hi) { hi = v; }
+        }
+        if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
+            lo = 0;
+            hi = 1;
+        } else if (hi <= lo) {
+            hi = lo + 1;
+        }
+        const span = hi - lo;
+        const toBin = (v: number): number => Math.max(0, Math.min(255, Math.round(((v - lo) / span) * 255)));
+
+        if (channels === 1) {
+            const gray = new Uint32Array(256);
+            let maxVal = 0;
+            let validCount = 0;
+            for (let i = 0; i < pixelCount; i++) {
+                const v = sampleValue(raw, i, dtype);
+                if (!Number.isFinite(v)) { continue; }
+                validCount++;
+                const count = ++gray[toBin(v)];
+                if (count > maxVal) { maxVal = count; }
+            }
+            return { mode: 'gray', total: validCount, maxVal, minVal: lo, rangeMax: hi, dtype, gray };
+        }
+
+        const rBins = new Uint32Array(256);
+        const gBins = new Uint32Array(256);
+        const bBins = new Uint32Array(256);
+        const lumaBins = new Uint32Array(256);
+        const isRgb = channelOrder === 'rgb' || channelOrder === 'rgba';
+        let maxVal = 0;
+        let validCount = 0;
+        for (let i = 0; i < pixelCount; i++) {
+            const base = i * channels;
+            const rV = sampleValue(raw, base + (channels === 2 ? 0 : (isRgb ? 0 : 2)), dtype);
+            const gV = sampleValue(raw, base + 1, dtype);
+            const bV = channels === 2 ? lo : sampleValue(raw, base + (isRgb ? 2 : 0), dtype);
+            if (!Number.isFinite(rV) || !Number.isFinite(gV) || !Number.isFinite(bV)) { continue; }
+            validCount++;
+            const rb = toBin(rV);
+            const gb = toBin(gV);
+            const bb = channels === 2 ? 0 : toBin(bV);
+            const cr = ++rBins[rb];
+            const cg = ++gBins[gb];
+            const cb = ++bBins[bb];
+            const luma = Math.max(0, Math.min(255, Math.round(0.299 * rb + 0.587 * gb + 0.114 * bb)));
+            const cl = ++lumaBins[luma];
+            if (cr > maxVal) { maxVal = cr; }
+            if (cg > maxVal) { maxVal = cg; }
+            if (cb > maxVal) { maxVal = cb; }
+            if (cl > maxVal) { maxVal = cl; }
+        }
+        return { mode: 'rgb', total: validCount, maxVal, minVal: lo, rangeMax: hi, dtype, r: rBins, g: gBins, b: bBins, luma: lumaBins };
+    }
+
     if (channels === 1) {
         const gray = new Uint32Array(256);
         let maxVal = 0;
@@ -29,7 +104,7 @@ export function computeHistogramFromRaw(
             const count = ++gray[v];
             if (count > maxVal) { maxVal = count; }
         }
-        return { mode: 'gray', total: pixelCount, maxVal, gray };
+        return { mode: 'gray', total: pixelCount, maxVal, dtype, gray };
     }
 
     const rBins = new Uint32Array(256);
@@ -64,7 +139,7 @@ export function computeHistogramFromRaw(
         if (cl > maxVal) { maxVal = cl; }
     }
 
-    return { mode: 'rgb', total: pixelCount, maxVal, r: rBins, g: gBins, b: bBins, luma: lumaBins };
+    return { mode: 'rgb', total: pixelCount, maxVal, dtype, r: rBins, g: gBins, b: bBins, luma: lumaBins };
 }
 
 export function computeHistogramFromRgba(rgba: Uint8ClampedArray | Uint8Array): HistogramData {
@@ -101,6 +176,13 @@ function meanOfBins(bins: Uint32Array | undefined, total: number): number {
         weighted += bins[i] * i;
     }
     return weighted / total;
+}
+
+function mapBinToValue(data: HistogramData, bin: number): number {
+    if (data.minVal !== undefined && data.rangeMax !== undefined && data.rangeMax > data.minVal) {
+        return data.minVal + (bin / 255) * (data.rangeMax - data.minVal);
+    }
+    return bin;
 }
 
 export function buildHistogramView(data: HistogramData): HistogramView | null {
@@ -151,25 +233,28 @@ function axisCountFor(level: number, maxVal: number, scale: HistogramScale): num
 
 function setReadout(readoutEl: HTMLElement, view: HistogramView, hoverBin: number): void {
     readoutEl.textContent = '';
+    const hasCustomRange = view.data.minVal !== undefined && view.data.rangeMax !== undefined && view.data.rangeMax > view.data.minVal;
+    const fmtVal = (bin: number): string => (hasCustomRange ? formatRangeTick(mapBinToValue(view.data, bin)) : String(Math.round(bin)));
     if (hoverBin >= 0) {
         readoutEl.classList.add('hover');
         if (view.data.mode === 'gray' && view.data.gray) {
             const count = view.data.gray[hoverBin];
             const pct = (count / view.data.total) * 100;
-            readoutEl.textContent = `Value ${hoverBin}   ${count.toLocaleString()} px   ${pct.toFixed(pct < 0.1 ? 2 : 1)}%`;
+            readoutEl.textContent = `Value ${fmtVal(hoverBin)}   ${count.toLocaleString()} px   ${pct.toFixed(pct < 0.1 ? 2 : 1)}%`;
         } else {
             const r = view.data.r?.[hoverBin] ?? 0;
             const g = view.data.g?.[hoverBin] ?? 0;
             const b = view.data.b?.[hoverBin] ?? 0;
-            readoutEl.textContent = `Bin ${hoverBin}   R:${r.toLocaleString()}  G:${g.toLocaleString()}  B:${b.toLocaleString()}`;
+            readoutEl.textContent = `${hasCustomRange ? `Val ${fmtVal(hoverBin)}` : `Bin ${hoverBin}`}   R:${r.toLocaleString()}  G:${g.toLocaleString()}  B:${b.toLocaleString()}`;
         }
         return;
     }
 
     readoutEl.classList.remove('hover');
+    const fmtMean = (bin: number): string => (hasCustomRange ? formatRangeTick(mapBinToValue(view.data, bin)) : bin.toFixed(1));
     const labels = view.data.mode === 'gray'
-        ? [`Mean ${view.mean.toFixed(1)}`, `Median ${view.median}`, `Peak ${view.peak}`]
-        : [`R ${view.meanR.toFixed(1)}`, `G ${view.meanG.toFixed(1)}`, `B ${view.meanB.toFixed(1)}`];
+        ? [`Mean ${fmtMean(view.mean)}`, `Median ${fmtVal(view.median)}`, `Peak ${fmtVal(view.peak)}`]
+        : [`R ${fmtMean(view.meanR)}`, `G ${fmtMean(view.meanG)}`, `B ${fmtMean(view.meanB)}`];
     for (const label of labels) {
         const span = document.createElement('span');
         span.textContent = label;
@@ -269,6 +354,7 @@ export function drawHistogramCanvas(
         ctx.fillText(formatHistogramCount(axisCountFor(level, view.data.maxVal, scale)), padL - 6, y);
     }
 
+    const hasCustomRange = view.data.minVal !== undefined && view.data.rangeMax !== undefined && view.data.rangeMax > view.data.minVal;
     const xTicks = width < 210 ? [0, 128, 255] : [0, 64, 128, 192, 255];
     for (const value of xTicks) {
         const x = padL + (value / 255) * plotW;
@@ -278,7 +364,8 @@ export function drawHistogramCanvas(
         ctx.stroke();
         ctx.textBaseline = 'top';
         ctx.textAlign = value === 0 ? 'left' : (value === 255 ? 'right' : 'center');
-        ctx.fillText(String(value), x, baseY + 6);
+        const label = hasCustomRange ? formatRangeTick(mapBinToValue(view.data, value)) : String(value);
+        ctx.fillText(label, x, baseY + 6);
     }
 
     if (view.data.mode === 'gray' && view.data.gray) {

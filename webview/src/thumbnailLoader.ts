@@ -1,5 +1,5 @@
 import type { ImageVisualization } from '../../src/core/visualization';
-import { binaryPixels, fillRgba } from './imageRenderer';
+import { binaryPixels, bytesPerSample, fillRgba } from './imageRenderer';
 import type { VisualizationItem } from './types';
 
 export interface PackedThumbnail {
@@ -129,8 +129,8 @@ export function createThumbnailLoader(options: ThumbnailLoaderOptions) {
         const bytes = binaryPixels(message);
         if (isCurrent && image && image.kind === 'image' && message.type === 'imageRegion' && bytes &&
             message.width === entry.width && message.height === entry.height) {
-            const bytesPerSample = entry.dtype === 'uint16' ? 2 : 1;
-            const expected = entry.width * entry.height * entry.channels * bytesPerSample;
+            const bytesPerSampleCount = bytesPerSample(entry.dtype);
+            const expected = entry.width * entry.height * entry.channels * bytesPerSampleCount;
             if (bytes.length >= expected) {
                 const packed: PackedThumbnail = { bytes, width: entry.width, height: entry.height };
                 cache.set(entry.id, packed);

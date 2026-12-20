@@ -7,7 +7,7 @@ import { readMemoryBytes } from '../../debug/memory';
 import { deferNativeCleanup } from '../../debug/nativeResourceCleanup';
 import { isDebugSessionStopped } from '../../debug/sessionState';
 import { ImageRegion, readDapImageRegion, readRawNativeMemoryRegion } from '../../debug/imageRegion';
-import { convertNativePixels, formatFloatHealthWarning, isFloatNativeFormat, shouldScaleFloatTo255 } from '../../debug/nativeScalar';
+import { bytesForScalarType, encodeNativePixelsForDisplay, formatFloatHealthWarning, isFloatNativeFormat, shouldScaleFloatTo255 } from '../../debug/nativeScalar';
 import { DapVariable } from '../../debug/types';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
@@ -46,6 +46,7 @@ interface MatMetadata {
     elementBytes: number;
     rowStride: number;
     planeStride?: number;
+    extraByteOffset?: number;
     dims?: number;
     shapeLabel?: string;
     depth: number;
@@ -164,13 +165,13 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             const isGpu = this.isGpuMat(target.type);
             const displayDtype = metadata.descriptor.displayDtype;
             const nativeFormat = metadata.descriptor.scalarFormat;
-            const needsDisplayConversion = nativeFormat !== 'uint8' && nativeFormat !== 'uint16';
+            const needsDisplayConversion = nativeFormat !== displayDtype;
             const channelOrder: ChannelOrder = metadata.channels === 1
                 ? 'gray'
                 : (metadata.channels === 2 ? 'rg' : (metadata.channels === 4 ? 'bgra' : 'bgr'));
             let memoryReference: string | undefined;
             let rowStride = metadata.rowStride;
-            let byteOffset = 0;
+            let byteOffset = metadata.extraByteOffset ?? 0;
             let staging: NativeMatStaging | null = null;
             let nativeBuffer: NonNullable<DapImageDataSource['nativeBuffer']> | undefined;
             const matTypeCode = metadata.typeCode;
@@ -246,7 +247,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 expression: accessExpression,
                 frameId: context.frameId,
                 byteLength: byteCount,
-                conversion: needsDisplayConversion && !isFloatNativeFormat(nativeFormat) ? 'clamp-uint8' : undefined,
+                conversion: displayDtype === 'uint8' && needsDisplayConversion && !isFloatNativeFormat(nativeFormat) ? 'clamp-uint8' : undefined,
                 memoryReference,
                 byteOffset: byteOffset > 0 ? byteOffset : undefined,
                 rowStride,
@@ -449,7 +450,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         const thumbnail = await this.readSharedBuffer(
             staging, dap, staging.thumbnailWidth, staging.thumbnailHeight, image.channels, image.dtype, true);
         if (!thumbnail) { return null; }
-        const sampleBytes = image.channels * (image.dtype === 'uint16' ? 2 : 1);
+        const sampleBytes = image.channels * bytesForScalarType(image.dtype);
         const output = new Uint8Array(region.width * region.height * sampleBytes);
         for (let y = 0; y < region.height; y++) {
             const sourceY = Math.min(staging.thumbnailHeight - 1,
@@ -506,8 +507,8 @@ export class OpenCvMatExtractor implements ContainerExtractor {
     ): Promise<NativeMatStaging | null> {
         const key = source.stagingKey;
         let staging = this.cpuStaging.get(key);
-        const elementBytes = image.dataSource?.elementBytes ?? (image.dtype === 'uint16' ? 2 : 1);
-        const nativeFormat: NativeScalarFormat = image.dataSource?.nativeFormat ?? (image.dtype === 'uint16' ? 'uint16' : 'uint8');
+        const elementBytes = image.dataSource?.elementBytes ?? bytesForScalarType(image.dtype);
+        const nativeFormat: NativeScalarFormat = image.dataSource?.nativeFormat ?? (image.dtype === 'unknown' ? 'uint8' : image.dtype);
         const maxDim = this.maxStagingDim(image.channels, elementBytes);
         const rowStride = maxDim * image.channels * elementBytes;
         const typeCode = source.matTypeCode ?? ((image.channels - 1) << 3);
@@ -719,18 +720,19 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         );
         if (!rawThumbnail) { return null; }
         const format = metadata.descriptor.scalarFormat;
-        if (isFloatNativeFormat(format)) {
+        const targetDtype = metadata.descriptor.displayDtype;
+        if (targetDtype === 'uint8' && isFloatNativeFormat(format)) {
             const conversion = shouldScaleFloatTo255(rawThumbnail, format) ? 'scale-255-uint8' : 'clamp-uint8';
             dataSource.conversion = conversion;
             staging.conversion = conversion;
         }
         const warning = formatFloatHealthWarning(rawThumbnail, format);
         if (warning) { this.floatHealthWarnings.set(dataSource, warning); }
-        const displayThumbnail = convertNativePixels(rawThumbnail, format, dataSource.conversion);
+        const displayThumbnail = encodeNativePixelsForDisplay(rawThumbnail, format, targetDtype, dataSource.conversion);
         staging.thumbnailBytes = displayThumbnail;
 
         const hash = createHash('sha256');
-        hash.update(`${metadata.width}x${metadata.height}:${metadata.channels}:${metadata.descriptor.displayDtype}:` +
+        hash.update(`${metadata.width}x${metadata.height}:${metadata.channels}:${targetDtype}:` +
             `${metadata.channels === 1 ? 'gray' : (metadata.channels === 4 ? 'bgra' : 'bgr')}:`);
         hash.update(displayThumbnail);
         this.trace(true, `fingerprinted native thumbnail for ${expression}`);
@@ -756,14 +758,15 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         );
         if (!rawSample) { return null; }
         const format = metadata.descriptor.scalarFormat;
-        if (isFloatNativeFormat(format)) {
+        const targetDtype = metadata.descriptor.displayDtype;
+        if (targetDtype === 'uint8' && isFloatNativeFormat(format)) {
             dataSource.conversion = shouldScaleFloatTo255(rawSample, format) ? 'scale-255-uint8' : 'clamp-uint8';
         }
         const warning = formatFloatHealthWarning(rawSample, format);
         if (warning) { this.floatHealthWarnings.set(dataSource, warning); }
-        const displaySample = convertNativePixels(rawSample, format, dataSource.conversion);
+        const displaySample = encodeNativePixelsForDisplay(rawSample, format, targetDtype, dataSource.conversion);
         const hash = createHash('sha256');
-        hash.update(`${metadata.width}x${metadata.height}:${metadata.channels}:${metadata.descriptor.displayDtype}:${channelOrder}:`);
+        hash.update(`${metadata.width}x${metadata.height}:${metadata.channels}:${targetDtype}:${channelOrder}:`);
         hash.update(displaySample);
         return hash.digest('hex').slice(0, 24);
     }
@@ -1329,6 +1332,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             dims = await this.evaluateInteger(`${expression}.dims`, context);
         }
         let planeStride: number | undefined;
+        let extraByteOffset: number | undefined;
         let shapeLabel: string | undefined;
         if (dims > 2 && dims <= 4 && (width <= 0 || height <= 0) && descriptor && elementBytes) {
             const multiDim = await this.readMultiDimShape(expression, children, dims, channels, elementBytes, context);
@@ -1338,6 +1342,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 channels = multiDim.channels;
                 rowStride = multiDim.rowStride;
                 planeStride = multiDim.planeStride;
+                extraByteOffset = multiDim.extraByteOffset;
                 shapeLabel = multiDim.shapeLabel;
             }
         }
@@ -1365,6 +1370,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             elementBytes,
             rowStride,
             planeStride,
+            extraByteOffset,
             dims: dims > 2 ? dims : undefined,
             shapeLabel,
             depth: descriptor.depth,
@@ -1415,47 +1421,81 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         channels: number;
         rowStride: number;
         planeStride?: number;
+        extraByteOffset?: number;
         shapeLabel: string;
     } | null> {
         const shape = await this.readIntArrayFromMember(children, 'size', `${expression}.size.p`, dims, context);
         if (!shape || shape.some(d => !Number.isInteger(d) || d <= 0)) { return null; }
         const steps = await this.readSizeTArrayFromMember(children, 'step', `${expression}.step.p`, dims, context);
 
+        let sliceOffset = 0;
+        let effectiveShape = shape;
+        let effectiveSteps = steps;
+        const appliedSlices: number[] = [];
+        if (context.sliceIndices && context.sliceIndices.length > 0) {
+            const count = context.sliceIndices.length;
+            if (dims - count < 2) { return null; }
+            for (let axis = 0; axis < count; axis++) {
+                const idx = context.sliceIndices[axis];
+                if (!Number.isInteger(idx) || idx < 0 || idx >= shape[axis]) { return null; }
+                let axisStride = steps?.[axis];
+                if (!axisStride || axisStride <= 0) {
+                    axisStride = rawChannels * elementBytes;
+                    for (let k = axis + 1; k < dims; k++) {
+                        axisStride *= shape[k];
+                    }
+                }
+                sliceOffset += idx * axisStride;
+                appliedSlices.push(idx);
+            }
+            effectiveShape = shape.slice(count);
+            effectiveSteps = steps ? steps.slice(count) : null;
+        }
+        const effDims = effectiveShape.length;
+        const sliceTag = appliedSlices.length > 0 ? `[${appliedSlices.join(',')}]` : undefined;
+
         if (rawChannels === 1) {
-            const layout = inferImageLayout(shape);
+            const layout = inferImageLayout(effectiveShape);
             if (!layout) { return null; }
             const isPlanar = layout.transform === 'nchw-first' || layout.transform === 'chw';
             if (isPlanar) {
-                const rowStride = steps?.[dims - 2] || (layout.width * elementBytes);
-                const planeStride = steps?.[dims - 3] || (rowStride * layout.height);
+                const rowStride = effectiveSteps?.[effDims - 2] || (layout.width * elementBytes);
+                const planeStride = effectiveSteps?.[effDims - 3] || (rowStride * layout.height);
                 return {
                     width: layout.width,
                     height: layout.height,
                     channels: layout.channels,
                     rowStride,
                     planeStride,
-                    shapeLabel: `${shape.join('x')} ${dims === 4 ? 'NCHW[0]' : 'CHW'}`
+                    extraByteOffset: sliceOffset > 0 ? sliceOffset : undefined,
+                    shapeLabel: sliceTag
+                        ? `${shape.join('x')} ${sliceTag}`
+                        : `${shape.join('x')} ${effDims === 4 ? 'NCHW[0]' : 'CHW'}`
                 };
             }
-            const rowStride = steps?.[dims - 2] || (layout.width * layout.channels * elementBytes);
+            const rowStride = effectiveSteps?.[effDims - 2] || (layout.width * layout.channels * elementBytes);
             return {
                 width: layout.width,
                 height: layout.height,
                 channels: layout.channels,
                 rowStride,
-                shapeLabel: `${shape.join('x')} ${dims === 4 ? 'NHWC[0]' : 'HWC'}`
+                extraByteOffset: sliceOffset > 0 ? sliceOffset : undefined,
+                shapeLabel: sliceTag
+                    ? `${shape.join('x')} ${sliceTag}`
+                    : `${shape.join('x')} ${effDims === 4 ? 'NHWC[0]' : 'HWC'}`
             };
         }
 
-        const height = shape[dims - 2];
-        const width = shape[dims - 1];
-        const rowStride = steps?.[dims - 2] || (width * rawChannels * elementBytes);
+        const height = effectiveShape[effDims - 2];
+        const width = effectiveShape[effDims - 1];
+        const rowStride = effectiveSteps?.[effDims - 2] || (width * rawChannels * elementBytes);
         return {
             width,
             height,
             channels: rawChannels,
             rowStride,
-            shapeLabel: `${shape.join('x')} [0]`
+            extraByteOffset: sliceOffset > 0 ? sliceOffset : undefined,
+            shapeLabel: sliceTag ? `${shape.join('x')} ${sliceTag}` : `${shape.join('x')} [0]`
         };
     }
 

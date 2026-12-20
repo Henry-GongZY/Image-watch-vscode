@@ -135,8 +135,9 @@ function bootWebviewHarness() {
     const elements = new Map();
     const ids = [
         'sidebar', 'sidebarFilter', 'imgList', 'previewPane', 'previewEmpty',
-        'imgToolsBar', 'imgChannelMode', 'imgColormap', 'btnAutoContrast',
-        'btnClipHighlight', 'btnHistogram',
+        'imgToolsBar', 'imgChannelMode', 'imgColormap',
+        'imgRangeMode', 'imgRangeMin', 'imgRangeMax', 'imgToneCurve', 'imgGamma',
+        'btnAutoContrast', 'btnClipHighlight', 'btnNanHighlight', 'btnHistogram',
         'imgOrderOverride', 'imgValueFmt', 'imgMeasureTool',
         'btnActualSize', 'btnFit', 'btnPin', 'btnExport',
         'measureOverlayCv', 'roiStatsBox', 'roiStatsTitle', 'roiStatsBody', 'roiCopyBtn', 'profileCv',
@@ -151,7 +152,7 @@ function bootWebviewHarness() {
         'btnClear', 'tabLocals', 'tabWatch', 'watchInputArea'
     ];
     for (const id of ids) { elements.set(id, createMockElement('div', id)); }
-    for (const hiddenId of ['histPanel', 'rawModeSwitch', 'pcControls', 'imgToolsBar', 'measureOverlayCv', 'roiStatsBox', 'profileCv', 'watchInputArea', 'ctxHistogram', 'ctxHeatmap']) {
+    for (const hiddenId of ['imgRangeMin', 'imgRangeMax', 'imgGamma', 'histPanel', 'rawModeSwitch', 'pcControls', 'imgToolsBar', 'measureOverlayCv', 'roiStatsBox', 'profileCv', 'watchInputArea', 'ctxHistogram', 'ctxHeatmap']) {
         elements.get(hiddenId).style.display = 'none';
         elements.get(hiddenId).hidden = true;
     }
@@ -207,6 +208,7 @@ function bootWebviewHarness() {
         elements,
         posted,
         sendMessage: data => mockWindow.dispatch('message', { data }),
+        dispatchWindow: (type, event = {}) => mockWindow.dispatch(type, event),
         cleanup: () => Object.assign(global, saved)
     };
 }
@@ -497,6 +499,84 @@ try {
         harness.elements.get('pcExportBtn').dispatch('click');
         assert(harness.posted.some(m => m.type === 'exportItem' && m.id === 'pc_sample_1'), 'pcExportBtn must post exportItem');
         console.log('  PASS: RGB histogram, clip highlight, Ruler profile, Watch history/rename, drag-drop, filter, colormap sync, pin/export, and point-cloud presets all pass');
+
+        // Window/Level manual range & gamma conditional input visibility.
+        harness.elements.get('imgList').children.find(el => el.dataset.id === 'img_a').dispatch('click');
+        assert.equal(harness.elements.get('imgRangeMin').hidden, true);
+        assert.equal(harness.elements.get('imgRangeMax').hidden, true);
+        harness.elements.get('imgRangeMode').value = 'manual';
+        harness.elements.get('imgRangeMode').dispatch('change');
+        assert.equal(harness.elements.get('imgRangeMin').hidden, false);
+        assert.equal(harness.elements.get('imgRangeMax').hidden, false);
+        harness.elements.get('imgRangeMode').value = 'auto';
+        harness.elements.get('imgRangeMode').dispatch('change');
+        assert.equal(harness.elements.get('imgRangeMin').hidden, true);
+
+        assert.equal(harness.elements.get('imgGamma').hidden, true);
+        harness.elements.get('imgToneCurve').value = 'gamma';
+        harness.elements.get('imgToneCurve').dispatch('change');
+        assert.equal(harness.elements.get('imgGamma').hidden, false);
+        harness.elements.get('imgToneCurve').value = 'linear';
+        harness.elements.get('imgToneCurve').dispatch('change');
+        assert.equal(harness.elements.get('imgGamma').hidden, true);
+
+        harness.elements.get('btnNanHighlight').dispatch('click');
+        assert.equal(harness.elements.get('btnNanHighlight').classList.contains('active'), false);
+        harness.elements.get('btnNanHighlight').dispatch('click');
+        assert.equal(harness.elements.get('btnNanHighlight').classList.contains('active'), true);
+
+        // Lazy DAP ROI and Ruler mouseup fetch via measure_ requestId.
+        const lazyDap = {
+            id: 'lazy_dap_f32', kind: 'image', name: 'big_f32', source: 'scan',
+            width: 100, height: 100, channels: 1, dtype: 'float32', channelOrder: 'gray',
+            encoding: 'dap', isFile: false, contentFingerprint: 'lazy-f32'
+        };
+        harness.sendMessage({ type: 'updateImages', images: [lazyDap] });
+        harness.elements.get('imgList').children.find(el => el.dataset.id === 'lazy_dap_f32').dispatch('click');
+
+        harness.elements.get('imgMeasureTool').value = 'roi';
+        harness.elements.get('imgMeasureTool').dispatch('change');
+        harness.elements.get('previewPane').dispatch('mousedown', { button: 0, clientX: 200, clientY: 200 });
+        harness.elements.get('previewPane').dispatch('mousemove', { clientX: 260, clientY: 260 });
+        harness.dispatchWindow('mouseup', {});
+        const roiReq = harness.posted.find(m => m.type === 'readImageRegion' && m.requestId.startsWith('measure_') && m.imageId === 'lazy_dap_f32');
+        assert(roiReq, 'lazy ROI mouseup must post readImageRegion with measure_ requestId');
+        const roiF32 = new Float32Array(roiReq.width * roiReq.height);
+        roiF32.fill(2.5);
+        roiF32[0] = -1.0;
+        roiF32[1] = Number.NaN;
+        harness.sendMessage({
+            type: 'imageRegion',
+            requestId: roiReq.requestId,
+            imageId: 'lazy_dap_f32',
+            width: roiReq.width,
+            height: roiReq.height,
+            pixelData: roiF32.buffer
+        });
+        assert.equal(harness.elements.get('roiStatsBox').style.display, 'block', 'roiStatsBox must appear after lazy ROI response');
+        assert(harness.elements.get('roiStatsBody').textContent.includes('NaN:1'),
+            `ROI stats body must report NaN count, got: ${harness.elements.get('roiStatsBody').textContent}`);
+
+        harness.elements.get('imgMeasureTool').value = 'ruler';
+        harness.elements.get('imgMeasureTool').dispatch('change');
+        harness.elements.get('previewPane').dispatch('mousedown', { button: 0, clientX: 200, clientY: 200 });
+        harness.elements.get('previewPane').dispatch('mousemove', { clientX: 280, clientY: 200 });
+        harness.dispatchWindow('mouseup', {});
+        const rulerReq = harness.posted.find(m => m.type === 'readImageRegion' && m.requestId.startsWith('measure_') && m.requestId !== roiReq.requestId);
+        assert(rulerReq, 'lazy ruler mouseup must post a new measure_ readImageRegion');
+        const rulerF32 = new Float32Array(rulerReq.width * rulerReq.height);
+        rulerF32[0] = -5.0;
+        rulerF32[rulerF32.length - 1] = 10.0;
+        harness.sendMessage({
+            type: 'imageRegion',
+            requestId: rulerReq.requestId,
+            imageId: 'lazy_dap_f32',
+            width: rulerReq.width,
+            height: rulerReq.height,
+            pixelData: rulerF32.buffer
+        });
+        assert.equal(harness.elements.get('profileCv').style.display, 'block', 'profileCv must appear after lazy ruler response');
+        console.log('  PASS: Window/Level controls and lazy DAP ROI/ruler mouseup flow pass');
     } finally {
         global.Image = previousImageCtor;
     }

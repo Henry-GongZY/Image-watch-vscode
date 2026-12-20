@@ -1074,17 +1074,15 @@ addTest('expands nested list, dict, and vector containers in DebugVariablesView 
     assertEqual(listChildren[1].expression, 'history[1]');
 });
 
-addTest('resolves lazy Python float image scaling once per image instead of per tile', async () => {
-    const unitCalls = [];
+addTest('preserves lazy Python float32/int32 precision and probes float NaN/Inf health', async () => {
     const unitDap = {
         session: { id: 'py-float-unit', type: 'debugpy' },
         async evaluate(expression) {
-            unitCalls.push(expression);
             if (expression.includes("'shape'")) {
                 return { result: JSON.stringify({ shape: [4000, 4000, 3], dtype: 'float32' }) };
             }
-            if (expression.includes("float(a.min()) >= 0 and float(a.max()) <= 1")) {
-                return { result: "'1'" };
+            if (expression.includes('isnan(a).sum()')) {
+                return { result: "'2,1'" };
             }
             return { result: '<memory>', memoryReference: 'float-unit-buf' };
         },
@@ -1098,7 +1096,10 @@ addTest('resolves lazy Python float image scaling once per image instead of per 
     );
     assert(unitItem);
     assertEqual(unitItem.encoding, 'dap');
-    assertEqual(unitItem.dataSource.conversion, 'scale-255-uint8');
+    assertEqual(unitItem.dtype, 'float32');
+    assertEqual(unitItem.dataSource.conversion, undefined);
+    assert(unitItem.typeInfo && unitItem.typeInfo.includes('[NaN:2 Inf:1]'),
+        `expected NaN/Inf health warning in Python typeInfo, got ${unitItem.typeInfo}`);
 
     const tileCalls = [];
     const tileDap = {
@@ -1110,38 +1111,35 @@ addTest('resolves lazy Python float image scaling once per image instead of per 
             return { data: Buffer.alloc(count, 20).toString('base64') };
         }
     };
-    await readDapImageRegion(tileDap, unitItem.dataSource, { x: 0, y: 0, width: 4, height: 4 }, 3, 'uint8');
-    assert(tileCalls[0].includes('* 255') && !tileCalls[0].includes('a.min()'),
-        'unit float tile read must apply fixed * 255 scaling without per-tile min/max');
+    await readDapImageRegion(tileDap, unitItem.dataSource, { x: 0, y: 0, width: 4, height: 4 }, 3, 'float32');
+    assert(!tileCalls[0].includes('* 255') && !tileCalls[0].includes("astype('uint8')"),
+        'float32 tile read must preserve raw float32 bytes without uint8 truncation');
 
-    // A [0, 255] float32 image must resolve to clamp-uint8 so dark tiles never get multiplied by 255.
-    const hdrDap = {
-        session: { id: 'py-float-255', type: 'debugpy' },
+    // Finite float32 array produces clean typeInfo without NaN/Inf tags.
+    const cleanDap = {
+        session: { id: 'py-float-clean', type: 'debugpy' },
         async evaluate(expression) {
             if (expression.includes("'shape'")) {
                 return { result: JSON.stringify({ shape: [4000, 4000, 3], dtype: 'float32' }) };
             }
-            if (expression.includes("float(a.min()) >= 0 and float(a.max()) <= 1")) {
-                return { result: "'0'" };
+            if (expression.includes('isnan(a).sum()')) {
+                return { result: "'0,0'" };
             }
-            return { result: '<memory>', memoryReference: 'float-255-buf' };
+            return { result: '<memory>', memoryReference: 'float-clean-buf' };
         },
         async readMemory(_ref, count) {
             return { data: Buffer.alloc(count, 10).toString('base64') };
         }
     };
-    const hdrItem = await new NumpyExtractor().extract(
-        { expression: 'byte_range_float_img', type: 'numpy.ndarray' },
-        makeContext(hdrDap)
+    const cleanItem = await new NumpyExtractor().extract(
+        { expression: 'clean_float_img', type: 'numpy.ndarray' },
+        makeContext(cleanDap)
     );
-    assert(hdrItem);
-    assertEqual(hdrItem.dataSource.conversion, 'clamp-uint8');
-    tileCalls.length = 0;
-    await readDapImageRegion(tileDap, hdrItem.dataSource, { x: 0, y: 0, width: 4, height: 4 }, 3, 'uint8');
-    assert(!tileCalls[0].includes('* 255') && !tileCalls[0].includes('a.min()'),
-        'non-unit float tile read must clamp directly without per-tile * 255 scaling');
+    assert(cleanItem);
+    assertEqual(cleanItem.dtype, 'float32');
+    assert(!cleanItem.typeInfo.includes('NaN:') && !cleanItem.typeInfo.includes('Inf:'));
 
-    // Non-float int32 images should use clamp-uint8 directly without issuing a float range probe.
+    // Non-float int32 images should preserve int32 without issuing a float health/range probe.
     const intCalls = [];
     const intDap = {
         session: { id: 'py-int32', type: 'debugpy' },
@@ -1161,8 +1159,9 @@ addTest('resolves lazy Python float image scaling once per image instead of per 
         makeContext(intDap)
     );
     assert(intItem);
-    assertEqual(intItem.dataSource.conversion, 'clamp-uint8');
-    assert(!intCalls.some(expr => expr.includes('a.min()')), 'int32 should not run float range probe');
+    assertEqual(intItem.dtype, 'int32');
+    assertEqual(intItem.dataSource.conversion, undefined);
+    assert(!intCalls.some(expr => expr.includes('a.min()') || expr.includes('isnan')), 'int32 should not run float probes');
 });
 
 addTest('uses OpenCV 5 typeCode for GpuMat operations and never returns thumbnail cache for same-size ROI', async () => {
@@ -1483,11 +1482,11 @@ addTest('extracts OpenCV 4 and OpenCV 5 CV_16U and CV_32F CPU Mats with accurate
         ctxF32
     );
     assert(itemF32, 'OpenCV 5 CV_32FC1 must be extracted');
-    assertEqual(itemF32.dtype, 'uint8');
+    assertEqual(itemF32.dtype, 'float32');
     assertEqual(itemF32.dataSource.nativeFormat, 'float32');
-    assertEqual(itemF32.dataSource.conversion, 'scale-255-uint8');
-    const readF32 = await readDapImageRegion(dapF32, itemF32.dataSource, { x: 0, y: 0, width: 2, height: 2 }, 1, 'uint8');
-    assertEqual(Array.from(readF32).join(','), '0,128,255,64');
+    assertEqual(itemF32.dataSource.conversion, undefined);
+    const readF32 = await readDapImageRegion(dapF32, itemF32.dataSource, { x: 0, y: 0, width: 2, height: 2 }, 1, 'float32');
+    assertEqual(Array.from(new Float32Array(readF32.buffer, readF32.byteOffset, 4)).join(','), '0,0.5,1,0.25');
 });
 
 addTest('supports OpenCV 5 new depths via dummy field and rejects OpenCV 4 2-channel Mats cleanly', async () => {
@@ -2922,8 +2921,10 @@ addTest('supports Rust image, DynamicImage, ndarray C/F order, Vec<[f32;3]>, and
         'multi-provider VisualizationService must return all Rust items under cppdbg session');
 
     const rNd = scanned.find(i => i.name === 'r_nd');
+    assertEqual(rNd.dtype, 'float32', 'Rust f32 ndarray must preserve float32 dtype');
     const ndPx = await service.readImageRegion(rNd, session, { x: 0, y: 0, width: 3, height: 2 });
-    assertEqual(Array.from(ndPx).join(','), '1,2,3,4,5,6', 'F-order Rust ndarray must transpose to row-major');
+    const ndVals = Array.from(new Float32Array(ndPx.buffer, ndPx.byteOffset, ndPx.byteLength / 4));
+    assertEqual(ndVals.join(','), '1,2,3,4,5,6', 'F-order Rust ndarray must transpose to row-major float32');
 
     const rPc = scanned.find(i => i.name === 'r_pc');
     assertEqual(rPc.kind, 'pointCloud');
@@ -3085,7 +3086,207 @@ addTest('RawMemoryExtractor appends NaN/Inf health warning to float typeInfo onl
     assert(badItem && badItem.typeInfo.includes('[NaN:1 Inf:1]'),
         `expected NaN/Inf warning in typeInfo, got: ${badItem && badItem.typeInfo}`);
 
-    const okItem = await extractor.extract({ expression: '@mem(ok_ptr, f32, 1, 2, 2)' }, ctx);
-    assert(okItem && !okItem.typeInfo.includes('NaN:') && !okItem.typeInfo.includes('Inf:'),
-        `expected clean typeInfo for finite floats, got: ${okItem && okItem.typeInfo}`);
+    const cleanItem = await extractor.extract({ expression: '@mem(ok_ptr, f32, 1, 2, 2)' }, ctx);
+    assert(cleanItem && !cleanItem.typeInfo.includes('NaN:') && !cleanItem.typeInfo.includes('Inf:'),
+        `expected clean typeInfo for finite floats, got: ${cleanItem && cleanItem.typeInfo}`);
+});
+
+addTest('Rust ndarray appends NaN/Inf health warning and supports sliceIndices on 4D tensors', async () => {
+    const { RustNdarrayExtractor } = require('../out/providers/rust/rustNdarrayExtractor');
+    const buf = Buffer.from(new Float32Array([
+        1, 2, 3, 4,
+        10, Number.NaN, Infinity, 40
+    ]).buffer);
+    const dap = {
+        session: { id: 'rust-slice-health', type: 'rust-lldb' },
+        async getVariables(ref) {
+            if (ref === 30) {
+                return [
+                    { name: 'ptr', value: '0x7300', memoryReference: '0x7300', variablesReference: 0 },
+                    { name: 'dim', variablesReference: 31 },
+                    { name: 'strides', variablesReference: 32 }
+                ];
+            }
+            if (ref === 31) { return [{ name: 'ix', variablesReference: 33 }]; }
+            if (ref === 33) { return [{ name: '0', value: '2' }, { name: '1', value: '2' }, { name: '2', value: '2' }]; }
+            if (ref === 32) { return [{ name: 'ix', variablesReference: 34 }]; }
+            if (ref === 34) { return [{ name: '0', value: '4' }, { name: '1', value: '2' }, { name: '2', value: '1' }]; }
+            return [];
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: buf.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const ctx = makeContext(dap);
+    ctx.sliceIndices = [1];
+    const item = await new RustNdarrayExtractor().extract(
+        { expression: 'batch', type: 'ndarray::ArrayBase<ndarray::data_repr::OwnedRepr<f32>, ndarray::Ix3>', variablesReference: 30 },
+        ctx
+    );
+    assert(item, 'sliced Rust ndarray must extract');
+    assertEqual(item.dtype, 'float32');
+    assert(item.typeInfo.includes('[NaN:1 Inf:1]'), `expected NaN/Inf warning in Rust typeInfo, got ${item.typeInfo}`);
+    assertEqual(item.dataSource.byteOffset, 16);
+    assert(item.typeInfo.includes('[1]'), `expected slice label [1], got ${item.typeInfo}`);
+});
+
+addTest('OpenCvMatExtractor and LibTorchTensorExtractor apply context.sliceIndices byte offsets', async () => {
+    const { LibTorchTensorExtractor } = require('../out/providers/cpp/libTorchTensorExtractor');
+    const cvBuf = Buffer.from(new Float32Array([
+        0, 1, 2, 3,
+        10, 20, 30, 40
+    ]).buffer);
+    const sizeBuf = Buffer.alloc(12);
+    sizeBuf.writeInt32LE(2, 0);
+    sizeBuf.writeInt32LE(2, 4);
+    sizeBuf.writeInt32LE(2, 8);
+    const stepBuf = Buffer.alloc(24);
+    stepBuf.writeBigUInt64LE(16n, 0);
+    stepBuf.writeBigUInt64LE(8n, 8);
+    stepBuf.writeBigUInt64LE(4n, 16);
+    const cvDap = {
+        session: { id: 'cv4-slice', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 10) {
+                return [
+                    { name: 'flags', value: String(0x42ff4005), variablesReference: 0 },
+                    { name: 'dims', value: '3', variablesReference: 0 },
+                    { name: 'rows', value: '-1', variablesReference: 0 },
+                    { name: 'cols', value: '-1', variablesReference: 0 },
+                    { name: 'size', variablesReference: 11 },
+                    { name: 'step', variablesReference: 12 },
+                    { name: 'data', value: '0x4000', memoryReference: '0x4000', variablesReference: 0 }
+                ];
+            }
+            if (ref === 11) { return [{ name: 'p', value: '0x4010', memoryReference: '0x4010', variablesReference: 0 }]; }
+            if (ref === 12) { return [{ name: 'p', value: '0x4020', memoryReference: '0x4020', variablesReference: 0 }]; }
+            return [];
+        },
+        async readMemory(ref, count, offset = 0) {
+            const src = ref === '0x4010' ? sizeBuf : (ref === '0x4020' ? stepBuf : cvBuf);
+            return { data: src.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const cvCtx = makeContext(cvDap);
+    cvCtx.source = 'watch';
+    cvCtx.sliceIndices = [1];
+    const cvItem = await new OpenCvMatExtractor().extract(
+        { expression: 'vol', type: 'cv::Mat', variablesReference: 10 },
+        cvCtx
+    );
+    assert(cvItem, 'sliced OpenCV 3D Mat must extract');
+    assertEqual(cvItem.width, 2);
+    assertEqual(cvItem.height, 2);
+    assertEqual(cvItem.dtype, 'float32');
+    assertEqual(cvItem.dataSource.byteOffset, 16);
+    assert(cvItem.typeInfo.includes('[1]'), `expected [1] in OpenCV typeInfo, got ${cvItem.typeInfo}`);
+
+    const torchBuf = Buffer.from(new Float32Array([
+        1, 2, 3, 4,
+        5, 6, 7, 8
+    ]).buffer);
+    const torchDap = {
+        session: { id: 'torch-slice', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 1) { return [{ name: 'impl_', variablesReference: 2 }]; }
+            if (ref === 2) { return [{ name: 'target_', variablesReference: 3 }]; }
+            if (ref === 3) {
+                return [
+                    { name: 'storage_', variablesReference: 4 },
+                    { name: 'sizes_and_strides_', variablesReference: 5 },
+                    { name: 'storage_offset_', value: '0', variablesReference: 0 },
+                    { name: 'data_type_', variablesReference: 6 },
+                    { name: 'device_opt_', variablesReference: 7 }
+                ];
+            }
+            if (ref === 4) { return [{ name: 'storage_impl_', variablesReference: 8 }]; }
+            if (ref === 8) { return [{ name: 'data_ptr_', variablesReference: 9 }]; }
+            if (ref === 9) { return [{ name: 'data_', value: '0x6000', memoryReference: '0x6000', variablesReference: 0 }]; }
+            if (ref === 5) { return [{ name: 'size_', value: '4', variablesReference: 0 }, { name: 'inlineStorage_', variablesReference: 15 }]; }
+            if (ref === 15) {
+                return [
+                    { name: '0', value: '2' }, { name: '1', value: '1' }, { name: '2', value: '2' }, { name: '3', value: '2' },
+                    { name: '5', value: '4' }, { name: '6', value: '4' }, { name: '7', value: '2' }, { name: '8', value: '1' }
+                ];
+            }
+            if (ref === 6) { return [{ name: 'index_', value: '6', variablesReference: 0 }]; }
+            if (ref === 7) { return [{ name: 'has_value_', value: 'true', variablesReference: 0 }, { name: 'device_', variablesReference: 16 }]; }
+            if (ref === 16) { return [{ name: 'type_', value: '0', variablesReference: 0 }]; }
+            return [];
+        },
+        async readMemory(_ref, count, offset = 0) {
+            return { data: torchBuf.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const tCtx = makeContext(torchDap);
+    tCtx.source = 'watch';
+    tCtx.sliceIndices = [1];
+    const tItem = await new LibTorchTensorExtractor().extract(
+        { expression: 'batch_t', type: 'at::Tensor', variablesReference: 1 },
+        tCtx
+    );
+    assert(tItem, 'sliced LibTorch 4D tensor must extract');
+    assertEqual(tItem.dtype, 'float32');
+    assertEqual(tItem.dataSource.byteOffset, 16);
+    assert(tItem.typeInfo.includes('[1]'), `expected [1] in LibTorch typeInfo, got ${tItem.typeInfo}`);
+});
+
+addTest('VisualizationService evaluates @slice, @grid, and @overlay watch expressions', async () => {
+    const sessionId = 'svc-tensor-ops';
+    pauseDebugSession(sessionId);
+    const fakeProvider = {
+        id: 'fake-tensor',
+        supports: () => true,
+        scan: async () => [],
+        async extractExpression(expression, context) {
+            if (expression === 't') {
+                const idx = context?.sliceIndices?.[0] ?? 0;
+                const val = idx === 0 ? 10 : (idx === 1 ? 20 : 30);
+                return {
+                    id: `t_${idx}`, kind: 'image', name: `t[${idx}]`, source: 'watch',
+                    width: 2, height: 1, channels: 1, dtype: 'uint8', channelOrder: 'gray',
+                    encoding: 'raw', isFile: false, pixelData: new Uint8Array([val, val + 1]).buffer
+                };
+            }
+            if (expression === 'img') {
+                return {
+                    id: 'img', kind: 'image', name: 'img', source: 'watch',
+                    width: 2, height: 1, channels: 1, dtype: 'uint8', channelOrder: 'gray',
+                    encoding: 'raw', isFile: false, pixelData: new Uint8Array([50, 100]).buffer
+                };
+            }
+            if (expression === 'mask') {
+                return {
+                    id: 'mask', kind: 'image', name: 'mask', source: 'watch',
+                    width: 2, height: 1, channels: 1, dtype: 'uint8', channelOrder: 'gray',
+                    encoding: 'raw', isFile: false, pixelData: new Uint8Array([0, 1]).buffer
+                };
+            }
+            return null;
+        }
+    };
+    const session = {
+        id: sessionId,
+        type: 'cppdbg',
+        async customRequest(command) {
+            if (command === 'threads') { return { threads: [{ id: 1 }] }; }
+            if (command === 'stackTrace') { return { stackFrames: [{ id: 1 }] }; }
+            return {};
+        }
+    };
+    const svc = new VisualizationService(new (require('../out/providers/providerRegistry').ProviderRegistry)([fakeProvider]));
+    const sliced = await svc.extractExpression('@slice(t, 1)', session);
+    assertEqual(Array.from(new Uint8Array(sliced.pixelData)).join(','), '20,21');
+
+    const grid = await svc.extractExpression('@grid(t, 2, 3)', session);
+    assertEqual(grid.width, 5);
+    assertEqual(grid.height, 3);
+    assertEqual(Array.from(new Uint8Array(grid.pixelData)).slice(0, 5).join(','), '10,11,0,20,21');
+
+    const overlaid = await svc.extractExpression('@overlay(img, mask, 0.5)', session);
+    assertEqual(overlaid.channels, 3);
+    const oBytes = new Uint8Array(overlaid.pixelData);
+    assertEqual(oBytes[0], 50);
+    assert(oBytes[3] !== 100 || oBytes[4] !== 100 || oBytes[5] !== 100);
+    stopDebugSession(sessionId);
 });
