@@ -56,6 +56,11 @@ class GdbDapTransport {
             let msg;
             try { msg = JSON.parse(body); } catch { continue; }
             if (msg.type === 'response') {
+                this.recentEvents.push({
+                    event: `resp ${msg.command}`,
+                    body: { ok: msg.success, ...(msg.message ? { message: msg.message } : {}) }
+                });
+                if (this.recentEvents.length > 30) { this.recentEvents.shift(); }
                 const entry = this.pending.get(msg.request_seq);
                 if (entry) {
                     this.pending.delete(msg.request_seq);
@@ -161,26 +166,17 @@ async function main() {
         });
         await initEv;
 
-        // Compatible with both GDB <= 16 (which starts executing on `launch`) and
-        // GDB >= 17 (which waits for `configurationDone` before running).
-        try {
-            await transport.send('setBreakpoints', { source: { path: SRC }, breakpoints: [{ line: bpLine }] });
-        } catch {
-            // Will retry immediately after `launch`.
-        }
+        // Register pending breakpoint before launch (`set breakpoint pending on` is active),
+        // then send `launch` and `configurationDone` without awaiting `launch` first:
+        // GDB >= 17 withholds the `launch` response (and execution) until `configurationDone` arrives,
+        // whereas GDB <= 16 starts executing immediately on `launch` (so `configurationDone` may return `notStopped`).
+        await transport.send('setBreakpoints', { source: { path: SRC }, breakpoints: [{ line: bpLine }] });
         const bpStopP = transport.waitFor('stopped', m => m.body?.reason !== 'function call');
-        await transport.send('launch', { program: binPath, cwd: tmpDir, stopAtBeginningOfMainSubprogram: false });
-        try {
-            await transport.send('setBreakpoints', { source: { path: SRC }, breakpoints: [{ line: bpLine }] });
-        } catch (err) {
-            if (!String(err?.message ?? err).includes('notStopped')) { throw err; }
-        }
-        try {
-            await transport.send('configurationDone');
-        } catch (err) {
-            if (!String(err?.message ?? err).includes('notStopped')) { throw err; }
-        }
-        let stopEv = await bpStopP;
+        const launchP = transport.send('launch', { program: binPath, cwd: tmpDir, stopAtBeginningOfMainSubprogram: false });
+        const configDoneP = transport.send('configurationDone').catch(err => {
+            if (!/notStopped/i.test(String(err?.message ?? err))) { throw err; }
+        });
+        let [, , stopEv] = await Promise.all([launchP, configDoneP, bpStopP]);
         if (stopEv.body?.reason === 'entry') {
             const nextStopP = transport.waitFor('stopped', m => m.body?.reason !== 'function call');
             await transport.send('continue', { threadId: stopEv.body?.threadId ?? 1 });
