@@ -1,6 +1,7 @@
 import { EncodedImageLoader } from './encodedImageLoader';
 import { LibRawLoader } from './libRawLoader';
 import { PointCloudLoader } from './pointCloudLoader';
+import { ScientificImageLoader } from './scientificImageLoader';
 import { FileLoadInput, FileLoadResult, VisualizationFileLoader } from './types';
 
 export class FileLoaderRegistry {
@@ -8,6 +9,7 @@ export class FileLoaderRegistry {
 
     public constructor(loaders: readonly VisualizationFileLoader[] = [
         new LibRawLoader(),
+        new ScientificImageLoader(),
         new PointCloudLoader(),
         new EncodedImageLoader()
     ]) {

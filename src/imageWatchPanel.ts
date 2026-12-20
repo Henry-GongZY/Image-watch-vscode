@@ -592,7 +592,8 @@ export class ImageWatchPanel {
         const uris = await vscode.window.showOpenDialog({
             canSelectMany: true,
             filters: {
-                'Images, RAW, and Point Clouds': this.fileLoaders.extensions(),
+                'Images, Scientific, RAW, and Point Clouds': this.fileLoaders.extensions(),
+                'Scientific Images (.npy, .pfm, .pgm, .ppm, .tif, .tiff)': ['npy', 'pfm', 'pgm', 'ppm', 'tif', 'tiff'],
                 'Point Clouds (.ply, .pcd)': ['ply', 'pcd']
             }
         });

@@ -121,13 +121,17 @@ const previewCv = byId<HTMLCanvasElement>('previewCv');
 const viewportCv = byId<HTMLCanvasElement>('viewportCv');
 const measureOverlayCv = byId<HTMLCanvasElement>('measureOverlayCv');
 const pcCv = byId<HTMLCanvasElement>('pcCv');
+const pcOverlayCv = byId<HTMLCanvasElement>('pcOverlayCv');
 const pcControls = byId<HTMLDivElement>('pcControls');
 const pcColorMode = byId<HTMLSelectElement>('pcColorMode');
 const pcPointSize = byId<HTMLInputElement>('pcPointSize');
 const pcViewXY = byId<HTMLButtonElement>('pcViewXY');
 const pcViewXZ = byId<HTMLButtonElement>('pcViewXZ');
 const pcViewYZ = byId<HTMLButtonElement>('pcViewYZ');
+const pcGridBtn = byId<HTMLButtonElement>('pcGridBtn');
+const pcOrthoBtn = byId<HTMLButtonElement>('pcOrthoBtn');
 const pcBboxBtn = byId<HTMLButtonElement>('pcBboxBtn');
+const pcRulerBtn = byId<HTMLButtonElement>('pcRulerBtn');
 const pcResetBtn = byId<HTMLButtonElement>('pcResetBtn');
 const pcPinBtn = byId<HTMLButtonElement>('pcPinBtn');
 const pcExportBtn = byId<HTMLButtonElement>('pcExportBtn');
@@ -483,6 +487,7 @@ const viewportRenderer = createViewportRenderer({
 const pointCloudRenderer = createPointCloudRenderer({
     pane: previewPane,
     canvas: pcCv,
+    overlayCanvas: pcOverlayCv,
     controls: pcControls,
     pixelBar,
     colorSelect: pcColorMode,
@@ -826,6 +831,7 @@ function redrawActiveFileCanvas(): void {
 function showFileImage(item: ImageVisualization): void {
     setDisplay(viewportCv, 'none');
     setDisplay(pcCv, 'none');
+    setDisplay(pcOverlayCv, 'none');
     setDisplay(pcControls, 'none');
     viewportRenderer.clear();
     pointCloudRenderer.clear();
@@ -890,6 +896,7 @@ function clearPreview(): void {
     setDisplay(pixelOverlayCv, 'none');
     setDisplay(measureOverlayCv, 'none');
     setDisplay(pcCv, 'none');
+    setDisplay(pcOverlayCv, 'none');
     setDisplay(pcControls, 'none');
     setDisplay(imgToolsBar, 'none');
     setDisplay(rawModeSwitch, 'none');
@@ -927,6 +934,7 @@ function showItem(item: VisualizationItem | null): void {
         setDisplay(profileCv, 'none');
         setDisplay(zoomLbl, 'none');
         setDisplay(pcCv, 'block');
+        setDisplay(pcOverlayCv, 'block');
         setDisplay(pcControls, 'flex');
         setDisplay(pixelBar, 'block');
         pointCloudRenderer.setPointCloud(item);
@@ -947,6 +955,7 @@ function showItem(item: VisualizationItem | null): void {
         setDisplay(canvasWrap, 'none');
         setDisplay(pixelOverlayCv, 'none');
         setDisplay(pcCv, 'none');
+        setDisplay(pcOverlayCv, 'none');
         setDisplay(pcControls, 'none');
         setDisplay(imgToolsBar, 'flex');
         setDisplay(viewportCv, 'block');
@@ -1570,10 +1579,25 @@ modeRaw.addEventListener('click', () => setSelectedDisplayMode('raw'));
 pcViewXY.addEventListener('click', () => pointCloudRenderer.setViewPreset('xy'));
 pcViewXZ.addEventListener('click', () => pointCloudRenderer.setViewPreset('xz'));
 pcViewYZ.addEventListener('click', () => pointCloudRenderer.setViewPreset('yz'));
+pcGridBtn.addEventListener('click', () => {
+    const next = !pointCloudRenderer.getShowGrid();
+    pointCloudRenderer.setShowGrid(next);
+    pcGridBtn.classList.toggle('active', next);
+});
+pcOrthoBtn.addEventListener('click', () => {
+    const next = !pointCloudRenderer.getOrtho();
+    pointCloudRenderer.setOrtho(next);
+    pcOrthoBtn.classList.toggle('active', next);
+});
 pcBboxBtn.addEventListener('click', () => {
     const next = !pointCloudRenderer.getShowBounds();
     pointCloudRenderer.setShowBounds(next);
     pcBboxBtn.classList.toggle('active', next);
+});
+pcRulerBtn.addEventListener('click', () => {
+    const next = !pointCloudRenderer.getRulerMode();
+    pointCloudRenderer.setRulerMode(next);
+    pcRulerBtn.classList.toggle('active', next);
 });
 pcPinBtn.addEventListener('click', () => {
     const item = getSelectedItem();
@@ -1880,6 +1904,9 @@ window.addEventListener('keydown', event => {
             measuring = false;
             clearLazyMeasure();
             updateMeasureOverlay();
+        }
+        if (pointCloudRenderer.isActive()) {
+            pointCloudRenderer.clearMeasurements();
         }
         if (editingWatchId !== null) {
             editingWatchId = null;

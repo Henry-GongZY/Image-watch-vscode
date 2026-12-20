@@ -232,9 +232,92 @@ export function drawPointCloudThumbnail(canvas: HTMLCanvasElement, item: PointCl
     ctx.fillText('3D', tw - 16, 10);
 }
 
+export interface PickedPointInfo {
+    index: number;
+    world: [number, number, number];
+    normalized: [number, number, number];
+    color: [number, number, number];
+    intensity?: number;
+}
+
+export function projectNormalizedPoint(
+    mvp: Float32Array,
+    nx: number,
+    ny: number,
+    nz: number,
+    w: number,
+    h: number,
+    ortho = false
+): [number, number] | null {
+    const cw = mvp[3] * nx + mvp[7] * ny + mvp[11] * nz + mvp[15];
+    if (!ortho && cw <= 0.01) { return null; }
+    if (ortho && Math.abs(cw) < 1e-6) { return null; }
+    const x = (mvp[0] * nx + mvp[4] * ny + mvp[8] * nz + mvp[12]) / cw;
+    const y = (mvp[1] * nx + mvp[5] * ny + mvp[9] * nz + mvp[13]) / cw;
+    return [(x * 0.5 + 0.5) * w, (0.5 - y * 0.5) * h];
+}
+
+export function pickClosestPoint(
+    built: BuiltPointCloudBuffers | null | undefined,
+    mvp: Float32Array,
+    w: number,
+    h: number,
+    screenX: number,
+    screenY: number,
+    maxRadiusPx = 14,
+    ortho = false,
+    intensityRaw?: NumericArrayView | null
+): PickedPointInfo | null {
+    if (!built || built.pointCount === 0) { return null; }
+    const [cx, cy, cz] = built.center;
+    const invR = 1 / built.radius;
+    const maxDistSq = maxRadiusPx * maxRadiusPx;
+    let bestIdx = -1;
+    let bestDistSq = maxDistSq;
+    let bestNorm: [number, number, number] = [0, 0, 0];
+
+    for (let i = 0; i < built.pointCount; i++) {
+        const wx = built.positions[i * 3];
+        const wy = built.positions[i * 3 + 1];
+        const wz = built.positions[i * 3 + 2];
+        if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz)) { continue; }
+        const nx = (wx - cx) * invR;
+        const ny = (wy - cy) * invR;
+        const nz = (wz - cz) * invR;
+        const pt = projectNormalizedPoint(mvp, nx, ny, nz, w, h, ortho);
+        if (!pt) { continue; }
+        const dx = pt[0] - screenX;
+        const dy = pt[1] - screenY;
+        const dSq = dx * dx + dy * dy;
+        if (dSq <= bestDistSq) {
+            bestDistSq = dSq;
+            bestIdx = i;
+            bestNorm = [nx, ny, nz];
+        }
+    }
+
+    if (bestIdx < 0) { return null; }
+    return {
+        index: bestIdx,
+        world: [
+            built.positions[bestIdx * 3],
+            built.positions[bestIdx * 3 + 1],
+            built.positions[bestIdx * 3 + 2]
+        ],
+        normalized: bestNorm,
+        color: [
+            built.colors[bestIdx * 3],
+            built.colors[bestIdx * 3 + 1],
+            built.colors[bestIdx * 3 + 2]
+        ],
+        intensity: intensityRaw && bestIdx < intensityRaw.length ? intensityRaw[bestIdx] : undefined
+    };
+}
+
 export interface PointCloudRendererOptions {
     pane: HTMLElement;
     canvas: HTMLCanvasElement;
+    overlayCanvas?: HTMLCanvasElement | null;
     controls?: HTMLElement | null;
     pixelBar?: HTMLElement | null;
     colorSelect?: HTMLSelectElement | null;
@@ -243,15 +326,22 @@ export interface PointCloudRendererOptions {
 }
 
 export function createPointCloudRenderer(options: PointCloudRendererOptions) {
-    const { pane, canvas, controls, pixelBar, colorSelect, sizeInput, resetBtn } = options;
+    const { pane, canvas, overlayCanvas, controls, pixelBar, colorSelect, sizeInput, resetBtn } = options;
 
     let activeItem: PointCloudVisualization | null = null;
     let built: BuiltPointCloudBuffers | null = null;
+    let intensityRaw: NumericArrayView | null = null;
     let colorMode: PointCloudColorMode = 'auto';
     let pointSize = 2.5;
     let showBounds = false;
+    let showGrid = true;
+    let ortho = false;
+    let rulerMode = false;
+    let pickedPoint: PickedPointInfo | null = null;
+    let rulerPoints: PickedPointInfo[] = [];
+    let lastMvp: Float32Array | null = null;
     const camera = { yaw: 0.78, pitch: 0.5, distance: 3.0, panX: 0, panY: 0 };
-    const drag = { active: false, pan: false, lx: 0, ly: 0 };
+    const drag = { active: false, pan: false, startX: 0, startY: 0, lx: 0, ly: 0, moved: false };
 
     let gl: WebGLRenderingContext | null = null;
     let program: WebGLProgram | null = null;
@@ -261,6 +351,8 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
     let axisColBuffer: WebGLBuffer | null = null;
     let bboxPosBuffer: WebGLBuffer | null = null;
     let bboxColBuffer: WebGLBuffer | null = null;
+    let gridPosBuffer: WebGLBuffer | null = null;
+    let gridColBuffer: WebGLBuffer | null = null;
     let locPos = -1;
     let locCol = -1;
     let locMvp: WebGLUniformLocation | null = null;
@@ -319,6 +411,8 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
         axisColBuffer = context.createBuffer();
         bboxPosBuffer = context.createBuffer();
         bboxColBuffer = context.createBuffer();
+        gridPosBuffer = context.createBuffer();
+        gridColBuffer = context.createBuffer();
         context.bindBuffer(context.ARRAY_BUFFER, axisPosBuffer);
         context.bufferData(context.ARRAY_BUFFER, new Float32Array([
             0, 0, 0, 0.45, 0, 0,
@@ -339,6 +433,15 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
         }
         context.bindBuffer(context.ARRAY_BUFFER, bboxColBuffer);
         context.bufferData(context.ARRAY_BUFFER, bboxColors, context.STATIC_DRAW);
+        const gridVerts = 22 * 2;
+        const gridColors = new Float32Array(gridVerts * 3);
+        for (let i = 0; i < gridVerts; i++) {
+            gridColors[i * 3] = 0.26;
+            gridColors[i * 3 + 1] = 0.30;
+            gridColors[i * 3 + 2] = 0.36;
+        }
+        context.bindBuffer(context.ARRAY_BUFFER, gridColBuffer);
+        context.bufferData(context.ARRAY_BUFFER, gridColors, context.STATIC_DRAW);
         return true;
     }
 
@@ -411,11 +514,6 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
         uy = rz * fx - rx * fz;
         uz = rx * fy - ry * fx;
 
-        const f = 1 / Math.tan((45 * Math.PI) / 360);
-        const near = 0.05;
-        const far = 200;
-        const nf = 1 / (near - far);
-
         const view = [
             rx, ux, -fx, 0,
             ry, uy, -fy, 0,
@@ -425,12 +523,32 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
             fx * eyeX + fy * eyeY + fz * eyeZ,
             1
         ];
-        const proj = [
-            f / Math.max(0.1, aspect), 0, 0, 0,
-            0, f, 0, 0,
-            0, 0, (far + near) * nf, -1,
-            0, 0, 2 * far * near * nf, 0
-        ];
+        const safeAspect = Math.max(0.1, aspect);
+        const near = 0.05;
+        const far = 200;
+        let proj: number[];
+        if (ortho) {
+            const halfH = Math.max(0.05, camera.distance * Math.tan((45 * Math.PI) / 360));
+            const halfW = halfH * safeAspect;
+            const oNear = -100;
+            const oFar = 200;
+            const invRange = 1 / (oNear - oFar);
+            proj = [
+                1 / halfW, 0, 0, 0,
+                0, 1 / halfH, 0, 0,
+                0, 0, 2 * invRange, 0,
+                0, 0, (oFar + oNear) * invRange, 1
+            ];
+        } else {
+            const f = 1 / Math.tan((45 * Math.PI) / 360);
+            const nf = 1 / (near - far);
+            proj = [
+                f / safeAspect, 0, 0, 0,
+                0, f, 0, 0,
+                0, 0, (far + near) * nf, -1,
+                0, 0, 2 * far * near * nf, 0
+            ];
+        }
         const mvp = new Float32Array(16);
         for (let c = 0; c < 4; c++) {
             for (let r = 0; r < 4; r++) {
@@ -442,6 +560,19 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
             }
         }
         return mvp;
+    }
+
+    function computeGridSegments(): Float32Array {
+        const z = built && built.pointCount > 0 ? (built.bounds.min[2] - built.center[2]) / built.radius : 0;
+        const half = 1.0;
+        const divisions = 10;
+        const lines: number[] = [];
+        for (let i = 0; i <= divisions; i++) {
+            const t = -half + (i / divisions) * (half * 2);
+            lines.push(-half, t, z, half, t, z);
+            lines.push(t, -half, z, t, half, z);
+        }
+        return new Float32Array(lines);
     }
 
     function computeBboxSegments(): Float32Array {
@@ -480,12 +611,107 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
 
     function updateStatusBar(): void {
         if (!pixelBar || !activeItem || !built) { return; }
+        if (rulerMode && rulerPoints.length === 2) {
+            const a = rulerPoints[0].world;
+            const b = rulerPoints[1].world;
+            const dx = b[0] - a[0];
+            const dy = b[1] - a[1];
+            const dz = b[2] - a[2];
+            const d = Math.hypot(dx, dy, dz);
+            pixelBar.textContent = `3D Ruler: d=${fmt(d)}  (dx=${fmt(dx)}, dy=${fmt(dy)}, dz=${fmt(dz)})  |  A(${fmt(a[0])},${fmt(a[1])},${fmt(a[2])}) -> B(${fmt(b[0])},${fmt(b[1])},${fmt(b[2])})`;
+            return;
+        }
+        if (pickedPoint) {
+            const p = pickedPoint.world;
+            const c = pickedPoint.color;
+            const extra = pickedPoint.intensity !== undefined ? `  I=${fmt(pickedPoint.intensity)}` : `  RGB(${c[0]},${c[1]},${c[2]})`;
+            const hint = rulerMode ? '  |  Click 2nd point to measure distance' : '';
+            pixelBar.textContent = `Point #${pickedPoint.index}: (${fmt(p[0])}, ${fmt(p[1])}, ${fmt(p[2])})${extra}${hint}`;
+            return;
+        }
         const total = activeItem.totalPointCount && activeItem.totalPointCount > activeItem.pointCount
             ? `${activeItem.pointCount.toLocaleString()} / ${activeItem.totalPointCount.toLocaleString()}`
             : activeItem.pointCount.toLocaleString();
         const b = built.bounds;
         const boundsTxt = `X[${fmt(b.min[0])},${fmt(b.max[0])}] Y[${fmt(b.min[1])},${fmt(b.max[1])}] Z[${fmt(b.min[2])},${fmt(b.max[2])}]`;
-        pixelBar.textContent = `${total} pts  |  ${boundsTxt}  |  Color: ${built.effectiveMode.toUpperCase()}  |  Drag: Orbit  Shift/Right-Drag: Pan  Wheel: Zoom`;
+        const projLabel = ortho ? 'ORTHO' : 'PERSP';
+        const modeHint = rulerMode ? '3D Ruler: Click point A' : 'Click: Pick  Drag: Orbit  Wheel: Zoom';
+        pixelBar.textContent = `${total} pts  |  ${boundsTxt}  |  ${built.effectiveMode.toUpperCase()}  |  ${projLabel}  |  ${modeHint}`;
+    }
+
+    function drawHud(ctx: CanvasRenderingContext2D, mvp: Float32Array, w: number, h: number): void {
+        const axes: ReadonlyArray<readonly [number, number, number, string, string]> = [
+            [0.52, 0, 0, '#ff6b6b', 'X'],
+            [0, 0.52, 0, '#4ade80', 'Y'],
+            [0, 0, 0.52, '#60a5fa', 'Z']
+        ];
+        ctx.font = 'bold 11px monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        for (const [ax, ay, az, color, label] of axes) {
+            const pt = projectNormalizedPoint(mvp, ax, ay, az, w, h, ortho);
+            if (!pt) { continue; }
+            ctx.fillStyle = color;
+            ctx.fillText(label, pt[0], pt[1]);
+        }
+
+        if (pickedPoint) {
+            const pt = projectNormalizedPoint(mvp, pickedPoint.normalized[0], pickedPoint.normalized[1], pickedPoint.normalized[2], w, h, ortho);
+            if (pt) {
+                ctx.strokeStyle = '#50dcff';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.arc(pt[0], pt[1], 6, 0, Math.PI * 2);
+                ctx.stroke();
+            }
+        }
+
+        if (rulerPoints.length >= 1) {
+            const pA = projectNormalizedPoint(mvp, rulerPoints[0].normalized[0], rulerPoints[0].normalized[1], rulerPoints[0].normalized[2], w, h, ortho);
+            if (pA) {
+                ctx.fillStyle = '#ffd166';
+                ctx.beginPath();
+                ctx.arc(pA[0], pA[1], 4.5, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            if (rulerPoints.length === 2) {
+                const pB = projectNormalizedPoint(mvp, rulerPoints[1].normalized[0], rulerPoints[1].normalized[1], rulerPoints[1].normalized[2], w, h, ortho);
+                if (pA && pB) {
+                    ctx.strokeStyle = '#ffd166';
+                    ctx.lineWidth = 2;
+                    ctx.beginPath();
+                    ctx.moveTo(pA[0], pA[1]);
+                    ctx.lineTo(pB[0], pB[1]);
+                    ctx.stroke();
+                    ctx.fillStyle = '#ffd166';
+                    ctx.beginPath();
+                    ctx.arc(pB[0], pB[1], 4.5, 0, Math.PI * 2);
+                    ctx.fill();
+
+                    const a = rulerPoints[0].world;
+                    const b = rulerPoints[1].world;
+                    const dist = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+                    const label = `d=${fmt(dist)}`;
+                    const mx = (pA[0] + pB[0]) * 0.5;
+                    const my = (pA[1] + pB[1]) * 0.5;
+                    const padW = label.length * 7 + 10;
+                    ctx.fillStyle = 'rgba(12,16,24,0.86)';
+                    ctx.fillRect(mx - padW * 0.5, my - 9, padW, 18);
+                    ctx.fillStyle = '#ffd166';
+                    ctx.font = 'bold 11px monospace';
+                    ctx.fillText(label, mx, my);
+                }
+            }
+        }
+    }
+
+    function renderOverlay(mvp: Float32Array, w: number, h: number): void {
+        if (!overlayCanvas) { return; }
+        const ctx = overlayCanvas.getContext('2d');
+        if (!ctx) { return; }
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+        drawHud(ctx, mvp, w, h);
     }
 
     function render2DFallback(mvp: Float32Array, w: number, h: number): void {
@@ -495,15 +721,22 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
         ctx.fillStyle = '#14181f';
         ctx.fillRect(0, 0, w, h);
 
-        const project = (x: number, y: number, z: number): [number, number] | null => {
-            const cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15];
-            if (cw <= 0.01) { return null; }
-            const nx = (mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12]) / cw;
-            const ny = (mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13]) / cw;
-            return [(nx * 0.5 + 0.5) * w, (0.5 - ny * 0.5) * h];
-        };
+        if (showGrid) {
+            const grid = computeGridSegments();
+            ctx.strokeStyle = 'rgba(90,105,125,0.45)';
+            ctx.lineWidth = 1;
+            for (let i = 0; i < grid.length; i += 6) {
+                const p0 = projectNormalizedPoint(mvp, grid[i], grid[i + 1], grid[i + 2], w, h, ortho);
+                const p1 = projectNormalizedPoint(mvp, grid[i + 3], grid[i + 4], grid[i + 5], w, h, ortho);
+                if (!p0 || !p1) { continue; }
+                ctx.beginPath();
+                ctx.moveTo(p0[0], p0[1]);
+                ctx.lineTo(p1[0], p1[1]);
+                ctx.stroke();
+            }
+        }
 
-        const origin = project(0, 0, 0);
+        const origin = projectNormalizedPoint(mvp, 0, 0, 0, w, h, ortho);
         if (origin) {
             ctx.lineWidth = 1.5;
             const axes: ReadonlyArray<readonly [number, number, number, string]> = [
@@ -512,7 +745,7 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
                 [0, 0, 0.45, '#60a5fa']
             ];
             for (const [ax, ay, az, stroke] of axes) {
-                const end = project(ax, ay, az);
+                const end = projectNormalizedPoint(mvp, ax, ay, az, w, h, ortho);
                 if (!end) { continue; }
                 ctx.strokeStyle = stroke;
                 ctx.beginPath();
@@ -527,8 +760,8 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
             ctx.strokeStyle = 'rgba(220,220,90,0.75)';
             ctx.lineWidth = 1;
             for (let i = 0; i < segs.length; i += 6) {
-                const p0 = project(segs[i], segs[i + 1], segs[i + 2]);
-                const p1 = project(segs[i + 3], segs[i + 4], segs[i + 5]);
+                const p0 = projectNormalizedPoint(mvp, segs[i], segs[i + 1], segs[i + 2], w, h, ortho);
+                const p1 = projectNormalizedPoint(mvp, segs[i + 3], segs[i + 4], segs[i + 5], w, h, ortho);
                 if (!p0 || !p1) { continue; }
                 ctx.beginPath();
                 ctx.moveTo(p0[0], p0[1]);
@@ -537,20 +770,24 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
             }
         }
 
-        if (!built || built.pointCount === 0) { return; }
-        const step = Math.max(1, Math.ceil(built.pointCount / 60000));
-        const [cx, cy, cz] = built.center;
-        const invR = 1 / built.radius;
-        const ps = Math.max(1, pointSize);
-        for (let i = 0; i < built.pointCount; i += step) {
-            const x = (built.positions[i * 3] - cx) * invR;
-            const y = (built.positions[i * 3 + 1] - cy) * invR;
-            const z = (built.positions[i * 3 + 2] - cz) * invR;
-            if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) { continue; }
-            const pt = project(x, y, z);
-            if (!pt || pt[0] < -ps || pt[0] > w + ps || pt[1] < -ps || pt[1] > h + ps) { continue; }
-            ctx.fillStyle = `rgb(${built.colors[i * 3]},${built.colors[i * 3 + 1]},${built.colors[i * 3 + 2]})`;
-            ctx.fillRect(pt[0] - ps * 0.5, pt[1] - ps * 0.5, ps, ps);
+        if (built && built.pointCount > 0) {
+            const step = Math.max(1, Math.ceil(built.pointCount / 60000));
+            const [cx, cy, cz] = built.center;
+            const invR = 1 / built.radius;
+            const ps = Math.max(1, pointSize);
+            for (let i = 0; i < built.pointCount; i += step) {
+                const x = (built.positions[i * 3] - cx) * invR;
+                const y = (built.positions[i * 3 + 1] - cy) * invR;
+                const z = (built.positions[i * 3 + 2] - cz) * invR;
+                if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) { continue; }
+                const pt = projectNormalizedPoint(mvp, x, y, z, w, h, ortho);
+                if (!pt || pt[0] < -ps || pt[0] > w + ps || pt[1] < -ps || pt[1] > h + ps) { continue; }
+                ctx.fillStyle = `rgb(${built.colors[i * 3]},${built.colors[i * 3 + 1]},${built.colors[i * 3 + 2]})`;
+                ctx.fillRect(pt[0] - ps * 0.5, pt[1] - ps * 0.5, ps, ps);
+            }
+        }
+        if (!overlayCanvas) {
+            drawHud(ctx, mvp, w, h);
         }
     }
 
@@ -560,6 +797,7 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
         const h = Math.max(1, canvas.height);
         const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
         const mvp = computeViewProj(w / h);
+        lastMvp = mvp;
         if (hasWebGL && gl && program) {
             gl.clearColor(0.078, 0.094, 0.122, 1.0);
             gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -567,6 +805,18 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
             gl.useProgram(program);
             gl.uniformMatrix4fv(locMvp, false, mvp);
             gl.uniform1f(locPointSize, Math.max(1, pointSize * dpr));
+
+            if (showGrid) {
+                const gridSegs = computeGridSegments();
+                gl.bindBuffer(gl.ARRAY_BUFFER, gridPosBuffer);
+                gl.bufferData(gl.ARRAY_BUFFER, gridSegs, gl.DYNAMIC_DRAW);
+                gl.enableVertexAttribArray(locPos);
+                gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, 0, 0);
+                gl.bindBuffer(gl.ARRAY_BUFFER, gridColBuffer);
+                gl.enableVertexAttribArray(locCol);
+                gl.vertexAttribPointer(locCol, 3, gl.FLOAT, false, 0, 0);
+                gl.drawArrays(gl.LINES, 0, gridSegs.length / 3);
+            }
 
             gl.bindBuffer(gl.ARRAY_BUFFER, axisPosBuffer);
             gl.enableVertexAttribArray(locPos);
@@ -595,6 +845,7 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
         } else {
             render2DFallback(mvp, w, h);
         }
+        renderOverlay(mvp, w, h);
     }
 
     function resize(): void {
@@ -606,6 +857,12 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
         canvas.height = Math.round(h * dpr);
         canvas.style.width = `${w}px`;
         canvas.style.height = `${h}px`;
+        if (overlayCanvas) {
+            overlayCanvas.width = canvas.width;
+            overlayCanvas.height = canvas.height;
+            overlayCanvas.style.width = `${w}px`;
+            overlayCanvas.style.height = `${h}px`;
+        }
         if (hasWebGL && gl) {
             gl.viewport(0, 0, canvas.width, canvas.height);
         }
@@ -646,11 +903,43 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
         render();
     }
 
+    function setShowGrid(show: boolean): void {
+        showGrid = Boolean(show);
+        render();
+    }
+
+    function setOrtho(enabled: boolean): void {
+        ortho = Boolean(enabled);
+        render();
+        updateStatusBar();
+    }
+
+    function setRulerMode(enabled: boolean): void {
+        rulerMode = Boolean(enabled);
+        if (!rulerMode) {
+            rulerPoints = [];
+        }
+        render();
+        updateStatusBar();
+    }
+
+    function clearMeasurements(): void {
+        pickedPoint = null;
+        rulerPoints = [];
+        render();
+        updateStatusBar();
+    }
+
     function setPointCloud(item: PointCloudVisualization): void {
         const isSameIdentity = activeItem && activeItem.id === item.id;
         activeItem = item;
         built = buildPointCloudBuffers(item, colorMode);
-        if (!isSameIdentity) { resetCamera(); }
+        intensityRaw = decodePointCloudAttribute(item.intensity);
+        if (!isSameIdentity) {
+            pickedPoint = null;
+            rulerPoints = [];
+            resetCamera();
+        }
         if (colorSelect) { colorSelect.value = colorMode; }
         uploadBuffers();
         resize();
@@ -659,18 +948,50 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
             controls.style.display = 'flex';
             controls.hidden = false;
         }
+        if (overlayCanvas) {
+            overlayCanvas.style.display = 'block';
+            overlayCanvas.hidden = false;
+        }
     }
 
     function clear(): void {
         activeItem = null;
         built = null;
+        intensityRaw = null;
+        pickedPoint = null;
+        rulerPoints = [];
+        lastMvp = null;
         if (controls) { controls.style.display = 'none'; }
+        if (overlayCanvas) {
+            overlayCanvas.style.display = 'none';
+            overlayCanvas.hidden = true;
+        }
         if (hasWebGL && gl && posBuffer && colBuffer) {
             gl.bindBuffer(gl.ARRAY_BUFFER, posBuffer);
             gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(0), gl.STATIC_DRAW);
             gl.bindBuffer(gl.ARRAY_BUFFER, colBuffer);
             gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(0), gl.STATIC_DRAW);
         }
+    }
+
+    function handlePickAtClient(clientX: number, clientY: number): void {
+        if (!activeItem || !built || !lastMvp) { return; }
+        const rect = canvas.getBoundingClientRect();
+        const scaleX = canvas.width / Math.max(1, rect.width);
+        const scaleY = canvas.height / Math.max(1, rect.height);
+        const sx = (clientX - rect.left) * scaleX;
+        const sy = (clientY - rect.top) * scaleY;
+        const hit = pickClosestPoint(built, lastMvp, canvas.width, canvas.height, sx, sy, 18 * Math.max(1, scaleX), ortho, intensityRaw);
+        pickedPoint = hit;
+        if (rulerMode && hit) {
+            if (rulerPoints.length >= 2) {
+                rulerPoints = [hit];
+            } else {
+                rulerPoints.push(hit);
+            }
+        }
+        render();
+        updateStatusBar();
     }
 
     canvas.addEventListener('contextmenu', e => {
@@ -683,13 +1004,19 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
         e.stopPropagation();
         drag.active = true;
         drag.pan = e.button === 2 || e.shiftKey;
+        drag.startX = e.clientX;
+        drag.startY = e.clientY;
         drag.lx = e.clientX;
         drag.ly = e.clientY;
+        drag.moved = false;
     });
     window.addEventListener('mousemove', e => {
         if (!drag.active || !activeItem) { return; }
         const dx = e.clientX - drag.lx;
         const dy = e.clientY - drag.ly;
+        if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) >= 4) {
+            drag.moved = true;
+        }
         drag.lx = e.clientX;
         drag.ly = e.clientY;
         if (drag.pan) {
@@ -704,7 +1031,12 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
         }
         render();
     });
-    window.addEventListener('mouseup', () => { drag.active = false; });
+    window.addEventListener('mouseup', e => {
+        if (drag.active && !drag.moved && e.button === 0 && activeItem) {
+            handlePickAtClient(e.clientX, e.clientY);
+        }
+        drag.active = false;
+    });
     canvas.addEventListener('wheel', e => {
         if (!activeItem) { return; }
         e.preventDefault();
@@ -742,6 +1074,15 @@ export function createPointCloudRenderer(options: PointCloudRendererOptions) {
         setViewPreset,
         setShowBounds,
         getShowBounds: () => showBounds,
+        setShowGrid,
+        getShowGrid: () => showGrid,
+        setOrtho,
+        getOrtho: () => ortho,
+        setRulerMode,
+        getRulerMode: () => rulerMode,
+        getPickedPoint: () => pickedPoint,
+        getRulerPoints: () => [...rulerPoints],
+        clearMeasurements,
         isActive: () => Boolean(activeItem),
         getCameraState: () => ({ ...camera })
     };

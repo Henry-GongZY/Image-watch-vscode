@@ -880,6 +880,140 @@ test('supports @overlay, @slice, @grid parsing and float/overlay/stitch executio
     assertEqual(Array.from(new Float32Array(fDiff.pixelData)).join(','), '1,3');
 });
 
+test('loads scientific .npy, .pfm, .pgm/.ppm, and uncompressed/compressed .tiff files', async () => {
+    const registry = new FileLoaderRegistry();
+    const { encodeNpy } = require('../out/core/exportEncoder');
+
+    // Helper to build a custom NPY v1.0 buffer.
+    const makeNpy = (descr, fortranOrder, shape, payload) => {
+        const shapeStr = shape.length === 1 ? `(${shape[0]},)` : `(${shape.join(', ')})`;
+        let header = `{'descr': '${descr}', 'fortran_order': ${fortranOrder ? 'True' : 'False'}, 'shape': ${shapeStr}, }`;
+        const pad = (16 - ((10 + header.length + 1) % 16)) % 16;
+        header += ' '.repeat(pad) + '\n';
+        const headerBytes = Buffer.from(header, 'latin1');
+        const out = Buffer.alloc(10 + headerBytes.length + payload.byteLength);
+        out[0] = 0x93;
+        out.write('NUMPY', 1, 'ascii');
+        out[6] = 1;
+        out[7] = 0;
+        out.writeUInt16LE(headerBytes.length, 8);
+        headerBytes.copy(out, 10);
+        Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).copy(out, 10 + headerBytes.length);
+        return new Uint8Array(out);
+    };
+
+    // 1. .npy float32 image (via encodeNpy)
+    const f32 = new Float32Array([-1.5, 0, 2.5, 4.0]);
+    const npyF32Res = await registry.load({ id: 'n1', name: 'f.npy', extension: 'npy', bytes: encodeNpy([2, 2], 'float32', new Uint8Array(f32.buffer)) });
+    assertEqual(npyF32Res.item.dtype, 'float32');
+    assertEqual(npyF32Res.item.width, 2);
+    assertEqual(npyF32Res.item.height, 2);
+    assertEqual(Array.from(new Float32Array(npyF32Res.item.pixelData)).join(','), '-1.5,0,2.5,4');
+
+    // 2. .npy int16 Fortran-order 2x3 -> row-major [1,2,3,4,5,6]
+    const i16ColMajor = new Int16Array([1, 4, 2, 5, 3, 6]);
+    const npyFRes = await registry.load({ id: 'n2', name: 'col.npy', extension: 'npy', bytes: makeNpy('<i2', true, [2, 3], new Uint8Array(i16ColMajor.buffer)) });
+    assertEqual(npyFRes.item.dtype, 'int16');
+    assertEqual(npyFRes.item.width, 3);
+    assertEqual(npyFRes.item.height, 2);
+    assertEqual(Array.from(new Int16Array(npyFRes.item.pixelData)).join(','), '1,2,3,4,5,6');
+
+    // 3. .npy 4D NCHW -> slice 0 interleaved RGB
+    const nchw = new Uint8Array([1, 2, 10, 20, 100, 200]);
+    const npy4d = await registry.load({ id: 'n3', name: 'blob.npy', extension: 'npy', bytes: makeNpy('|u1', false, [1, 3, 1, 2], nchw) });
+    assertEqual(npy4d.item.channels, 3);
+    assertEqual(Array.from(new Uint8Array(npy4d.item.pixelData)).join(','), '1,10,100,2,20,200');
+
+    // 4. .npy [32, 3] float32 -> pointCloud
+    const pcVals = new Float32Array(32 * 3);
+    pcVals[0] = 1; pcVals[1] = 2; pcVals[2] = 3;
+    const npyPc = await registry.load({ id: 'n4', name: 'pts.npy', extension: 'npy', bytes: makeNpy('<f4', false, [32, 3], new Uint8Array(pcVals.buffer)) });
+    assertEqual(npyPc.item.kind, 'pointCloud');
+    assertEqual(npyPc.item.pointCount, 32);
+
+    // 5. .pfm Pf BE with bottom-up row flip
+    const pfmHeader = Buffer.from('Pf\n2 2\n1.0\n', 'ascii');
+    const pfmData = Buffer.alloc(16);
+    // bottom row (row 1): [10, 20], top row (row 0): [30, 40]
+    pfmData.writeFloatBE(10, 0); pfmData.writeFloatBE(20, 4);
+    pfmData.writeFloatBE(30, 8); pfmData.writeFloatBE(40, 12);
+    const pfmRes = await registry.load({ id: 'p1', name: 'd.pfm', extension: 'pfm', bytes: new Uint8Array(Buffer.concat([pfmHeader, pfmData])) });
+    assertEqual(pfmRes.item.dtype, 'float32');
+    assertEqual(Array.from(new Float32Array(pfmRes.item.pixelData)).join(','), '30,40,10,20');
+
+    // 6. .pfm PF LE
+    const pfLeHeader = Buffer.from('PF\n1 1\n-1.0\n', 'ascii');
+    const pfLeData = Buffer.from(new Float32Array([0.1, 0.2, 0.3]).buffer);
+    const pfLeRes = await registry.load({ id: 'p2', name: 'c.pfm', extension: 'pfm', bytes: new Uint8Array(Buffer.concat([pfLeHeader, pfLeData])) });
+    assertEqual(pfLeRes.item.channels, 3);
+    assert(Math.abs(new Float32Array(pfLeRes.item.pixelData)[2] - 0.3) < 1e-6);
+
+    // 7. .pgm P2 ASCII 8-bit & P5 16-bit BE->LE & .ppm P6
+    const p2Bytes = Buffer.from('P2\n# comment\n2 1\n255\n12 240\n', 'ascii');
+    const p2Res = await registry.load({ id: 'g1', name: 'a.pgm', extension: 'pgm', bytes: new Uint8Array(p2Bytes) });
+    assertEqual(p2Res.item.dtype, 'uint8');
+    assertEqual(Array.from(new Uint8Array(p2Res.item.pixelData)).join(','), '12,240');
+
+    const p5Hdr = Buffer.from('P5\n2 1\n65535\n', 'ascii');
+    const p5Data = Buffer.alloc(4);
+    p5Data.writeUInt16BE(1000, 0);
+    p5Data.writeUInt16BE(50000, 2);
+    const p5Res = await registry.load({ id: 'g2', name: 'b.pgm', extension: 'pgm', bytes: new Uint8Array(Buffer.concat([p5Hdr, p5Data])) });
+    assertEqual(p5Res.item.dtype, 'uint16');
+    assertEqual(Array.from(new Uint16Array(p5Res.item.pixelData)).join(','), '1000,50000');
+
+    const p6Res = await registry.load({
+        id: 'g3', name: 'c.ppm', extension: 'ppm',
+        bytes: new Uint8Array(Buffer.concat([Buffer.from('P6\n1 1\n255\n', 'ascii'), Buffer.from([1, 2, 3])]))
+    });
+    assertEqual(p6Res.item.channels, 3);
+    assertEqual(Array.from(new Uint8Array(p6Res.item.pixelData)).join(','), '1,2,3');
+
+    // 8. Classic baseline uncompressed TIFF (16-bit uint, 32-bit float) and compressed fallback
+    const makeTiff = (bits, sampleFormat, compression, payload) => {
+        const entryCount = 8;
+        const ifdOffset = 8;
+        const dataOffset = ifdOffset + 2 + entryCount * 12 + 4;
+        const buf = Buffer.alloc(dataOffset + payload.byteLength);
+        buf.write('II', 0, 'ascii');
+        buf.writeUInt16LE(42, 2);
+        buf.writeUInt32LE(ifdOffset, 4);
+        buf.writeUInt16LE(entryCount, ifdOffset);
+        const writeEntry = (idx, tag, type, count, val) => {
+            const off = ifdOffset + 2 + idx * 12;
+            buf.writeUInt16LE(tag, off);
+            buf.writeUInt16LE(type, off + 2);
+            buf.writeUInt32LE(count, off + 4);
+            if (type === 3 && count === 1) { buf.writeUInt16LE(val, off + 8); }
+            else { buf.writeUInt32LE(val, off + 8); }
+        };
+        writeEntry(0, 256, 4, 1, 2); // width
+        writeEntry(1, 257, 4, 1, 1); // height
+        writeEntry(2, 258, 3, 1, bits); // bitsPerSample
+        writeEntry(3, 259, 3, 1, compression); // compression
+        writeEntry(4, 273, 4, 1, dataOffset); // stripOffsets
+        writeEntry(5, 277, 3, 1, 1); // samplesPerPixel
+        writeEntry(6, 279, 4, 1, payload.byteLength); // stripByteCounts
+        writeEntry(7, 339, 3, 1, sampleFormat); // sampleFormat
+        buf.writeUInt32LE(0, ifdOffset + 2 + entryCount * 12);
+        Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).copy(buf, dataOffset);
+        return new Uint8Array(buf);
+    };
+
+    const tiff16 = await registry.load({ id: 't1', name: 'u16.tif', extension: 'tif', bytes: makeTiff(16, 1, 1, new Uint8Array(new Uint16Array([300, 60000]).buffer)) });
+    assertEqual(tiff16.item.dtype, 'uint16');
+    assertEqual(tiff16.item.encoding, 'raw');
+    assertEqual(Array.from(new Uint16Array(tiff16.item.pixelData)).join(','), '300,60000');
+
+    const tiffF32 = await registry.load({ id: 't2', name: 'f32.tiff', extension: 'tiff', bytes: makeTiff(32, 3, 1, new Uint8Array(new Float32Array([-2.5, 9.25]).buffer)) });
+    assertEqual(tiffF32.item.dtype, 'float32');
+    assertEqual(Array.from(new Float32Array(tiffF32.item.pixelData)).join(','), '-2.5,9.25');
+
+    const tiffCompressed = await registry.load({ id: 't3', name: 'lzw.tiff', extension: 'tiff', bytes: makeTiff(8, 1, 5, new Uint8Array([1, 2])) });
+    assertEqual(tiffCompressed.item.encoding, 'base64');
+    assertEqual(tiffCompressed.item.isFile, true);
+});
+
 Promise.all(pendingTests).then(() => {
     console.log(`\nArchitecture tests: ${passed} passed, ${failed} failed`);
     if (failed > 0) { process.exit(1); }

@@ -142,7 +142,7 @@ function bootWebviewHarness() {
         'btnActualSize', 'btnFit', 'btnPin', 'btnExport',
         'measureOverlayCv', 'roiStatsBox', 'roiStatsTitle', 'roiStatsBody', 'roiCopyBtn', 'profileCv',
         'canvasWrap', 'previewCv', 'viewportCv',
-        'pcCv', 'pcControls', 'pcColorMode', 'pcPointSize', 'pcViewXY', 'pcViewXZ', 'pcViewYZ', 'pcBboxBtn', 'pcResetBtn', 'pcPinBtn', 'pcExportBtn',
+        'pcCv', 'pcOverlayCv', 'pcControls', 'pcColorMode', 'pcPointSize', 'pcViewXY', 'pcViewXZ', 'pcViewYZ', 'pcGridBtn', 'pcOrthoBtn', 'pcBboxBtn', 'pcRulerBtn', 'pcResetBtn', 'pcPinBtn', 'pcExportBtn',
         'pixelOverlayCv', 'zoomLbl', 'pixelBar',
         'statusTxt', 'tooltip', 'contextMenu', 'ctxLinkView', 'ctxHistogram',
         'ctxHeatmap', 'ctxPin', 'ctxExport',
@@ -152,7 +152,7 @@ function bootWebviewHarness() {
         'btnClear', 'tabLocals', 'tabWatch', 'watchInputArea'
     ];
     for (const id of ids) { elements.set(id, createMockElement('div', id)); }
-    for (const hiddenId of ['imgRangeMin', 'imgRangeMax', 'imgGamma', 'histPanel', 'rawModeSwitch', 'pcControls', 'imgToolsBar', 'measureOverlayCv', 'roiStatsBox', 'profileCv', 'watchInputArea', 'ctxHistogram', 'ctxHeatmap']) {
+    for (const hiddenId of ['imgRangeMin', 'imgRangeMax', 'imgGamma', 'histPanel', 'rawModeSwitch', 'pcOverlayCv', 'pcControls', 'imgToolsBar', 'measureOverlayCv', 'roiStatsBox', 'profileCv', 'watchInputArea', 'ctxHistogram', 'ctxHeatmap']) {
         elements.get(hiddenId).style.display = 'none';
         elements.get(hiddenId).hidden = true;
     }
@@ -496,6 +496,13 @@ try {
         harness.elements.get('pcViewYZ').dispatch('click');
         harness.elements.get('pcBboxBtn').dispatch('click');
         assert.equal(harness.elements.get('pcBboxBtn').classList.contains('active'), true, 'pcBboxBtn should toggle active');
+        assert.equal(harness.elements.get('pcOverlayCv').style.display, 'block', 'pcOverlayCv should show for pointCloud');
+        harness.elements.get('pcGridBtn').dispatch('click');
+        assert.equal(harness.elements.get('pcGridBtn').classList.contains('active'), false, 'pcGridBtn should toggle off');
+        harness.elements.get('pcOrthoBtn').dispatch('click');
+        assert.equal(harness.elements.get('pcOrthoBtn').classList.contains('active'), true, 'pcOrthoBtn should toggle on');
+        harness.elements.get('pcRulerBtn').dispatch('click');
+        assert.equal(harness.elements.get('pcRulerBtn').classList.contains('active'), true, 'pcRulerBtn should toggle on');
         harness.elements.get('pcExportBtn').dispatch('click');
         assert(harness.posted.some(m => m.type === 'exportItem' && m.id === 'pc_sample_1'), 'pcExportBtn must post exportItem');
         console.log('  PASS: RGB histogram, clip highlight, Ruler profile, Watch history/rename, drag-drop, filter, colormap sync, pin/export, and point-cloud presets all pass');

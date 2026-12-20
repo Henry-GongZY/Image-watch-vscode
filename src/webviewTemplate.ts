@@ -17,7 +17,7 @@ function getBody(): string {
     return /* html */`
 <!-- Toolbar -->
 <div class="topbar">
-  <button class="btn" id="btnLoad" type="button" title="Load an image, camera RAW, or point cloud file (.ply/.pcd)">Load</button>
+  <button class="btn" id="btnLoad" type="button" title="Load an image, scientific file (.npy/.pfm/.pgm/.ppm/.tiff), camera RAW, or point cloud (.ply/.pcd)">Load</button>
   <button class="btn" id="btnScan" type="button" title="Scan current debug frame for image or point cloud variables">Scan</button>
   <button class="btn sec" id="btnRefresh" type="button" title="Refresh all watch expressions">Refresh</button>
   <button class="btn sec" id="btnClear" type="button" title="Clear all items">Clear</button>
@@ -126,6 +126,7 @@ function getBody(): string {
     <canvas class="viewport-cv" id="viewportCv" hidden></canvas>
     <canvas class="measure-overlay-cv" id="measureOverlayCv" hidden></canvas>
     <canvas class="pc-cv" id="pcCv" hidden></canvas>
+    <canvas class="pc-overlay-cv" id="pcOverlayCv" hidden></canvas>
     <div class="pc-controls" id="pcControls" hidden aria-label="Point cloud controls">
       <select id="pcColorMode" title="Color mode">
         <option value="auto">Auto</option>
@@ -138,7 +139,10 @@ function getBody(): string {
       <button id="pcViewXY" type="button" title="Top view (XY)">XY</button>
       <button id="pcViewXZ" type="button" title="Front view (XZ)">XZ</button>
       <button id="pcViewYZ" type="button" title="Side view (YZ)">YZ</button>
+      <button id="pcGridBtn" type="button" class="active" title="Toggle XY ground grid">Grid</button>
+      <button id="pcOrthoBtn" type="button" title="Toggle orthographic projection">Ortho</button>
       <button id="pcBboxBtn" type="button" title="Toggle bounding box">Box</button>
+      <button id="pcRulerBtn" type="button" title="2-point 3D distance ruler">3D Ruler</button>
       <button id="pcResetBtn" type="button" title="Reset camera">Reset</button>
       <button id="pcPinBtn" type="button" title="Pin point cloud snapshot">Pin</button>
       <button id="pcExportBtn" type="button" title="Export PLY">Export</button>
