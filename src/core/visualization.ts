@@ -63,6 +63,7 @@ export interface DapImageDataSource {
     byteOffset?: number;
     rowStride?: number;
     planeStride?: number;
+    columnMajor?: boolean;
     elementBytes?: number;
     nativeFormat?: NativeScalarFormat;
     /** Optional debugger-side native buffer that is refreshed per region. */
@@ -95,17 +96,27 @@ export interface ImageVisualization extends VisualizationBase {
     mimeType?: string;
 }
 
+export interface PointCloudBounds {
+    min: [number, number, number];
+    max: [number, number, number];
+}
+
 export interface PointCloudAttribute {
     name: string;
     components: number;
     dtype: ScalarType;
-    encoding: 'base64';
-    base64Data: string;
+    encoding: 'base64' | 'raw';
+    base64Data?: string;
+    rawData?: ArrayBuffer;
 }
 
 export interface PointCloudVisualization extends VisualizationBase {
     kind: 'pointCloud';
     pointCount: number;
+    totalPointCount?: number;
+    bounds?: PointCloudBounds;
+    contentFingerprint?: string;
+    isFile?: boolean;
     positions: PointCloudAttribute;
     colors?: PointCloudAttribute;
     intensity?: PointCloudAttribute;
@@ -122,4 +133,8 @@ export type VisualizationItem = ImageVisualization | PointCloudVisualization | W
 
 export function isImageVisualization(item: VisualizationItem): item is ImageVisualization {
     return item.kind === 'image';
+}
+
+export function isPointCloudVisualization(item: VisualizationItem): item is PointCloudVisualization {
+    return item.kind === 'pointCloud';
 }

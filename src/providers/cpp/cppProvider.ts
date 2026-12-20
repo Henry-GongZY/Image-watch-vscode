@@ -1,10 +1,13 @@
 import * as vscode from 'vscode';
+import { parsePointCloudWatchExpression } from '../../core/pointCloud';
 import { ImageVisualization, VisualizationItem } from '../../core/visualization';
 import type { ImageRegion } from '../../debug/imageRegion';
 import { DapVariable } from '../../debug/types';
 import { imageWatchWarn } from '../../debug/logger';
 import { ContainerExtractor, DebugVisualizationProvider, ExtractionContext, ExtractionTarget } from '../types';
 import { isCppDebugSession } from './cppDialect';
+import { EigenMatrixExtractor, isExplicitEigenType } from './eigenMatrixExtractor';
+import { isExplicitLibTorchTensorType, LibTorchTensorExtractor } from './libTorchTensorExtractor';
 import {
     isExcludedOpenCvHelperType,
     isExplicitOpenCvMatType,
@@ -12,6 +15,7 @@ import {
     isStlContainerType
 } from './openCvFormat';
 import { OpenCvMatExtractor } from './openCvMatExtractor';
+import { CppPointCloudExtractor, isExplicitCppPointCloudType } from './pointCloudExtractor';
 
 const DEBUGGER_RETURN_VALUE_NAME = /(?:\s+returned$|^<?\s*return(?:[_ ]value| value)?\s*>?\s*$)/i;
 const CPP_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -19,7 +23,12 @@ const CPP_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export class CppVisualizationProvider implements DebugVisualizationProvider {
     public readonly id = 'cpp';
 
-    private readonly extractors: readonly ContainerExtractor[] = [new OpenCvMatExtractor()];
+    private readonly extractors: readonly ContainerExtractor[] = [
+        new CppPointCloudExtractor(),
+        new OpenCvMatExtractor(),
+        new EigenMatrixExtractor(),
+        new LibTorchTensorExtractor()
+    ];
 
     public supports(session: vscode.DebugSession): boolean {
         return isCppDebugSession(session);
@@ -66,8 +75,10 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
         context: ExtractionContext,
         typeHint?: string
     ): Promise<VisualizationItem | null> {
+        const parsed = parsePointCloudWatchExpression(expression);
+        const evalExpression = parsed.explicit ? parsed.innerExpression : expression;
         try {
-            const evaluated = await context.dap.evaluate(expression, context.frameId, 'watch');
+            const evaluated = await context.dap.evaluate(evalExpression, context.frameId, 'watch');
             return await this.extractTarget({
                 expression,
                 // cppvsdbg can omit `type` for an object evaluation. Preserve
@@ -120,6 +131,11 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
         if (!this.isSourceLevelVariableName(variable.name)) { return false; }
         const name = variable.name.toLowerCase();
         const type = (variable.type ?? '').toLowerCase();
+        if (isExplicitEigenType(variable.type) ||
+            isExplicitLibTorchTensorType(variable.type) ||
+            isExplicitCppPointCloudType(variable.type)) {
+            return true;
+        }
         if (isExcludedOpenCvHelperType(variable.type) ||
             isPrimitiveCppType(variable.type) ||
             isStlContainerType(variable.type)) {

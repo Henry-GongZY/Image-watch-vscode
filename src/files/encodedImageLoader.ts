@@ -18,21 +18,22 @@ export class EncodedImageLoader implements VisualizationFileLoader {
         const mimeType = MIME_TYPES[input.extension];
         if (!mimeType) { throw new Error(`Unsupported encoded image format: .${input.extension}`); }
 
-        return { image: {
+        const image = {
             id: input.id,
-            kind: 'image',
+            kind: 'image' as const,
             name: input.name,
             width: 0,
             height: 0,
             channels: 0,
-            dtype: 'uint8',
-            channelOrder: 'unknown',
-            encoding: 'base64',
+            dtype: 'uint8' as const,
+            channelOrder: 'unknown' as const,
+            encoding: 'base64' as const,
             base64Data: Buffer.from(input.bytes).toString('base64'),
             isFile: true,
             mimeType,
-            source: 'file',
+            source: 'file' as const,
             origin: { providerId: 'file', extractorId: 'encoded-image' }
-        } };
+        };
+        return { item: image, image };
     }
 }

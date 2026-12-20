@@ -1,5 +1,6 @@
 import { EncodedImageLoader } from './encodedImageLoader';
 import { LibRawLoader } from './libRawLoader';
+import { PointCloudLoader } from './pointCloudLoader';
 import { FileLoadInput, FileLoadResult, VisualizationFileLoader } from './types';
 
 export class FileLoaderRegistry {
@@ -7,6 +8,7 @@ export class FileLoaderRegistry {
 
     public constructor(loaders: readonly VisualizationFileLoader[] = [
         new LibRawLoader(),
+        new PointCloudLoader(),
         new EncodedImageLoader()
     ]) {
         this.loaders = loaders;
@@ -19,7 +21,7 @@ export class FileLoaderRegistry {
     public async load(input: FileLoadInput): Promise<FileLoadResult> {
         const extension = normalizeExtension(input.extension);
         const loader = this.loaders.find(candidate => candidate.extensions.includes(extension));
-        if (!loader) { throw new Error(`Unsupported image format: .${extension}`); }
+        if (!loader) { throw new Error(`Unsupported visualization format: .${extension}`); }
         return loader.load({ ...input, extension });
     }
 }

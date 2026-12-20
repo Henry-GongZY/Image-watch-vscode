@@ -144,6 +144,65 @@ export async function readRawNativeMemoryRegion(
     }
 
     const pixelBytes = channels * sampleBytes;
+    if (source.columnMajor === true) {
+        const colBytes = region.height * pixelBytes;
+        const colStride = source.rowStride ?? colBytes;
+        if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 ||
+            !Number.isSafeInteger(colStride) || colStride < colBytes) {
+            return null;
+        }
+        const packed = new Uint8Array(region.width * region.height * pixelBytes);
+        const dstRowBytes = region.width * pixelBytes;
+        if (stepX === 1 && stepY === 1) {
+            const colSpan = (region.width - 1) * colStride + colBytes;
+            const packedBytes = dstRowBytes * region.height;
+            if (region.width === 1 || (colSpan <= 256 * 1024 && colSpan <= packedBytes * 4)) {
+                const raw = await readMemoryBytes(
+                    dap,
+                    memoryReference,
+                    colSpan,
+                    undefined,
+                    byteOffset + region.x * colStride + region.y * pixelBytes
+                );
+                if (!raw) { return null; }
+                for (let col = 0; col < region.width; col++) {
+                    const colStart = col * colStride;
+                    for (let row = 0; row < region.height; row++) {
+                        const srcStart = colStart + row * pixelBytes;
+                        const dstStart = row * dstRowBytes + col * pixelBytes;
+                        packed.set(raw.subarray(srcStart, srcStart + pixelBytes), dstStart);
+                    }
+                }
+                return packed;
+            }
+            for (let col = 0; col < region.width; col++) {
+                const offset = byteOffset + (region.x + col) * colStride + region.y * pixelBytes;
+                const rawCol = await readMemoryBytes(dap, memoryReference, colBytes, undefined, offset);
+                if (!rawCol) { return null; }
+                for (let row = 0; row < region.height; row++) {
+                    const srcStart = row * pixelBytes;
+                    const dstStart = row * dstRowBytes + col * pixelBytes;
+                    packed.set(rawCol.subarray(srcStart, srcStart + pixelBytes), dstStart);
+                }
+            }
+            return packed;
+        }
+
+        const sampledColBytes = (region.height - 1) * stepY * pixelBytes + pixelBytes;
+        for (let col = 0; col < region.width; col++) {
+            const sourceCol = region.x + col * stepX;
+            const offset = byteOffset + sourceCol * colStride + region.y * pixelBytes;
+            const rawCol = await readMemoryBytes(dap, memoryReference, sampledColBytes, undefined, offset);
+            if (!rawCol) { return null; }
+            for (let row = 0; row < region.height; row++) {
+                const srcStart = row * stepY * pixelBytes;
+                const dstStart = row * dstRowBytes + col * pixelBytes;
+                packed.set(rawCol.subarray(srcStart, srcStart + pixelBytes), dstStart);
+            }
+        }
+        return packed;
+    }
+
     const rowBytes = region.width * pixelBytes;
     const rowStride = source.rowStride ?? rowBytes;
     if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 ||

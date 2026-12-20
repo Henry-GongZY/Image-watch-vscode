@@ -2,9 +2,15 @@ import * as vscode from 'vscode';
 import { DapClient } from './dapClient';
 import { isDebugSessionStopped } from './sessionState';
 import { DapScope, DapVariable } from './types';
+import { isExplicitEigenType } from '../providers/cpp/eigenMatrixExtractor';
+import { isExplicitLibTorchTensorType } from '../providers/cpp/libTorchTensorExtractor';
 import { isExplicitOpenCvMatType } from '../providers/cpp/openCvFormat';
+import { isExplicitCppPointCloudType } from '../providers/cpp/pointCloudExtractor';
+import { isRustImageType } from '../providers/rust/rustImageExtractor';
+import { isRustNdarrayType } from '../providers/rust/rustNdarrayExtractor';
+import { isRustPointCloudType } from '../providers/rust/rustPointCloudExtractor';
 
-const SUPPORTED_PYTHON_IMAGE_TYPE = /ndarray|numpy|tensor|torch|PIL|Image\.Image/i;
+const SUPPORTED_PYTHON_IMAGE_TYPE = /ndarray|numpy|tensor|torch|PIL|Image\.Image|open3d\..*PointCloud|trimesh\..*(?:PointCloud|Trimesh)/i;
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_CHILDREN = 256;
 
@@ -150,7 +156,14 @@ export class DebugVariablesView implements vscode.TreeDataProvider<DebugVariable
 
     private isSupportedImage(variable: DapVariable): boolean {
         const type = variable.type ?? '';
-        return isExplicitOpenCvMatType(type) || SUPPORTED_PYTHON_IMAGE_TYPE.test(type);
+        return isExplicitOpenCvMatType(type) ||
+            isExplicitEigenType(type) ||
+            isExplicitLibTorchTensorType(type) ||
+            isExplicitCppPointCloudType(type) ||
+            isRustImageType(type) ||
+            isRustNdarrayType(type) ||
+            isRustPointCloudType(type) ||
+            SUPPORTED_PYTHON_IMAGE_TYPE.test(type);
     }
 
     private expressionFor(variable: DapVariable): string {

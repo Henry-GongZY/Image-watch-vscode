@@ -1,16 +1,19 @@
 import * as vscode from 'vscode';
+import { parsePointCloudWatchExpression } from '../../core/pointCloud';
 import { VisualizationItem } from '../../core/visualization';
 import { DapVariable } from '../../debug/types';
 import { DebugVisualizationProvider, ExtractionContext, ExtractionTarget, ContainerExtractor } from '../types';
 import { ArrayLikeExtractor } from './arrayLikeExtractor';
 import { NumpyExtractor } from './numpyExtractor';
 import { PillowExtractor } from './pillowExtractor';
+import { PythonPointCloudExtractor } from './pointCloudExtractor';
 import { TorchTensorExtractor } from './torchTensorExtractor';
 
 export class PythonVisualizationProvider implements DebugVisualizationProvider {
     public readonly id = 'python';
 
     private readonly extractors: readonly ContainerExtractor[] = [
+        new PythonPointCloudExtractor(),
         new TorchTensorExtractor(),
         new NumpyExtractor(),
         new PillowExtractor(),
@@ -45,8 +48,10 @@ export class PythonVisualizationProvider implements DebugVisualizationProvider {
     }
 
     public async extractExpression(expression: string, context: ExtractionContext): Promise<VisualizationItem | null> {
+        const parsed = parsePointCloudWatchExpression(expression);
+        const evalExpression = parsed.explicit ? parsed.innerExpression : expression;
         try {
-            const evaluated = await context.dap.evaluate(expression, context.frameId, 'watch');
+            const evaluated = await context.dap.evaluate(evalExpression, context.frameId, 'watch');
             return await this.extractTarget({
                 expression,
                 type: evaluated.type,
@@ -59,7 +64,7 @@ export class PythonVisualizationProvider implements DebugVisualizationProvider {
 
     private async extractTarget(target: ExtractionTarget, context: ExtractionContext): Promise<VisualizationItem | null> {
         for (const extractor of this.extractors) {
-            if (!extractor.canExtract(target)) { continue; }
+            if (!extractor.canExtract(target, context)) { continue; }
             const item = await extractor.extract(target, context);
             if (item) { return item; }
         }
@@ -72,7 +77,8 @@ export class PythonVisualizationProvider implements DebugVisualizationProvider {
         return type.includes('ndarray') || type.includes('numpy') ||
             type.includes('tensor') || type.includes('torch') ||
             type.includes('pil.') || type.includes('image.image') ||
-            /^(img|image|frame|mask|gray|rgb|bgr|depth)$/.test(name) ||
-            /_(img|image|frame|tensor)$/.test(name);
+            type.includes('open3d') || type.includes('trimesh') || type.includes('pointcloud') ||
+            /^(img|image|frame|mask|gray|rgb|bgr|depth|pc|pcd|cloud|points|point_cloud)$/.test(name) ||
+            /_(img|image|frame|tensor|pc|pcd|cloud|points)$/.test(name);
     }
 }

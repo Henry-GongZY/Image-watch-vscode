@@ -118,7 +118,8 @@ function bootWebviewHarness() {
     const elements = new Map();
     const ids = [
         'sidebar', 'imgList', 'previewPane', 'previewEmpty', 'canvasWrap',
-        'previewCv', 'viewportCv', 'pixelOverlayCv', 'zoomLbl', 'pixelBar',
+        'previewCv', 'viewportCv', 'pcCv', 'pcControls', 'pcColorMode', 'pcPointSize', 'pcResetBtn',
+        'pixelOverlayCv', 'zoomLbl', 'pixelBar',
         'statusTxt', 'tooltip', 'contextMenu', 'ctxLinkView', 'ctxHistogram',
         'ctxHeatmap', 'rawModeSwitch', 'modeSrgb', 'modeRaw', 'histPanel',
         'histCv', 'histTotal', 'histReadout', 'histLinear', 'histLog',
@@ -128,6 +129,7 @@ function bootWebviewHarness() {
     for (const id of ids) { elements.set(id, createMockElement('div', id)); }
     elements.get('histPanel').style.display = 'none';
     elements.get('rawModeSwitch').style.display = 'none';
+    elements.get('pcControls').style.display = 'none';
 
     const mockWindow = {
         devicePixelRatio: 1,
@@ -341,6 +343,42 @@ try {
         assert(pixelText.includes('R:') && pixelText.indexOf('R:') < pixelText.indexOf('B:'),
             `encoded file hover must display RGB order, got: ${pixelText}`);
         console.log('  PASS: encoded file images preserve decoded dimensions and RGB hover order across updates');
+
+        // Point cloud selection shows pcCv & pcControls and hides 2D image overlays.
+        const cloudItem = {
+            id: 'pc_sample_1',
+            kind: 'pointCloud',
+            name: 'lidar_scan',
+            source: 'scan',
+            pointCount: 3,
+            isFile: false,
+            positions: {
+                name: 'positions',
+                components: 3,
+                dtype: 'float32',
+                encoding: 'raw',
+                rawData: new Float32Array([0, 0, 0, 1, 2, 3, -1, 0, 2]).buffer
+            },
+            typeInfo: 'pcl::PointCloud<PointXYZ>'
+        };
+        harness.sendMessage({ type: 'updateImages', images: [cloudItem, pngA] });
+        const pcListItem = harness.elements.get('imgList').children.find(el => el.dataset.id === 'pc_sample_1');
+        assert(pcListItem, 'point cloud list item should exist');
+        pcListItem.dispatch('click');
+        assert.equal(harness.elements.get('pcCv').style.display, 'block', 'pcCv must be visible for pointCloud');
+        assert.equal(harness.elements.get('pcControls').style.display, 'flex', 'pcControls must be visible for pointCloud');
+        assert.equal(harness.elements.get('viewportCv').style.display, 'none', 'viewportCv must be hidden for pointCloud');
+        assert.equal(harness.elements.get('canvasWrap').style.display, 'none', 'canvasWrap must be hidden for pointCloud');
+        assert.equal(harness.elements.get('histPanel').style.display, 'none', 'histPanel must be hidden for pointCloud');
+        assert(harness.elements.get('pixelBar').textContent.includes('3 pts'), 'pixelBar must report point count');
+
+        // Switching back to an image hides pcCv & pcControls.
+        const imgListItem = harness.elements.get('imgList').children.find(el => el.dataset.id === 'file_png_a');
+        assert(imgListItem, 'image list item should still exist');
+        imgListItem.dispatch('click');
+        assert.equal(harness.elements.get('pcCv').style.display, 'none', 'pcCv must be hidden when image is selected');
+        assert.equal(harness.elements.get('pcControls').style.display, 'none', 'pcControls must be hidden when image is selected');
+        console.log('  PASS: pointCloud selection toggles #pcCv/#pcControls cleanly against 2D image views');
     } finally {
         global.Image = previousImageCtor;
     }

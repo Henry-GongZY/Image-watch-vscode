@@ -2564,3 +2564,373 @@ addTest('recovers pretty-printed typedef FrameBuffer in scan mode via pure raw f
     assert(evals.every(e => !/\(\)/.test(e)), 'passive scan must only evaluate pure fields, never methods');
 });
 
+const { EigenMatrixExtractor } = require('../out/providers/cpp/eigenMatrixExtractor');
+const { LibTorchTensorExtractor } = require('../out/providers/cpp/libTorchTensorExtractor');
+const { CppPointCloudExtractor } = require('../out/providers/cpp/pointCloudExtractor');
+const { PythonPointCloudExtractor } = require('../out/providers/python/pointCloudExtractor');
+const { RustVisualizationProvider } = require('../out/providers/rust/rustProvider');
+const { VisualizationService } = require('../out/services/visualizationService');
+
+addTest('extracts Eigen dynamic column-major, fixed row-major, skips tiny Vector3f in scan, and supports @pc()', async () => {
+    // 2x3 column-major float: row0=[10,20,30], row1=[40,50,60] -> [10,40,20,50,30,60]
+    const colMajorFloats = new Float32Array([10, 40, 20, 50, 30, 60]);
+    const colBuf = Buffer.from(colMajorFloats.buffer);
+    const fixedU8 = Buffer.from([1, 2, 3, 4]);
+    const pcFloats = new Float32Array([1, 4, 2, 5, 3, 6]); // 2x3 col-major -> p0=(1,2,3), p1=(4,5,6)
+    const pcBuf = Buffer.from(pcFloats.buffer);
+
+    const dap = {
+        session: { id: 'eigen-test', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 1) { return [{ name: 'm_storage', variablesReference: 2 }]; }
+            if (ref === 2) {
+                return [
+                    { name: 'm_data', value: '0x1000', memoryReference: '0x1000', variablesReference: 0 },
+                    { name: 'm_rows', value: '2', variablesReference: 0 },
+                    { name: 'm_cols', value: '3', variablesReference: 0 }
+                ];
+            }
+            if (ref === 3) { return [{ name: 'm_storage', variablesReference: 4 }]; }
+            if (ref === 4) { return [{ name: 'm_data', type: 'Eigen::internal::plain_array<unsigned char, 4, 0, 0>', variablesReference: 5 }]; }
+            if (ref === 5) { return [{ name: 'array', value: '0x2000', memoryReference: '0x2000', variablesReference: 0 }]; }
+            if (ref === 6) { return [{ name: 'm_storage', variablesReference: 7 }]; }
+            if (ref === 7) {
+                return [
+                    { name: 'm_data', value: '0x3000', memoryReference: '0x3000', variablesReference: 0 },
+                    { name: 'm_rows', value: '2', variablesReference: 0 },
+                    { name: 'm_cols', value: '3', variablesReference: 0 }
+                ];
+            }
+            return [];
+        },
+        async readMemory(ref, count, offset = 0) {
+            const src = ref === '0x1000' ? colBuf : (ref === '0x2000' ? fixedU8 : pcBuf);
+            return { data: src.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+
+    const extractor = new EigenMatrixExtractor();
+    const scanCtx = makeContext(dap);
+    scanCtx.source = 'scan';
+
+    const dynItem = await extractor.extract(
+        { expression: 'eig_dyn', type: 'Eigen::Matrix<float, -1, -1, 0>', variablesReference: 1 },
+        scanCtx
+    );
+    assert(dynItem && dynItem.kind === 'image', 'Eigen dynamic matrix must extract');
+    assertEqual(dynItem.width, 3);
+    assertEqual(dynItem.height, 2);
+    assertEqual(dynItem.dataSource.columnMajor, true);
+    const dynPx = await readDapImageRegion(dap, dynItem.dataSource, { x: 0, y: 0, width: 3, height: 2 }, 1, 'uint8');
+    assertEqual(Array.from(dynPx).join(','), '10,20,30,40,50,60');
+
+    const fixItem = await extractor.extract(
+        { expression: 'eig_fix', type: 'Eigen::Matrix<unsigned char, 2, 2, 1>', variablesReference: 3 },
+        scanCtx
+    );
+    assert(fixItem && fixItem.kind === 'image', 'Eigen fixed row-major matrix must extract');
+    assertEqual(fixItem.dataSource.columnMajor, undefined);
+    const fixPx = await readDapImageRegion(dap, fixItem.dataSource, { x: 0, y: 0, width: 2, height: 2 }, 1, 'uint8');
+    assertEqual(Array.from(fixPx).join(','), '1,2,3,4');
+
+    const vec3Skip = await extractor.extract(
+        { expression: 'pos', type: 'Eigen::Vector3f', variablesReference: 3 },
+        scanCtx
+    );
+    assertEqual(vec3Skip, null, 'Eigen::Vector3f must be skipped during passive scan');
+
+    const watchCtx = makeContext(dap);
+    const pcItem = await extractor.extract(
+        { expression: '@pc(eig_pts)', type: 'Eigen::Matrix<float, -1, -1, 0>', variablesReference: 6 },
+        watchCtx
+    );
+    assert(pcItem && pcItem.kind === 'pointCloud', '@pc(eig_pts) must produce PointCloudVisualization');
+    assertEqual(pcItem.pointCount, 2);
+    assertEqual(Array.from(new Float32Array(pcItem.positions.rawData)).join(','), '1,2,3,4,5,6');
+});
+
+addTest('extracts CPU LibTorch NCHW tensor, safely skips CUDA tensor, and supports @pc()', async () => {
+    const nchw = new Float32Array([1, 2, 3, 4, 10, 20, 30, 40, 100, 200, 250, 50]);
+    const nchwBuf = Buffer.from(nchw.buffer);
+    const inlineCpu = Buffer.alloc(80);
+    [1n, 3n, 2n, 2n, 0n, 12n, 4n, 2n, 1n, 0n].forEach((v, i) => inlineCpu.writeBigInt64LE(v, i * 8));
+
+    const pcBuf = Buffer.from(new Float32Array([1, 2, 3, 1, 0, 0.5, 4, 5, 6, 0, 1, 0]).buffer);
+    const inlinePc = Buffer.alloc(80);
+    [2n, 6n, 0n, 0n, 0n, 6n, 1n, 0n, 0n, 0n].forEach((v, i) => inlinePc.writeBigInt64LE(v, i * 8));
+
+    const dap = {
+        session: { id: 'libtorch-test', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 1) { return [{ name: 'impl_', variablesReference: 2 }]; }
+            if (ref === 2) { return [{ name: 'target_', variablesReference: 3 }]; }
+            if (ref === 3) {
+                return [
+                    { name: 'storage_', variablesReference: 4 },
+                    { name: 'sizes_and_strides_', variablesReference: 5 },
+                    { name: 'storage_offset_', value: '0', variablesReference: 0 },
+                    { name: 'data_type_', variablesReference: 6 },
+                    { name: 'device_opt_', variablesReference: 7 }
+                ];
+            }
+            if (ref === 4) { return [{ name: 'storage_impl_', variablesReference: 8 }]; }
+            if (ref === 8) { return [{ name: 'data_ptr_', variablesReference: 9 }]; }
+            if (ref === 9) { return [{ name: 'data_', value: '0x4000', memoryReference: '0x4000', variablesReference: 0 }]; }
+            if (ref === 5) {
+                return [
+                    { name: 'size_', value: '4', variablesReference: 0 },
+                    { name: 'inlineStorage_', value: '0x4100', memoryReference: '0x4100', variablesReference: 0 }
+                ];
+            }
+            if (ref === 6) { return [{ name: 'index_', value: '6', variablesReference: 0 }]; } // Float
+            if (ref === 7) { return [{ name: 'device_', variablesReference: 10 }]; }
+            if (ref === 10) { return [{ name: 'type_', value: '0', variablesReference: 0 }]; } // CPU
+            // CUDA tensor
+            if (ref === 20) { return [{ name: 'impl_', variablesReference: 21 }]; }
+            if (ref === 21) {
+                return [
+                    { name: 'storage_', variablesReference: 4 },
+                    { name: 'sizes_and_strides_', variablesReference: 5 },
+                    { name: 'device_opt_', variablesReference: 22 }
+                ];
+            }
+            if (ref === 22) { return [{ name: 'device_', variablesReference: 23 }]; }
+            if (ref === 23) { return [{ name: 'type_', value: '1', variablesReference: 0 }]; } // CUDA
+            // Point cloud tensor [2, 6]
+            if (ref === 30) { return [{ name: 'impl_', variablesReference: 31 }]; }
+            if (ref === 31) {
+                return [
+                    { name: 'storage_', variablesReference: 32 },
+                    { name: 'sizes_and_strides_', variablesReference: 33 },
+                    { name: 'storage_offset_', value: '0', variablesReference: 0 },
+                    { name: 'data_type_', variablesReference: 6 },
+                    { name: 'device_opt_', variablesReference: 7 }
+                ];
+            }
+            if (ref === 32) { return [{ name: 'data_', value: '0x5000', memoryReference: '0x5000', variablesReference: 0 }]; }
+            if (ref === 33) {
+                return [
+                    { name: 'size_', value: '2', variablesReference: 0 },
+                    { name: 'inlineStorage_', value: '0x5100', memoryReference: '0x5100', variablesReference: 0 }
+                ];
+            }
+            return [];
+        },
+        async readMemory(ref, count, offset = 0) {
+            const map = { '0x4000': nchwBuf, '0x4100': inlineCpu, '0x5000': pcBuf, '0x5100': inlinePc };
+            return { data: map[ref].subarray(offset, offset + count).toString('base64') };
+        }
+    };
+
+    const extractor = new LibTorchTensorExtractor();
+    const scanCtx = makeContext(dap);
+    scanCtx.source = 'scan';
+    const item = await extractor.extract({ expression: 't_cpu', type: 'at::Tensor', variablesReference: 1 }, scanCtx);
+    assert(item && item.kind === 'image', 'CPU LibTorch tensor must extract');
+    assertEqual(item.width, 2);
+    assertEqual(item.height, 2);
+    assertEqual(item.channels, 3);
+    const px = await readDapImageRegion(dap, item.dataSource, { x: 0, y: 0, width: 2, height: 2 }, 3, 'uint8');
+    assertEqual(Array.from(px.subarray(0, 3)).join(','), '1,10,100');
+    assertEqual(Array.from(px.subarray(9, 12)).join(','), '4,40,50');
+
+    const cudaItem = await extractor.extract({ expression: 't_cuda', type: 'torch::Tensor', variablesReference: 20 }, scanCtx);
+    assertEqual(cudaItem, null, 'CUDA LibTorch tensor must be safely skipped');
+
+    const pcItem = await extractor.extract({ expression: '@pc(t_pts)', type: 'at::Tensor', variablesReference: 30 }, makeContext(dap));
+    assert(pcItem && pcItem.kind === 'pointCloud', '@pc(t_pts) must extract [2,6] tensor as colored point cloud');
+    assertEqual(Array.from(new Uint8Array(pcItem.colors.rawData).subarray(0, 3)).join(','), '255,0,128');
+});
+
+addTest('extracts PCL XYZRGB/XYZI, Open3D PointCloud, and @pc(std::vector<Eigen::Vector3f>)', async () => {
+    const pclRgb = Buffer.alloc(64);
+    pclRgb.writeFloatLE(1, 0); pclRgb.writeFloatLE(2, 4); pclRgb.writeFloatLE(3, 8);
+    pclRgb.writeUInt32LE(0xFF112233, 16); // B=0x33, G=0x22, R=0x11
+    pclRgb.writeFloatLE(4, 32); pclRgb.writeFloatLE(5, 36); pclRgb.writeFloatLE(6, 40);
+    pclRgb.writeUInt32LE(0xFF445566, 48);
+
+    const pclI = Buffer.alloc(64);
+    pclI.writeFloatLE(-1, 0); pclI.writeFloatLE(0, 4); pclI.writeFloatLE(2.5, 8); pclI.writeFloatLE(0.75, 16);
+    pclI.writeFloatLE(2, 32); pclI.writeFloatLE(3, 36); pclI.writeFloatLE(-0.5, 40); pclI.writeFloatLE(0.25, 48);
+
+    const o3dPts = Buffer.alloc(48);
+    [0.5, 1.5, 2.5, -0.5, -1.5, 3.5].forEach((v, i) => o3dPts.writeDoubleLE(v, i * 8));
+    const o3dCols = Buffer.alloc(48);
+    [1.0, 0.0, 0.5, 0.0, 1.0, 0.0].forEach((v, i) => o3dCols.writeDoubleLE(v, i * 8));
+
+    const vecPts = Buffer.from(new Float32Array([7, 8, 9, -1, -2, -3]).buffer);
+
+    const dap = {
+        session: { id: 'cpp-pc-test', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 1) { return [{ name: 'points', variablesReference: 2 }]; }
+            if (ref === 2) { return [{ name: '_M_impl', variablesReference: 3 }]; }
+            if (ref === 3) { return [{ name: '_M_start', value: '0x6000', memoryReference: '0x6000' }, { name: '_M_finish', value: '0x6040', memoryReference: '0x6040' }]; }
+            if (ref === 10) { return [{ name: 'points', variablesReference: 11 }]; }
+            if (ref === 11) { return [{ name: '_M_impl', variablesReference: 12 }]; }
+            if (ref === 12) { return [{ name: '_M_start', value: '0x6100', memoryReference: '0x6100' }, { name: '_M_finish', value: '0x6140', memoryReference: '0x6140' }]; }
+            if (ref === 20) { return [{ name: 'points_', variablesReference: 21 }, { name: 'colors_', variablesReference: 22 }]; }
+            if (ref === 21) { return [{ name: '__begin_', value: '0x6200', memoryReference: '0x6200' }, { name: '__end_', value: '0x6230', memoryReference: '0x6230' }]; }
+            if (ref === 22) { return [{ name: '__begin_', value: '0x6300', memoryReference: '0x6300' }, { name: '__end_', value: '0x6330', memoryReference: '0x6330' }]; }
+            if (ref === 30) { return [{ name: '_M_impl', variablesReference: 31 }]; }
+            if (ref === 31) { return [{ name: '_M_start', value: '0x6400', memoryReference: '0x6400' }, { name: '_M_finish', value: '0x6418', memoryReference: '0x6418' }]; }
+            return [];
+        },
+        async readMemory(ref, count, offset = 0) {
+            const map = { '0x6000': pclRgb, '0x6100': pclI, '0x6200': o3dPts, '0x6300': o3dCols, '0x6400': vecPts };
+            return { data: map[ref].subarray(offset, offset + count).toString('base64') };
+        }
+    };
+
+    const extractor = new CppPointCloudExtractor();
+    const scanCtx = makeContext(dap);
+    scanCtx.source = 'scan';
+
+    const rgbPc = await extractor.extract({ expression: 'cloud_rgb', type: 'pcl::PointCloud<pcl::PointXYZRGB>', variablesReference: 1 }, scanCtx);
+    assert(rgbPc && rgbPc.pointCount === 2);
+    assertEqual(Array.from(new Uint8Array(rgbPc.colors.rawData).subarray(0, 3)).join(','), '17,34,51');
+
+    const iPc = await extractor.extract({ expression: 'cloud_i', type: 'pcl::PointCloud<pcl::PointXYZI>', variablesReference: 10 }, scanCtx);
+    assert(iPc && iPc.pointCount === 2);
+    assertEqual(new Float32Array(iPc.intensity.rawData)[0], 0.75);
+
+    const o3dPc = await extractor.extract({ expression: 'o3d_cloud', type: 'open3d::geometry::PointCloud', variablesReference: 20 }, scanCtx);
+    assert(o3dPc && o3dPc.pointCount === 2);
+    assertEqual(Array.from(new Uint8Array(o3dPc.colors.rawData).subarray(0, 3)).join(','), '255,0,128');
+
+    const vecPc = await extractor.extract({ expression: '@pc(pts_vec)', type: 'std::vector<Eigen::Vector3f>', variablesReference: 30 }, makeContext(dap));
+    assert(vecPc && vecPc.pointCount === 2);
+    assertEqual(new Float32Array(vecPc.positions.rawData)[0], 7);
+});
+
+addTest('extracts Python open3d/trimesh and @pc() Nx3/Nx4/Nx6 point clouds while leaving image heuristics untouched', async () => {
+    const posBuf = Buffer.from(new Float32Array([0, 0, 0, 1, 2, 3]).buffer);
+    const colBuf = Buffer.from(new Uint8Array([255, 0, 0, 0, 255, 0]));
+    const intBuf = Buffer.from(new Float32Array([0.1, 0.9]).buffer);
+
+    const dap = {
+        session: { id: 'py-pc-test', type: 'debugpy' },
+        async evaluate(expr) {
+            if (expr.includes("json').dumps")) {
+                if (expr.includes('o3d_cloud')) {
+                    return { result: JSON.stringify({ kind: 'open3d-pointcloud', count: 2, hasColors: true, hasIntensity: false }) };
+                }
+                if (expr.includes('tm_cloud')) {
+                    return { result: JSON.stringify({ kind: 'trimesh-pointcloud', count: 2, hasColors: false, hasIntensity: false }) };
+                }
+                return { result: JSON.stringify({ kind: 'array-pointcloud', count: 2, hasColors: false, hasIntensity: true }) };
+            }
+            if (expr.includes("dtype='float32')")) {
+                return { result: 'mem', memoryReference: expr.includes(', 3]') ? 'int-ref' : 'pos-ref' };
+            }
+            if (expr.includes("dtype='uint8'")) {
+                return { result: 'mem', memoryReference: 'col-ref' };
+            }
+            throw new Error(`unexpected python eval: ${expr}`);
+        },
+        async readMemory(ref, count, offset = 0) {
+            const src = ref === 'pos-ref' ? posBuf : (ref === 'col-ref' ? colBuf : intBuf);
+            return { data: src.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+
+    const extractor = new PythonPointCloudExtractor();
+    const o3dItem = await extractor.extract({ expression: 'o3d_cloud', type: 'open3d.geometry.PointCloud' }, makeContext(dap));
+    assert(o3dItem && o3dItem.pointCount === 2 && o3dItem.colors);
+    assertEqual(Array.from(new Uint8Array(o3dItem.colors.rawData).subarray(0, 3)).join(','), '255,0,0');
+
+    const tmItem = await extractor.extract({ expression: 'tm_cloud', type: 'trimesh.points.PointCloud' }, makeContext(dap));
+    assert(tmItem && tmItem.pointCount === 2 && !tmItem.colors);
+
+    assert(!extractor.canExtract({ expression: 'arr', type: 'numpy.ndarray' }, { ...makeContext(dap), source: 'scan' }));
+    assert(extractor.canExtract({ expression: '@pc(arr)', type: 'numpy.ndarray' }, makeContext(dap)));
+    const arrPc = await extractor.extract({ expression: '@pc(arr)', type: 'numpy.ndarray' }, makeContext(dap));
+    assert(arrPc && arrPc.intensity);
+    assert(Math.abs(new Float32Array(arrPc.intensity.rawData)[1] - 0.9) < 1e-5);
+});
+
+addTest('supports Rust image, DynamicImage, ndarray C/F order, Vec<[f32;3]>, and multi-provider coexistence', async () => {
+    const rgbBuf = Buffer.from([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+    const fArrBuf = Buffer.from(new Float32Array([1, 4, 2, 5, 3, 6]).buffer);
+    const pcBuf = Buffer.from(new Float32Array([1, 2, 3, -1, -2, -3]).buffer);
+
+    const sessionId = 'multi-provider-rust-cpp';
+    pauseDebugSession(sessionId);
+    const session = {
+        id: sessionId,
+        type: 'cppdbg',
+        async customRequest(command, args) {
+            if (command === 'threads') { return { threads: [{ id: 1 }] }; }
+            if (command === 'stackTrace') { return { stackFrames: [{ id: 1 }] }; }
+            if (command === 'scopes') { return { scopes: [{ name: 'Locals', variablesReference: 1, expensive: false }] }; }
+            if (command === 'variables') {
+                const ref = args.variablesReference;
+                if (ref === 1) {
+                    return {
+                        variables: [
+                            { name: 'r_img', type: 'image::ImageBuffer<image::Rgb<u8>, Vec<u8>>', variablesReference: 10 },
+                            { name: 'r_dyn', type: 'image::DynamicImage', variablesReference: 20 },
+                            { name: 'r_nd', type: 'ndarray::ArrayBase<ndarray::data_repr::OwnedRepr<f32>, ndarray::Ix2>', variablesReference: 30 },
+                            { name: 'r_pc', type: 'alloc::vec::Vec<[f32; 3]>', variablesReference: 40 }
+                        ]
+                    };
+                }
+                if (ref === 10 || ref === 21) {
+                    return { variables: [{ name: 'width', value: '2' }, { name: 'height', value: '2' }, { name: 'data', variablesReference: 11 }] };
+                }
+                if (ref === 20) {
+                    return { variables: [{ name: 'ImageRgb8', variablesReference: 21 }] };
+                }
+                if (ref === 11) {
+                    return { variables: [{ name: 'buf', variablesReference: 12 }, { name: 'len', value: '12' }] };
+                }
+                if (ref === 12) { return { variables: [{ name: 'inner', variablesReference: 13 }] }; }
+                if (ref === 13) { return { variables: [{ name: 'ptr', variablesReference: 14 }] }; }
+                if (ref === 14) { return { variables: [{ name: 'pointer', variablesReference: 15 }] }; }
+                if (ref === 15) { return { variables: [{ name: 'pointer', value: '0x7000', memoryReference: '0x7000', variablesReference: 0 }] }; }
+                if (ref === 30) {
+                    return {
+                        variables: [
+                            { name: 'ptr', value: '0x7100', memoryReference: '0x7100', variablesReference: 0 },
+                            { name: 'dim', variablesReference: 31 },
+                            { name: 'strides', variablesReference: 32 }
+                        ]
+                    };
+                }
+                if (ref === 31) { return { variables: [{ name: 'ix', variablesReference: 33 }] }; }
+                if (ref === 33) { return { variables: [{ name: '0', value: '2' }, { name: '1', value: '3' }] }; }
+                if (ref === 32) { return { variables: [{ name: 'ix', variablesReference: 34 }] }; }
+                if (ref === 34) { return { variables: [{ name: '0', value: '1' }, { name: '1', value: '2' }] }; }
+                if (ref === 40) { return { variables: [{ name: 'buf', variablesReference: 41 }, { name: 'len', value: '2' }] }; }
+                if (ref === 41) { return { variables: [{ name: 'ptr', variablesReference: 42 }] }; }
+                if (ref === 42) { return { variables: [{ name: 'pointer', value: '0x7200', memoryReference: '0x7200', variablesReference: 0 }] }; }
+                return { variables: [] };
+            }
+            if (command === 'readMemory') {
+                const map = { '0x7000': rgbBuf, '0x7100': fArrBuf, '0x7200': pcBuf };
+                const src = map[args.memoryReference];
+                const off = args.offset || 0;
+                return { data: src.subarray(off, off + args.count).toString('base64') };
+            }
+            return {};
+        }
+    };
+
+    const service = new VisualizationService();
+    const scanned = await service.scan(session);
+    assertEqual(scanned.map(i => i.name).sort().join(','), 'r_dyn,r_img,r_nd,r_pc',
+        'multi-provider VisualizationService must return all Rust items under cppdbg session');
+
+    const rNd = scanned.find(i => i.name === 'r_nd');
+    const ndPx = await service.readImageRegion(rNd, session, { x: 0, y: 0, width: 3, height: 2 });
+    assertEqual(Array.from(ndPx).join(','), '1,2,3,4,5,6', 'F-order Rust ndarray must transpose to row-major');
+
+    const rPc = scanned.find(i => i.name === 'r_pc');
+    assertEqual(rPc.kind, 'pointCloud');
+    assertEqual(new Float32Array(rPc.positions.rawData)[3], -1);
+
+    const rustOnly = new RustVisualizationProvider();
+    assert(rustOnly.supports({ id: 'r1', type: 'rust-lldb' }));
+    stopDebugSession(sessionId);
+});
+

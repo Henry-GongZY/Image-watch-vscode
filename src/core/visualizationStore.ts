@@ -1,6 +1,8 @@
 import {
     ImageVisualization,
     isImageVisualization,
+    isPointCloudVisualization,
+    PointCloudVisualization,
     VisualizationItem,
     VisualizationSource,
     WatchStatus,
@@ -21,14 +23,16 @@ export class VisualizationStore {
         return this.list().find(item => item.id === id);
     }
 
-    public addFile(item: ImageVisualization): void {
+    public addFile(item: ImageVisualization | PointCloudVisualization): void {
         this.items.set(`file:${item.id}`, { ...item, source: 'file' });
     }
 
     public contentFingerprints(source: VisualizationSource): ReadonlyMap<string, string> {
         const fingerprints = new Map<string, string>();
         for (const item of this.items.values()) {
-            if (item.source === source && isImageVisualization(item) && item.contentFingerprint) {
+            if (item.source === source &&
+                (isImageVisualization(item) || isPointCloudVisualization(item)) &&
+                item.contentFingerprint) {
                 fingerprints.set(item.name, item.contentFingerprint);
             }
         }
@@ -83,7 +87,8 @@ export class VisualizationStore {
 
         const key = `watch:${normalized}`;
         const current = this.items.get(key);
-        if (current?.kind === 'image' && (status === 'normal' || status === 'refreshing')) {
+        if ((current?.kind === 'image' || current?.kind === 'pointCloud') &&
+            (status === 'normal' || status === 'refreshing')) {
             const changed = current.watchStatus !== status || current.watchError !== error;
             this.items.set(key, {
                 ...current,
@@ -169,7 +174,7 @@ export class VisualizationStore {
     }
 
     private normalizeIncoming(item: VisualizationItem): VisualizationItem {
-        if (item.source === 'watch' && item.kind === 'image') {
+        if (item.source === 'watch' && (item.kind === 'image' || item.kind === 'pointCloud')) {
             return {
                 ...item,
                 watchStatus: 'normal',
@@ -188,6 +193,14 @@ export class VisualizationStore {
             current.source !== incoming.source || current.typeInfo !== incoming.typeInfo ||
             current.watchStatus !== incoming.watchStatus || current.watchError !== incoming.watchError) {
             return false;
+        }
+        if (isPointCloudVisualization(current) && isPointCloudVisualization(incoming)) {
+            return current.pointCount === incoming.pointCount &&
+                current.totalPointCount === incoming.totalPointCount &&
+                Boolean(current.colors) === Boolean(incoming.colors) &&
+                Boolean(current.intensity) === Boolean(incoming.intensity) &&
+                Boolean(current.contentFingerprint && incoming.contentFingerprint &&
+                    current.contentFingerprint === incoming.contentFingerprint);
         }
         if (!isImageVisualization(current) || !isImageVisualization(incoming)) {
             return JSON.stringify(current) === JSON.stringify(incoming);

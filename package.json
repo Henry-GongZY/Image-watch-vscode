@@ -90,7 +90,7 @@
       "debug/variables/context": [
         {
           "command": "image-watch-vscode.visualizeDebugVariable",
-          "when": "debugState == stopped && ((debugType =~ /cpp|gdb|lldb/i && variableType =~ /GpuMat|cv::.*Mat/i && !(variableType =~ /\\b(vector|list|deque|map|unordered_map|set|array|pair|tuple|optional|variant|shared_ptr|unique_ptr|weak_ptr|Ptr|UMat|SparseMat|MatExpr|MatSize|MatStep|MatAllocator|MatConstIterator|MatIterator|Matx\\w*)\\b/i)) || (debugType =~ /python|debugpy/i && variableType =~ /ndarray|numpy|tensor|torch|PIL|Image\\.Image/i))",
+          "when": "debugState == stopped && ((debugType =~ /cpp|gdb|lldb|rust/i && ((variableType =~ /GpuMat|cv::.*Mat/i && !(variableType =~ /\\b(vector|list|deque|map|unordered_map|set|array|pair|tuple|optional|variant|shared_ptr|unique_ptr|weak_ptr|Ptr|UMat|SparseMat|MatExpr|MatSize|MatStep|MatAllocator|MatConstIterator|MatIterator|Matx\\w*)\\b/i)) || variableType =~ /Eigen::(?:Matrix|Array|Map)|(?:at|torch)::Tensor(?:Base)?|pcl::PointCloud|open3d::geometry::PointCloud|image::.*(?:ImageBuffer|DynamicImage)|\\b(?:RgbImage|RgbaImage|GrayImage|GrayAlphaImage|Rgb32FImage|Rgba32FImage)\\b|ndarray::(?:ArrayBase|Array[234D]?|ArrayView[234D]?)|Vec<.*(?:Point3|Vec3|DVec3|\\[f(?:32|64);\\s*3\\])/i)) || (debugType =~ /python|debugpy/i && variableType =~ /ndarray|numpy|tensor|torch|PIL|Image\\.Image|open3d\\..*PointCloud|trimesh\\..*(?:PointCloud|Trimesh)/i))",
           "group": "inline@10"
         }
       ],

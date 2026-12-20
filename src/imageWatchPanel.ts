@@ -123,7 +123,7 @@ export class ImageWatchPanel {
                             changed = this.store.setWatchStatus(
                                 expression,
                                 'invalid',
-                                'Expression did not resolve to a supported image.'
+                                'Expression did not resolve to a supported image or point cloud.'
                             ) || changed;
                         }
                     } catch (error) {
@@ -231,7 +231,8 @@ export class ImageWatchPanel {
                     if (!isDebugSessionStopped(session.id)) {
                         for (const remaining of expressions) {
                             const existing = this.store.list().find(item => item.source === 'watch' && item.name === remaining);
-                            if (existing?.kind === 'image' && existing.watchStatus === 'refreshing') {
+                            if ((existing?.kind === 'image' || existing?.kind === 'pointCloud') &&
+                                existing.watchStatus === 'refreshing') {
                                 this.store.setWatchStatus(remaining, 'normal');
                             }
                         }
@@ -250,7 +251,7 @@ export class ImageWatchPanel {
                             this.store.setWatchStatus(
                                 expression,
                                 'invalid',
-                                'Expression did not resolve to a supported image.'
+                                'Expression did not resolve to a supported image or point cloud.'
                             );
                         } else {
                             this.store.reconcileItem(`watch:${expression}`, item);
@@ -434,7 +435,7 @@ export class ImageWatchPanel {
                     this.store.setWatchStatus(
                         normalized,
                         'invalid',
-                        'Expression did not resolve to a supported image.'
+                        'Expression did not resolve to a supported image or point cloud.'
                     );
                 }
                 this.postItems();
@@ -477,7 +478,10 @@ export class ImageWatchPanel {
     private async loadImageFromFile(): Promise<void> {
         const uris = await vscode.window.showOpenDialog({
             canSelectMany: true,
-            filters: { 'Images and camera RAW files': this.fileLoaders.extensions() }
+            filters: {
+                'Images, RAW, and Point Clouds': this.fileLoaders.extensions(),
+                'Point Clouds (.ply, .pcd)': ['ply', 'pcd']
+            }
         });
         if (!uris?.length) { return; }
 
@@ -492,9 +496,13 @@ export class ImageWatchPanel {
                     extension,
                     bytes: buffer
                 });
-                this.store.addFile(loaded.image);
+                const loadedItem = loaded.item ?? loaded.image;
+                if (!loadedItem) { continue; }
+                if (loadedItem.kind === 'image' || loadedItem.kind === 'pointCloud') {
+                    this.store.addFile(loadedItem);
+                }
                 if (loaded.rawData) {
-                    this.fileImageData.add(loaded.image.id, loaded.rawData);
+                    this.fileImageData.add(loadedItem.id, loaded.rawData);
                 }
             } catch (error) {
                 vscode.window.showErrorMessage(`Failed to load ${uri.fsPath}: ${String(error)}`);

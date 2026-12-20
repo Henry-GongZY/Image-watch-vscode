@@ -56,10 +56,9 @@ buffers are narrowed before transport to avoid exposing unrelated bytes.
 
 A provider selects a runtime family and owns scanning policy. An extractor recognizes one container and converts it to a domain item.
 
-- Python provider: Torch Tensor, NumPy ndarray, Pillow image
-- C++ provider: OpenCV `cv::Mat`
-- Future C++ extractors: `cv::GpuMat`, Eigen matrices, PCL/Open3D point clouds, LibTorch tensors
-- Future Rust provider: image and point-cloud containers exposed by Rust debug adapters
+- Python provider: Torch Tensor, NumPy ndarray, Pillow image, Open3D/Trimesh point clouds, and explicit `@pc(expr)` `Nx3`/`Nx4`/`Nx6` arrays
+- C++ provider: OpenCV `cv::Mat`/`cv::cuda::GpuMat`/opt-in `cv::UMat`, Eigen `Matrix`/`Array`/`Map`, LibTorch `at::Tensor`/`torch::Tensor`, PCL `pcl::PointCloud<T>`, Open3D `open3d::geometry::PointCloud`, and explicit `@pc(std::vector<Point3>)`
+- Rust provider: `image::ImageBuffer`/`DynamicImage`, `ndarray::ArrayBase` (C/F order), and `Vec<[f32; 3]>`/`Vec<[f64; 3]>`/`nalgebra`/`glam`/`mint` point clouds
 
 Debugger-specific C++ syntax belongs in `src/providers/cpp/cppDialect.ts`. Container layout and memory rules belong in the extractor. Neither belongs in the panel or renderer.
 
@@ -67,9 +66,7 @@ Debugger-specific C++ syntax belongs in `src/providers/cpp/cppDialect.ts`. Conta
 
 `VisualizationStore` owns stable scan keys, watch expressions, cleanup, and replacement semantics. `ImageWatchPanel` only coordinates commands, file loading, status messages, and the service/store boundary.
 
-`VisualizationService` coalesces concurrent region reads for the same image
-object, debug session, stop sequence, and region. Results are shared only while
-in flight; completed and failed requests are removed rather than cached.
+`VisualizationService` dispatches `scan` and `extractExpression` across all matching providers from `ProviderRegistry.findAll(session)` (allowing C++ and Rust containers to coexist cleanly in the same GDB/LLDB session) and coalesces concurrent region reads for the same image object, debug session, stop sequence, and region. Results are shared only while in flight; completed and failed requests are removed rather than cached.
 
 After store changes and completed operations, the panel reconciles native
 buffer ownership against all remaining items. A scan item and a watch item can
@@ -90,11 +87,13 @@ cleanup, not a cross-process shared-memory transport.
 `src/files` owns file-format routing and decoding. Encoded browser image formats
 are passed through as data URLs. Camera RAW formats are decoded to half-size,
 8-bit sRGB pixel data by LibRaw WASM and validated before entering the domain
-protocol. A loader must release native/WASM resources on both success and error.
+protocol. Point-cloud files (`.ply` ASCII/binary LE/BE and `.pcd` ASCII/binary/`binary_compressed` LZF)
+are decoded directly into `PointCloudVisualization` items with downsampling capped at `500,000` points.
+A loader must release native/WASM resources on both success and error.
 
 ### Rendering
 
-The Webview consumes `VisualizationItem` fields and does not know which debugger or extractor produced them. Image channel conversion uses `channelOrder`. A future point-cloud renderer can consume the `pointCloud` variant without changing Python or C++ providers.
+The Webview consumes `VisualizationItem` fields and does not know which debugger or extractor produced them. Image channel conversion uses `channelOrder`. Point-cloud items render in `src/webview/pointCloudRendererScript.ts` using WebGL (with an automatic 2D Canvas projection fallback), supporting orbit/pan/zoom camera controls, point size, and `Auto`/`RGB`/`Height (Z)`/`Intensity`/`Solid` coloring.
 
 ## Adding A Container
 
@@ -106,4 +105,4 @@ The Webview consumes `VisualizationItem` fields and does not know which debugger
 
 For GPU containers, extraction should explicitly copy data to host memory through a debugger expression or helper. The renderer should never be responsible for device transfers.
 
-Shapes such as `N x 3` are inherently ambiguous because they may represent a narrow grayscale image or 3D points. Point-cloud extractors must use container type, variable metadata, or an explicit visualization mode instead of changing the generic image-layout heuristic.
+Shapes such as `N x 3` are inherently ambiguous because they may represent a narrow grayscale image or 3D points. Point-cloud extractors must use container type, variable metadata, or an explicit `@pc(expr)` Watch expression instead of changing the generic image-layout heuristic.

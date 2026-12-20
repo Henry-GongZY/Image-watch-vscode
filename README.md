@@ -6,8 +6,10 @@ Inspect image-like values while a debugger is paused. The extension currently su
 
 - Scan supported variables in the active stack frame (including typedefs, subclasses, pointers, and pretty-printed `cv::Mat` values)
 - Full **OpenCV 4 & OpenCV 5** compatibility across all 15 pixel depths (`CV_8U` through `CV_8F_E4M3FNUZ`), 1/2/3/4 channels (including optical flow `CV_32FC2`), 3D/4D `dims > 2` DNN blobs (`NCHW`/`NHWC`/`CHW`/`HWC`), line-scan dimensions up to `131072px`, and opt-in `cv::UMat` Watch inspection
+- Inspect **3D Point Clouds**: load `.ply` (ASCII/binary LE/BE) and `.pcd` (ASCII/binary/`binary_compressed` LZF) files, visualize `pcl::PointCloud<T>`, `open3d::geometry::PointCloud`, Python `open3d`/`trimesh`, Rust `Vec<[f32; 3]>`/`Vec<[f64; 3]>`/`nalgebra`/`glam`/`mint`, or any array/vector via `@pc(expr)` in Watch mode with interactive WebGL orbit/pan/zoom (automatic 2D fallback) and `Auto`/`RGB`/`Height (Z)`/`Intensity`/`Solid` coloring
+- Inspect **Eigen** (`Eigen::Matrix`/`Array`/`Map`, column-major & row-major), **LibTorch** (CPU `at::Tensor`/`torch::Tensor`), and **Rust** (`image::ImageBuffer`/`DynamicImage`, `ndarray::ArrayBase` C/F order) containers alongside OpenCV and Python
 - Add persistent watch expressions (including `std::shared_ptr<cv::Mat>`, `std::unique_ptr<cv::Mat>`, `std::optional<cv::Mat>`, and `cv::Ptr<cv::Mat>`)
-- Expand nested values in VS Code's VARIABLES view and click the inline magnifier on a supported image value
+- Expand nested values in VS Code's VARIABLES view and click the inline magnifier on a supported image or point-cloud value
 - Load DNG and other camera RAW formats (`CR2`, `CR3`, `NEF`, `ARW`, `RAF`, and more)
 - Switch loaded DNG files between LibRaw-rendered `sRGB` and the original camera-space `RAW` data
 - Open from the debug toolbar or with `Ctrl+Shift+I`

@@ -1,3 +1,11 @@
+import {
+    isExplicitCppPointCloudType,
+    isExplicitEigenType,
+    isExplicitLibTorchTensorType,
+    isRustImageType,
+    isRustNdarrayType,
+    isRustPointCloudType
+} from '../providers/containerTypes';
 import { isExplicitOpenCvMatType } from '../providers/cpp/openCvFormat';
 
 const MAX_DEBUG_EXPRESSION_LENGTH = 2048;
@@ -56,7 +64,14 @@ function variableExpression(
 }
 
 function isSupportedImageType(type: string): boolean {
-    return isExplicitOpenCvMatType(type) || /ndarray|numpy|tensor|torch|PIL|Image\.Image/i.test(type);
+    return isExplicitOpenCvMatType(type) ||
+        isExplicitEigenType(type) ||
+        isExplicitLibTorchTensorType(type) ||
+        isExplicitCppPointCloudType(type) ||
+        isRustImageType(type) ||
+        isRustNdarrayType(type) ||
+        isRustPointCloudType(type) ||
+        /ndarray|numpy|tensor|torch|PIL|Image\.Image|open3d\..*PointCloud|trimesh\..*(?:PointCloud|Trimesh)/i.test(type);
 }
 
 function parentTypeIsDictionary(type: unknown): boolean {
