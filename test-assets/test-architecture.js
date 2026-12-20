@@ -1014,6 +1014,15 @@ test('loads scientific .npy, .pfm, .pgm/.ppm, and uncompressed/compressed .tiff 
     assertEqual(tiffCompressed.item.isFile, true);
 });
 
+test('removes always-true when clause from openPanel keybinding', () => {
+    const openPanelBinding = manifest.contributes.keybindings.find(
+        binding => binding.command === 'image-watch-vscode.openPanel'
+    );
+    assert(openPanelBinding, 'openPanel keybinding must exist');
+    assert(!String(openPanelBinding.when ?? '').includes('!isMac || true'), 'openPanel keybinding must not contain always-true when clause');
+    assertEqual(openPanelBinding.when, undefined);
+});
+
 Promise.all(pendingTests).then(() => {
     console.log(`\nArchitecture tests: ${passed} passed, ${failed} failed`);
     if (failed > 0) { process.exit(1); }

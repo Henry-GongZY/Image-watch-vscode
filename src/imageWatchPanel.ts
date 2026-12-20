@@ -357,6 +357,11 @@ export class ImageWatchPanel {
                     await this.exportItem(message.id, message.mode === 'raw' ? 'raw' : 'srgb');
                 }
                 break;
+            case 'exportRenderedPng':
+                if (typeof message.id === 'string' && typeof message.pngBase64 === 'string') {
+                    await this.exportRenderedPng(message.id, message.pngBase64);
+                }
+                break;
             case 'copyText':
                 if (typeof message.text === 'string' && vscode.env?.clipboard?.writeText) {
                     await vscode.env.clipboard.writeText(message.text);
@@ -884,5 +889,26 @@ export class ImageWatchPanel {
             await vscode.workspace.fs.writeFile(uri, encoded);
             vscode.window.showInformationMessage(`Exported ${ext === '.npy' ? 'NPY' : 'PNG'} to ${uri.fsPath}.`);
         }
+    }
+
+    private async exportRenderedPng(id: string, pngBase64: string): Promise<void> {
+        const item = this.store.getById(id);
+        const rawName = item ? item.name : id;
+        const safeBase = rawName.replace(/[^a-z0-9._-]+/gi, '_').replace(/^_+|_+$/g, '') || 'rendered';
+        const trimmed = pngBase64.replace(/^data:image\/png;base64,/i, '').trim();
+        if (!trimmed) {
+            throw new Error('Rendered PNG payload is empty.');
+        }
+        const bytes = new Uint8Array(Buffer.from(trimmed, 'base64'));
+        if (bytes.byteLength === 0) {
+            throw new Error('Rendered PNG payload could not be decoded.');
+        }
+        const uri = await vscode.window.showSaveDialog({
+            defaultUri: vscode.Uri?.file ? vscode.Uri.file(`${safeBase}_rendered.png`) : undefined,
+            filters: { 'PNG Image': ['png'] }
+        });
+        if (!uri) { return; }
+        await vscode.workspace.fs.writeFile(uri, bytes);
+        vscode.window.showInformationMessage(`Exported rendered PNG to ${uri.fsPath}.`);
     }
 }

@@ -81,8 +81,7 @@
       {
         "command": "image-watch-vscode.openPanel",
         "key": "ctrl+shift+i",
-        "mac": "cmd+shift+i",
-        "when": "!isMac || true"
+        "mac": "cmd+shift+i"
       },
       {
         "command": "image-watch-vscode.refresh",

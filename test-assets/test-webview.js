@@ -96,6 +96,7 @@ function createMockElement(tag, id = '') {
         querySelectorAll: () => [],
         getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
         getContext: () => mockCtx,
+        toDataURL: () => 'data:image/png;base64,iVBORw0KGgo=',
         addEventListener(type, fn) {
             if (!listeners.has(type)) { listeners.set(type, []); }
             listeners.get(type).push(fn);
@@ -129,8 +130,9 @@ function findById(root, targetId) {
     return null;
 }
 
-function bootWebviewHarness() {
+function bootWebviewHarness(initialState = undefined) {
     const posted = [];
+    let persistedState = initialState;
     const windowListeners = new Map();
     const elements = new Map();
     const ids = [
@@ -139,16 +141,16 @@ function bootWebviewHarness() {
         'imgRangeMode', 'imgRangeMin', 'imgRangeMax', 'imgToneCurve', 'imgGamma',
         'btnAutoContrast', 'btnClipHighlight', 'btnNanHighlight', 'btnHistogram',
         'imgOrderOverride', 'imgValueFmt', 'imgMeasureTool',
-        'btnActualSize', 'btnFit', 'btnPin', 'btnExport',
+        'btnResetDisplay', 'btnActualSize', 'btnFit', 'btnPin', 'btnCopyImage', 'btnExport',
         'measureOverlayCv', 'roiStatsBox', 'roiStatsTitle', 'roiStatsBody', 'roiCopyBtn', 'profileCv',
         'canvasWrap', 'previewCv', 'viewportCv',
         'pcCv', 'pcOverlayCv', 'pcControls', 'pcColorMode', 'pcPointSize', 'pcViewXY', 'pcViewXZ', 'pcViewYZ', 'pcGridBtn', 'pcOrthoBtn', 'pcBboxBtn', 'pcRulerBtn', 'pcResetBtn', 'pcPinBtn', 'pcExportBtn',
         'pixelOverlayCv', 'zoomLbl', 'pixelBar',
         'statusTxt', 'tooltip', 'contextMenu', 'ctxLinkView', 'ctxHistogram',
-        'ctxHeatmap', 'ctxPin', 'ctxExport',
+        'ctxHeatmap', 'ctxPin', 'ctxCopyImage', 'ctxExportRendered', 'ctxExport',
         'rawModeSwitch', 'modeSrgb', 'modeRaw', 'histPanel',
         'histCv', 'histTotal', 'histReadout', 'histLinear', 'histLog',
-        'resizeHandle', 'watchInp', 'watchAddBtn', 'btnLoad', 'btnScan', 'btnRefresh',
+        'resizeHandle', 'watchInp', 'watchSuggestions', 'watchAddBtn', 'btnLoad', 'btnScan', 'btnRefresh',
         'btnClear', 'tabLocals', 'tabWatch', 'watchInputArea'
     ];
     for (const id of ids) { elements.set(id, createMockElement('div', id)); }
@@ -190,7 +192,11 @@ function bootWebviewHarness() {
     };
     global.window = mockWindow;
     global.document = mockDocument;
-    global.acquireVsCodeApi = () => ({ postMessage: msg => posted.push(msg) });
+    global.acquireVsCodeApi = () => ({
+        postMessage: msg => posted.push(msg),
+        getState: () => persistedState,
+        setState: state => { persistedState = state; }
+    });
     global.getComputedStyle = () => ({ getPropertyValue: () => '' });
     global.requestAnimationFrame = () => 1;
     global.cancelAnimationFrame = () => {};
@@ -207,6 +213,7 @@ function bootWebviewHarness() {
     return {
         elements,
         posted,
+        getPersistedState: () => persistedState,
         sendMessage: data => mockWindow.dispatch('message', { data }),
         dispatchWindow: (type, event = {}) => mockWindow.dispatch(type, event),
         cleanup: () => Object.assign(global, saved)
@@ -584,6 +591,54 @@ try {
         });
         assert.equal(harness.elements.get('profileCv').style.display, 'block', 'profileCv must appear after lazy ruler response');
         console.log('  PASS: Window/Level controls and lazy DAP ROI/ruler mouseup flow pass');
+
+        // Watch suggestions datalist includes operators + scanned variable names.
+        const suggestionValues = harness.elements.get('watchSuggestions').children.map(el => el.value);
+        assert(suggestionValues.some(v => v.startsWith('@slice(')), 'watchSuggestions must include @slice operator');
+        assert(suggestionValues.some(v => v.startsWith('@grid(')), 'watchSuggestions must include @grid operator');
+        assert(suggestionValues.includes('big_f32'), 'watchSuggestions must include scanned image variable name');
+
+        // Per-image display options + Reset button + rendered PNG export + graceful copy fallback.
+        const imgOne = { ...rawA, id: 'img_p1', name: 'p1' };
+        const imgTwo = { ...rawA, id: 'img_p2', name: 'p2' };
+        harness.sendMessage({ type: 'updateImages', images: [imgOne, imgTwo] });
+        harness.elements.get('imgList').children.find(el => el.dataset.id === 'img_p1').dispatch('click');
+        harness.elements.get('imgColormap').value = 'magma';
+        harness.elements.get('imgColormap').dispatch('change');
+        harness.elements.get('imgList').children.find(el => el.dataset.id === 'img_p2').dispatch('click');
+        assert.equal(harness.elements.get('imgColormap').value, 'none', 'switching to unconfigured image must use default colormap');
+        harness.elements.get('imgList').children.find(el => el.dataset.id === 'img_p1').dispatch('click');
+        assert.equal(harness.elements.get('imgColormap').value, 'magma', 'switching back must restore per-image colormap');
+        harness.elements.get('btnResetDisplay').dispatch('click');
+        assert.equal(harness.elements.get('imgColormap').value, 'none', 'Reset must restore default colormap');
+
+        harness.elements.get('ctxExportRendered').dispatch('click');
+        const renderedExport = harness.posted.find(m => m.type === 'exportRenderedPng' && m.id === 'img_p1');
+        assert(renderedExport && renderedExport.pngBase64 === 'iVBORw0KGgo=', 'ctxExportRendered must post exportRenderedPng');
+
+        harness.elements.get('btnCopyImage').dispatch('click');
+        assert(harness.elements.get('statusTxt').textContent.length > 0, 'btnCopyImage must report status when clipboard API is absent');
+
+        const savedState = harness.getPersistedState();
+        assert(savedState && savedState.displayOptions, 'vscode.setState must persist displayOptions');
+        const restored = bootWebviewHarness({
+            sidebarWidth: 320,
+            currentTab: 'watch',
+            histScale: 'log',
+            linkView: true,
+            pointCloudOptions: { showBounds: true, showGrid: false, ortho: true }
+        });
+        try {
+            assert.equal(restored.elements.get('sidebar').style.width, '320px');
+            assert.equal(restored.elements.get('tabWatch').classList.contains('active'), true);
+            assert.equal(restored.elements.get('histLog').classList.contains('active'), true);
+            assert.equal(restored.elements.get('pcBboxBtn').classList.contains('active'), true);
+            assert.equal(restored.elements.get('pcGridBtn').classList.contains('active'), false);
+            assert.equal(restored.elements.get('pcOrthoBtn').classList.contains('active'), true);
+        } finally {
+            restored.cleanup();
+        }
+        console.log('  PASS: state persistence, per-image options/reset, watch autocomplete, and rendered PNG export/copy pass');
     } finally {
         global.Image = previousImageCtor;
     }

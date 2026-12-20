@@ -26,6 +26,14 @@ import {
 } from './imageRenderer';
 import { renderMeasureOverlay } from './measureOverlay';
 import { createPointCloudRenderer, drawPointCloudThumbnail } from './pointCloudRenderer';
+import {
+    capPerImageMap,
+    cloneDisplayOptions,
+    DEFAULT_DISPLAY_OPTIONS,
+    loadPersistedState,
+    savePersistedState,
+    serializePerImageOptions
+} from './statePersistence';
 import { createThumbnailLoader, drawPackedThumbnail } from './thumbnailLoader';
 import type {
     ChannelMode,
@@ -63,6 +71,25 @@ function hasDefaultDisplayOptions(opts: DisplayOptions): boolean {
         opts.toneCurve === 'linear' &&
         opts.gamma === 1;
 }
+
+const WATCH_OPERATOR_SUGGESTIONS: readonly string[] = [
+    '@mem(ptr, float32, 1, width, height)',
+    '@diff(a, b)',
+    '@absdiff(a, b)',
+    '@band(img, 0)',
+    '@norm(img)',
+    '@clamp(img, 0, 255)',
+    '@thresh(img, 128)',
+    '@flip(img, h)',
+    '@rot90(img)',
+    '@rot180(img)',
+    '@rot270(img)',
+    '@crop(img, x, y, w, h)',
+    '@overlay(img, mask, 0.5)',
+    '@slice(tensor, 0)',
+    '@grid(tensor, 4, 16)',
+    '@pc(points)'
+];
 
 interface DecodedFileMeta {
     width: number;
@@ -109,9 +136,11 @@ const btnHistogram = byId<HTMLButtonElement>('btnHistogram');
 const imgOrderOverride = byId<HTMLSelectElement>('imgOrderOverride');
 const imgValueFmt = byId<HTMLSelectElement>('imgValueFmt');
 const imgMeasureTool = byId<HTMLSelectElement>('imgMeasureTool');
+const btnResetDisplay = byId<HTMLButtonElement>('btnResetDisplay');
 const btnActualSize = byId<HTMLButtonElement>('btnActualSize');
 const btnFit = byId<HTMLButtonElement>('btnFit');
 const btnPin = byId<HTMLButtonElement>('btnPin');
+const btnCopyImage = byId<HTMLButtonElement>('btnCopyImage');
 const btnExport = byId<HTMLButtonElement>('btnExport');
 const rawModeSwitch = byId<HTMLDivElement>('rawModeSwitch');
 const modeSrgb = byId<HTMLButtonElement>('modeSrgb');
@@ -156,11 +185,14 @@ const ctxLinkView = byId<HTMLDivElement>('ctxLinkView');
 const ctxHistogram = byId<HTMLDivElement>('ctxHistogram');
 const ctxHeatmap = byId<HTMLDivElement>('ctxHeatmap');
 const ctxPin = byId<HTMLDivElement>('ctxPin');
+const ctxCopyImage = byId<HTMLDivElement>('ctxCopyImage');
+const ctxExportRendered = byId<HTMLDivElement>('ctxExportRendered');
 const ctxExport = byId<HTMLDivElement>('ctxExport');
 const tabLocals = byId<HTMLButtonElement>('tabLocals');
 const tabWatch = byId<HTMLButtonElement>('tabWatch');
 const watchInputArea = byId<HTMLDivElement>('watchInputArea');
 const watchInp = byId<HTMLInputElement>('watchInp');
+const watchSuggestions = byId<HTMLDataListElement>('watchSuggestions');
 const watchAddBtn = byId<HTMLButtonElement>('watchAddBtn');
 const resizeHandle = byId<HTMLDivElement>('resizeHandle');
 const btnLoad = byId<HTMLButtonElement>('btnLoad');
@@ -239,27 +271,71 @@ function loadEncodedImage(item: ImageVisualization, onReady: (img: HTMLImageElem
     img.src = dataUrl;
 }
 
-let linkView = false;
-const linkedViews = new Map<string, ViewState>();
-let histogramEnabled = false;
-let rgbHistogramEnabled = false;
-let histScale: HistogramScale = 'linear';
-let histogramView: HistogramView | null = null;
+const initialState = loadPersistedState(vscode);
+let sidebarWidth = initialState.sidebarWidth ?? 260;
+if (initialState.sidebarWidth) {
+    sidebar.style.width = `${sidebarWidth}px`;
+}
+if (initialState.currentTab) {
+    currentTab = initialState.currentTab;
+    tabLocals.classList.toggle('active', currentTab === 'locals');
+    tabWatch.classList.toggle('active', currentTab === 'watch');
+    setDisplay(watchInputArea, currentTab === 'watch' ? 'block' : 'none');
+}
 
-const displayOptions: DisplayOptions = {
-    channelMode: 'all',
-    colormap: 'none',
-    channelOrderOverride: 'auto',
-    autoContrast: false,
-    clipHighlight: false,
-    nanHighlight: true,
-    rangeMode: 'auto',
-    rangeMin: null,
-    rangeMax: null,
-    toneCurve: 'linear',
-    gamma: 1,
-    valueFormat: 'dec'
-};
+let linkView = initialState.linkView ?? false;
+const linkedViews = new Map<string, ViewState>();
+let histogramEnabled = initialState.histogramEnabled ?? false;
+let rgbHistogramEnabled = initialState.rgbHistogramEnabled ?? false;
+let histScale: HistogramScale = initialState.histScale ?? 'linear';
+let histogramView: HistogramView | null = null;
+const perImageDisplayOptions = new Map<string, DisplayOptions>(
+    initialState.perImageDisplayOptions ? Object.entries(initialState.perImageDisplayOptions) : []
+);
+const initialPointCloudOptions = initialState.pointCloudOptions ?? { showBounds: false, showGrid: true, ortho: false };
+
+const displayOptions: DisplayOptions = initialState.displayOptions
+    ? cloneDisplayOptions(initialState.displayOptions)
+    : { ...DEFAULT_DISPLAY_OPTIONS };
+
+function persistUiState(): void {
+    savePersistedState(vscode, {
+        sidebarWidth,
+        currentTab,
+        linkView,
+        histScale,
+        histogramEnabled,
+        rgbHistogramEnabled,
+        displayOptions: cloneDisplayOptions(displayOptions),
+        perImageDisplayOptions: serializePerImageOptions(perImageDisplayOptions),
+        pointCloudOptions: {
+            showBounds: pointCloudRenderer.getShowBounds(),
+            showGrid: pointCloudRenderer.getShowGrid(),
+            ortho: pointCloudRenderer.getOrtho()
+        }
+    });
+}
+
+function refreshWatchSuggestions(): void {
+    const seen = new Set<string>();
+    const options: string[] = [];
+    for (const tpl of WATCH_OPERATOR_SUGGESTIONS) {
+        seen.add(tpl);
+        options.push(tpl);
+    }
+    for (const item of items) {
+        if (item.source === 'scan' && item.name && !seen.has(item.name)) {
+            seen.add(item.name);
+            options.push(item.name);
+        }
+    }
+    watchSuggestions.innerHTML = '';
+    for (const value of options) {
+        const opt = document.createElement('option');
+        opt.value = value;
+        watchSuggestions.appendChild(opt);
+    }
+}
 
 interface LazyMeasureBuffer {
     imageId: string;
@@ -494,6 +570,12 @@ const pointCloudRenderer = createPointCloudRenderer({
     sizeInput: pcPointSize,
     resetBtn: pcResetBtn
 });
+pointCloudRenderer.setShowBounds(initialPointCloudOptions.showBounds);
+pointCloudRenderer.setShowGrid(initialPointCloudOptions.showGrid);
+pointCloudRenderer.setOrtho(initialPointCloudOptions.ortho);
+pcBboxBtn.classList.toggle('active', initialPointCloudOptions.showBounds);
+pcGridBtn.classList.toggle('active', initialPointCloudOptions.showGrid);
+pcOrthoBtn.classList.toggle('active', initialPointCloudOptions.ortho);
 
 function imageCoordToScreen(ix: number, iy: number): { x: number; y: number } {
     const item = getSelectedItem();
@@ -699,6 +781,7 @@ function setHistogramScale(scale: HistogramScale): void {
     if (histogramView && shouldShowHistogram()) {
         drawHistogramCanvas(histCv, histogramView, histScale, histogramView.hoverBin, histReadout);
     }
+    persistUiState();
 }
 
 function syncToolbarButtons(): void {
@@ -773,6 +856,45 @@ function drawPixelGridOverlay(): void {
     ctx.strokeStyle = 'rgba(232,232,232,0.5)';
     ctx.lineWidth = 1;
     ctx.stroke();
+
+    const cached = imageRgbaCache.get(item.id);
+    if (!cached) { return; }
+    const fontSize = Math.max(9, Math.min(12, Math.floor(fileCanvas.scale / 5)));
+    const lineHeight = fontSize + 1;
+    const labelHeight = 3 * lineHeight + 4;
+    if (fileCanvas.scale < Math.max(42, labelHeight + 6)) { return; }
+    ctx.font = `${fontSize}px Consolas, "Courier New", monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const labelWidth = Math.ceil(ctx.measureText('255').width) + 8;
+    const fmt = displayOptions.valueFormat;
+    for (let y = y0; y < y1; y++) {
+        if (y < 0 || y >= cached.height) { continue; }
+        for (let x = x0; x < x1; x++) {
+            if (x < 0 || x >= cached.width) { continue; }
+            const sx = Math.round(fileCanvas.ox + x * fileCanvas.scale);
+            const sy = Math.round(fileCanvas.oy + y * fileCanvas.scale);
+            const sw = Math.round(fileCanvas.ox + (x + 1) * fileCanvas.scale) - sx;
+            const sh = Math.round(fileCanvas.oy + (y + 1) * fileCanvas.scale) - sy;
+            if (labelWidth + 6 > sw || labelHeight + 6 > sh) { continue; }
+            const base = (y * cached.width + x) * 4;
+            const values = [cached.rgba[base], cached.rgba[base + 1], cached.rgba[base + 2]];
+            const labelX = Math.round(sx + (sw - labelWidth) / 2);
+            const labelY = Math.round(sy + (sh - labelHeight) / 2);
+            ctx.fillStyle = 'rgba(238,238,238,0.72)';
+            ctx.fillRect(labelX, labelY, labelWidth, labelHeight);
+            ctx.strokeStyle = 'rgba(20,20,20,0.32)';
+            ctx.strokeRect(labelX + 0.5, labelY + 0.5, labelWidth - 1, labelHeight - 1);
+            ctx.fillStyle = 'rgba(12,12,12,0.96)';
+            for (let i = 0; i < 3; i++) {
+                ctx.fillText(
+                    formatSampleValue(values[i], 'uint8', fmt),
+                    labelX + labelWidth / 2,
+                    labelY + 2 + lineHeight * (i + 0.5)
+                );
+            }
+        }
+    }
 }
 
 function fitFileCanvas(): void {
@@ -942,6 +1064,8 @@ function showItem(item: VisualizationItem | null): void {
     }
 
     showRawModeButtons(item);
+    const savedPerImage = perImageDisplayOptions.get(item.id);
+    Object.assign(displayOptions, savedPerImage ? cloneDisplayOptions(savedPerImage) : DEFAULT_DISPLAY_OPTIONS);
     measureDrag = null;
     clearLazyMeasure();
     updateMeasureOverlay();
@@ -1245,6 +1369,7 @@ function switchTab(tab: 'locals' | 'watch'): void {
     tabWatch.classList.toggle('active', tab === 'watch');
     setDisplay(watchInputArea, tab === 'watch' ? 'block' : 'none');
     renderList();
+    persistUiState();
 }
 
 function addWatchFromInput(): void {
@@ -1262,13 +1387,133 @@ function addWatchFromInput(): void {
 function applyDisplayOptions(): void {
     syncToolbarButtons();
     const item = getSelectedItem();
-    if (!item || item.kind !== 'image') { return; }
-    if (usesViewport(item)) {
-        viewportRenderer.setDisplayOptions(displayOptions);
-    } else {
-        redrawActiveFileCanvas();
+    if (item && item.kind === 'image') {
+        perImageDisplayOptions.set(item.id, cloneDisplayOptions(displayOptions));
+        capPerImageMap(perImageDisplayOptions);
+        if (usesViewport(item)) {
+            viewportRenderer.setDisplayOptions(displayOptions);
+        } else {
+            redrawActiveFileCanvas();
+        }
+        updateMeasureOverlay();
     }
-    updateMeasureOverlay();
+    persistUiState();
+}
+
+function captureRenderedPngCanvas(): { item: VisualizationItem; canvas: HTMLCanvasElement } | null {
+    const item = getSelectedItem();
+    if (!item || item.kind === 'watchStatus') { return null; }
+
+    if (item.kind === 'pointCloud') {
+        const w = Math.max(1, pcCv.width || previewPane.clientWidth || 640);
+        const h = Math.max(1, pcCv.height || previewPane.clientHeight || 480);
+        const out = document.createElement('canvas');
+        out.width = w;
+        out.height = h;
+        const ctx = out.getContext('2d');
+        if (!ctx) { return null; }
+        ctx.drawImage(pcCv, 0, 0, w, h);
+        if (pcOverlayCv.width > 0 && pcOverlayCv.height > 0) {
+            ctx.drawImage(pcOverlayCv, 0, 0, w, h);
+        }
+        return { item, canvas: out };
+    }
+
+    if (usesViewport(item)) {
+        const meta = getEffectiveMeta(item);
+        const raw = viewportRenderer.getRawBuffer();
+        if (raw && meta.width > 0 && meta.height > 0) {
+            const out = document.createElement('canvas');
+            out.width = meta.width;
+            out.height = meta.height;
+            const ctx = out.getContext('2d');
+            if (!ctx) { return null; }
+            const pixels = ctx.createImageData(meta.width, meta.height);
+            fillRgbaWithOptions(pixels.data, raw, meta.channels, meta.channelOrder, meta.dtype, displayOptions);
+            ctx.putImageData(pixels, 0, 0);
+            return { item, canvas: out };
+        }
+        const overview = viewportRenderer.getOverviewCanvas();
+        if (overview && overview.width > 0 && overview.height > 0) {
+            const out = document.createElement('canvas');
+            out.width = overview.width;
+            out.height = overview.height;
+            const ctx = out.getContext('2d');
+            if (!ctx) { return null; }
+            ctx.drawImage(overview, 0, 0);
+            return { item, canvas: out };
+        }
+        const out = document.createElement('canvas');
+        out.width = Math.max(1, viewportCv.width || 1);
+        out.height = Math.max(1, viewportCv.height || 1);
+        const ctx = out.getContext('2d');
+        if (!ctx) { return null; }
+        ctx.drawImage(viewportCv, 0, 0);
+        return { item, canvas: out };
+    }
+
+    if (!fileCanvas.loaded || previewCv.width <= 0 || previewCv.height <= 0) { return null; }
+    const out = document.createElement('canvas');
+    out.width = previewCv.width;
+    out.height = previewCv.height;
+    const ctx = out.getContext('2d');
+    if (!ctx) { return null; }
+    ctx.drawImage(previewCv, 0, 0);
+    return { item, canvas: out };
+}
+
+function canvasToPngDataUrl(canvas: HTMLCanvasElement): string | null {
+    if (typeof canvas.toDataURL === 'function') {
+        const url = canvas.toDataURL('image/png');
+        if (url && url.startsWith('data:image/png;base64,')) {
+            return url;
+        }
+    }
+    return null;
+}
+
+function exportActiveRenderedPng(): void {
+    const captured = captureRenderedPngCanvas();
+    if (!captured) {
+        statusTxt.textContent = 'Nothing rendered to export.';
+        return;
+    }
+    const url = canvasToPngDataUrl(captured.canvas);
+    if (!url) {
+        statusTxt.textContent = 'Rendered PNG encoding unavailable.';
+        return;
+    }
+    const pngBase64 = url.slice('data:image/png;base64,'.length);
+    vscode.postMessage({ type: 'exportRenderedPng', id: captured.item.id, pngBase64 });
+}
+
+function copyActiveRenderedImage(): void {
+    const captured = captureRenderedPngCanvas();
+    if (!captured) {
+        statusTxt.textContent = 'Nothing rendered to copy.';
+        return;
+    }
+    const nav = typeof navigator !== 'undefined' ? navigator : undefined;
+    const canWriteClipboard = Boolean(
+        nav?.clipboard &&
+        typeof nav.clipboard.write === 'function' &&
+        typeof ClipboardItem !== 'undefined' &&
+        typeof captured.canvas.toBlob === 'function'
+    );
+    if (!canWriteClipboard) {
+        statusTxt.textContent = 'Clipboard image copy unavailable; use Export Rendered PNG.';
+        return;
+    }
+    captured.canvas.toBlob(blob => {
+        if (!blob) {
+            statusTxt.textContent = 'Failed to encode PNG for clipboard.';
+            return;
+        }
+        nav!.clipboard.write([new ClipboardItem({ 'image/png': blob })]).then(
+            () => { statusTxt.textContent = 'Copied rendered PNG to clipboard.'; },
+            () => { statusTxt.textContent = 'Clipboard write denied; use Export Rendered PNG.'; }
+        );
+    }, 'image/png');
 }
 
 function hideContextMenu(): void {
@@ -1354,9 +1599,15 @@ function updateItems(nextItems: VisualizationItem[]): void {
             rawBytesCache.delete(id);
         }
     }
+    for (const id of perImageDisplayOptions.keys()) {
+        if (!validIds.has(id)) {
+            perImageDisplayOptions.delete(id);
+        }
+    }
     thumbnailLoader.prune(validIds, changedIds);
 
     items = nextItems;
+    refreshWatchSuggestions();
 
     const currentSelected = getSelectedItem();
     if (!currentSelected) {
@@ -1504,6 +1755,7 @@ btnHistogram.addEventListener('click', () => {
     }
     syncToolbarButtons();
     refreshHistogram();
+    persistUiState();
 });
 imgOrderOverride.addEventListener('change', () => {
     displayOptions.channelOrderOverride = imgOrderOverride.value as ChannelOrderOverride;
@@ -1521,6 +1773,14 @@ imgMeasureTool.addEventListener('change', () => {
         clearLazyMeasure();
         updateMeasureOverlay();
     }
+});
+btnResetDisplay.addEventListener('click', () => {
+    Object.assign(displayOptions, DEFAULT_DISPLAY_OPTIONS);
+    const item = getSelectedItem();
+    if (item && item.kind === 'image') {
+        perImageDisplayOptions.delete(item.id);
+    }
+    applyDisplayOptions();
 });
 btnActualSize.addEventListener('click', () => {
     const item = getSelectedItem();
@@ -1554,6 +1814,7 @@ btnPin.addEventListener('click', () => {
         mode: item.kind === 'image' ? getDisplayMode(item) : undefined
     });
 });
+btnCopyImage.addEventListener('click', () => copyActiveRenderedImage());
 btnExport.addEventListener('click', () => {
     const item = getSelectedItem();
     if (!item || item.kind === 'watchStatus') { return; }
@@ -1583,16 +1844,19 @@ pcGridBtn.addEventListener('click', () => {
     const next = !pointCloudRenderer.getShowGrid();
     pointCloudRenderer.setShowGrid(next);
     pcGridBtn.classList.toggle('active', next);
+    persistUiState();
 });
 pcOrthoBtn.addEventListener('click', () => {
     const next = !pointCloudRenderer.getOrtho();
     pointCloudRenderer.setOrtho(next);
     pcOrthoBtn.classList.toggle('active', next);
+    persistUiState();
 });
 pcBboxBtn.addEventListener('click', () => {
     const next = !pointCloudRenderer.getShowBounds();
     pointCloudRenderer.setShowBounds(next);
     pcBboxBtn.classList.toggle('active', next);
+    persistUiState();
 });
 pcRulerBtn.addEventListener('click', () => {
     const next = !pointCloudRenderer.getRulerMode();
@@ -1659,6 +1923,7 @@ ctxLinkView.addEventListener('click', () => {
         }
     }
     syncToolbarButtons();
+    persistUiState();
     hideContextMenu();
 });
 ctxHistogram.addEventListener('click', () => {
@@ -1669,6 +1934,7 @@ ctxHistogram.addEventListener('click', () => {
     }
     syncToolbarButtons();
     refreshHistogram();
+    persistUiState();
     hideContextMenu();
 });
 ctxHeatmap.addEventListener('click', () => {
@@ -1677,12 +1943,15 @@ ctxHeatmap.addEventListener('click', () => {
     syncToolbarButtons();
     const item = getSelectedItem();
     if (item && item.kind === 'image') {
+        perImageDisplayOptions.set(item.id, cloneDisplayOptions(displayOptions));
+        capPerImageMap(perImageDisplayOptions);
         if (usesViewport(item)) {
             viewportRenderer.setHeatmap(nextJet);
         } else {
             redrawActiveFileCanvas();
         }
     }
+    persistUiState();
     hideContextMenu();
 });
 ctxPin.addEventListener('click', () => {
@@ -1694,6 +1963,14 @@ ctxPin.addEventListener('click', () => {
             mode: item.kind === 'image' ? getDisplayMode(item) : undefined
         });
     }
+    hideContextMenu();
+});
+ctxCopyImage.addEventListener('click', () => {
+    copyActiveRenderedImage();
+    hideContextMenu();
+});
+ctxExportRendered.addEventListener('click', () => {
+    exportActiveRenderedPng();
     hideContextMenu();
 });
 ctxExport.addEventListener('click', () => {
@@ -1848,6 +2125,7 @@ resizeHandle.addEventListener('mousedown', event => {
 window.addEventListener('mousemove', event => {
     if (resizingSidebar) {
         const nextWidth = Math.max(150, Math.min(500, event.clientX));
+        sidebarWidth = nextWidth;
         sidebar.style.width = `${nextWidth}px`;
         return;
     }
@@ -1866,6 +2144,7 @@ window.addEventListener('mouseup', () => {
     if (resizingSidebar) {
         resizingSidebar = false;
         resizeHandle.classList.remove('active');
+        persistUiState();
     }
     if (measuring) {
         measuring = false;
@@ -2002,4 +2281,9 @@ if (typeof ResizeObserver !== 'undefined') {
     histObserver.observe(histPanel);
 }
 
+histLinear.classList.toggle('active', histScale === 'linear');
+histLinear.setAttribute('aria-pressed', String(histScale === 'linear'));
+histLog.classList.toggle('active', histScale === 'log');
+histLog.setAttribute('aria-pressed', String(histScale === 'log'));
+refreshWatchSuggestions();
 syncToolbarButtons();

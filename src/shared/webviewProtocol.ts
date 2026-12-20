@@ -50,4 +50,5 @@ export type WebviewToExtensionMessage =
     }
     | { type: 'pinItem'; id: string; mode?: DisplayMode }
     | { type: 'exportItem'; id: string; mode?: DisplayMode }
+    | { type: 'exportRenderedPng'; id: string; pngBase64: string }
     | { type: 'copyText'; text: string };

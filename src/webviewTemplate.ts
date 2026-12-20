@@ -37,10 +37,28 @@ function getBody(): string {
 
     <div class="watch-input-area" id="watchInputArea" hidden>
       <div class="watch-row">
-        <input class="watch-inp" id="watchInp" type="text"
+        <input class="watch-inp" id="watchInp" type="text" list="watchSuggestions"
                placeholder="Variable, @mem(...), @diff(a,b), @pc(expr)...">
         <button class="watch-add" id="watchAddBtn" type="button">+ Add</button>
       </div>
+      <datalist id="watchSuggestions">
+        <option value="@mem(ptr, float32, 1, width, height)"></option>
+        <option value="@diff(a, b)"></option>
+        <option value="@absdiff(a, b)"></option>
+        <option value="@band(img, 0)"></option>
+        <option value="@norm(img)"></option>
+        <option value="@clamp(img, 0, 255)"></option>
+        <option value="@thresh(img, 128)"></option>
+        <option value="@flip(img, h)"></option>
+        <option value="@rot90(img)"></option>
+        <option value="@rot180(img)"></option>
+        <option value="@rot270(img)"></option>
+        <option value="@crop(img, x, y, w, h)"></option>
+        <option value="@overlay(img, mask, 0.5)"></option>
+        <option value="@slice(tensor, 0)"></option>
+        <option value="@grid(tensor, 4, 16)"></option>
+        <option value="@pc(points)"></option>
+      </datalist>
     </div>
 
     <div class="sidebar-filter">
@@ -111,9 +129,11 @@ function getBody(): string {
         <option value="roi">ROI</option>
         <option value="ruler">Ruler</option>
       </select>
+      <button id="btnResetDisplay" type="button" title="Reset display options for this image">Reset</button>
       <button id="btnActualSize" type="button" title="1:1 Actual size (1)">1:1</button>
       <button id="btnFit" type="button" title="Fit to view (F)">Fit</button>
       <button id="btnPin" type="button" title="Pin frozen snapshot">Pin</button>
+      <button id="btnCopyImage" type="button" title="Copy rendered PNG to clipboard">Copy</button>
       <button id="btnExport" type="button" title="Export PNG or NPY">Export</button>
     </div>
     <div class="raw-mode-switch" id="rawModeSwitch" hidden role="group" aria-label="DNG display mode">
@@ -185,6 +205,12 @@ function getBody(): string {
   </div>
   <div id="ctxPin" class="ctx-item" title="Pin a frozen snapshot to Locals">
     <span class="check"></span><span>Pin Snapshot</span>
+  </div>
+  <div id="ctxCopyImage" class="ctx-item" title="Copy rendered view as PNG to clipboard">
+    <span class="check"></span><span>Copy Rendered Image</span>
+  </div>
+  <div id="ctxExportRendered" class="ctx-item" title="Save rendered view (with colormap/window/overlays) as PNG">
+    <span class="check"></span><span>Export Rendered PNG...</span>
   </div>
   <div id="ctxExport" class="ctx-item" title="Export image (PNG/NPY) or point cloud (PLY)">
     <span class="check"></span><span>Export...</span>
