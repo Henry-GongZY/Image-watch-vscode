@@ -19,13 +19,22 @@ class GdbDapTransport {
         this.pending = new Map();
         this.eventQueue = [];
         this.eventWaiters = [];
+        this.recentEvents = [];
+        this.stderrChunks = [];
         this.buf = Buffer.alloc(0);
         this.proc = spawn(
             'gdb',
-            ['-q', '-i=dap', '--nx', '-iex', 'set debuginfod enabled off', '-iex', 'set pagination off', '-iex', 'set confirm off'],
+            [
+                '-q', '-i=dap', '--nx',
+                '-iex', 'set debuginfod enabled off',
+                '-iex', 'set pagination off',
+                '-iex', 'set confirm off',
+                '-iex', 'set breakpoint pending on'
+            ],
             { stdio: ['pipe', 'pipe', 'pipe'] }
         );
         this.proc.stdout.on('data', chunk => this.onData(chunk));
+        this.proc.stderr.on('data', chunk => this.stderrChunks.push(chunk.toString('utf8')));
         this.proc.on('exit', () => {
             for (const [, p] of this.pending) { p.reject(new Error('gdb exited')); }
             this.pending.clear();
@@ -57,6 +66,8 @@ class GdbDapTransport {
                     }
                 }
             } else if (msg.type === 'event') {
+                this.recentEvents.push(msg);
+                if (this.recentEvents.length > 30) { this.recentEvents.shift(); }
                 updateDebugSessionState(this.sessionId, msg);
                 const idx = this.eventWaiters.findIndex(w => w.pred(msg));
                 if (idx >= 0) {
@@ -68,6 +79,12 @@ class GdbDapTransport {
                 }
             }
         }
+    }
+
+    formatDiagnostics() {
+        const stderr = this.stderrChunks.join('').trim();
+        const events = this.recentEvents.map(ev => `${ev.event}: ${JSON.stringify(ev.body ?? {})}`).join('\n  ');
+        return `GDB stderr:\n${stderr || '<empty>'}\nRecent DAP events:\n  ${events || '<none>'}`;
     }
 
     send(cmd, args = {}, timeoutMs = 15000) {
@@ -100,6 +117,9 @@ class GdbDapTransport {
     }
 
     async disconnect() {
+        for (const waiter of this.eventWaiters.splice(0, this.eventWaiters.length)) {
+            clearTimeout(waiter.timer);
+        }
         try { await this.send('disconnect', { terminateDebuggee: true }, 2000); } catch { /* ignore */ }
         try { this.proc.kill('SIGKILL'); } catch { /* ignore */ }
     }
@@ -141,13 +161,31 @@ async function main() {
         });
         await initEv;
 
-        const entryStopP = transport.waitFor('stopped', m => m.body?.reason !== 'function call');
-        await transport.send('launch', { program: binPath, cwd: tmpDir, stopAtBeginningOfMainSubprogram: true });
-        const entryStop = await entryStopP;
-        await transport.send('setBreakpoints', { source: { path: SRC }, breakpoints: [{ line: bpLine }] });
-        await transport.send('configurationDone');
-        await transport.send('continue', { threadId: entryStop.body?.threadId ?? 1 });
-        await transport.waitFor('stopped', m => m.body?.reason !== 'function call');
+        // Compatible with both GDB <= 16 (which starts executing on `launch`) and
+        // GDB >= 17 (which waits for `configurationDone` before running).
+        try {
+            await transport.send('setBreakpoints', { source: { path: SRC }, breakpoints: [{ line: bpLine }] });
+        } catch {
+            // Will retry immediately after `launch`.
+        }
+        const bpStopP = transport.waitFor('stopped', m => m.body?.reason !== 'function call');
+        await transport.send('launch', { program: binPath, cwd: tmpDir, stopAtBeginningOfMainSubprogram: false });
+        try {
+            await transport.send('setBreakpoints', { source: { path: SRC }, breakpoints: [{ line: bpLine }] });
+        } catch (err) {
+            if (!String(err?.message ?? err).includes('notStopped')) { throw err; }
+        }
+        try {
+            await transport.send('configurationDone');
+        } catch (err) {
+            if (!String(err?.message ?? err).includes('notStopped')) { throw err; }
+        }
+        let stopEv = await bpStopP;
+        if (stopEv.body?.reason === 'entry') {
+            const nextStopP = transport.waitFor('stopped', m => m.body?.reason !== 'function call');
+            await transport.send('continue', { threadId: stopEv.body?.threadId ?? 1 });
+            stopEv = await nextStopP;
+        }
         vscode.debug.activeStackItem = undefined;
 
         console.log('\n[CI C++ GDB Smoke] scanning frame variables and evaluating watch operators');
@@ -219,6 +257,17 @@ async function main() {
         console.log('  PASS: @overlay(@mem(...), @mem(...), 0.5)');
 
         console.log('\nCI C++ GDB smoke tests: 9 passed, 0 failed');
+    } catch (err) {
+        try {
+            const gdbVersion = execFileSync('gdb', ['--version'], { encoding: 'utf8' }).split(/\r?\n/)[0];
+            console.error(`[CI C++ GDB Smoke] ${gdbVersion}`);
+        } catch {
+            // Ignore if gdb version lookup fails.
+        }
+        if (transport) {
+            console.error(transport.formatDiagnostics());
+        }
+        throw err;
     } finally {
         if (transport) { await transport.disconnect(); }
         stopDebugSession(sessionId);
