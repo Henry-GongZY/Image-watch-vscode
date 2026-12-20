@@ -2,7 +2,7 @@ import { createHash } from 'crypto';
 import { ChannelOrder, DapImageDataSource, NativeScalarFormat, ScalarType } from '../../core/visualization';
 import { DapClient } from '../../debug/dapClient';
 import { readRawNativeMemoryRegion } from '../../debug/imageRegion';
-import { isFloatNativeFormat, convertNativePixels, shouldScaleFloatTo255 } from '../../debug/nativeScalar';
+import { isFloatNativeFormat, convertNativePixels, formatFloatHealthWarning, shouldScaleFloatTo255 } from '../../debug/nativeScalar';
 import { DapVariable } from '../../debug/types';
 import { ExtractionContext } from '../types';
 
@@ -255,7 +255,7 @@ function computeVectorRange(
     return null;
 }
 
-export async function fingerprintDirectNativeImage(
+export async function fingerprintDirectNativeImageWithHealth(
     dap: DapClient,
     width: number,
     height: number,
@@ -264,7 +264,7 @@ export async function fingerprintDirectNativeImage(
     channelOrder: ChannelOrder,
     nativeFormat: NativeScalarFormat,
     dataSource: DapImageDataSource
-): Promise<string | null> {
+): Promise<{ fingerprint: string; healthWarning: string } | null> {
     const stepX = Math.max(1, Math.ceil(width / MAX_SAMPLE_COLUMNS));
     const stepY = Math.max(1, Math.ceil(height / MAX_SAMPLE_ROWS));
     const sampleW = Math.ceil(width / stepX);
@@ -280,9 +280,33 @@ export async function fingerprintDirectNativeImage(
     if (isFloatNativeFormat(nativeFormat)) {
         dataSource.conversion = shouldScaleFloatTo255(rawSample, nativeFormat) ? 'scale-255-uint8' : 'clamp-uint8';
     }
+    const healthWarning = formatFloatHealthWarning(rawSample, nativeFormat);
     const displaySample = convertNativePixels(rawSample, nativeFormat, dataSource.conversion);
     const hash = createHash('sha256');
     hash.update(`${width}x${height}:${channels}:${displayDtype}:${channelOrder}:`);
     hash.update(displaySample);
-    return hash.digest('hex').slice(0, 24);
+    return { fingerprint: hash.digest('hex').slice(0, 24), healthWarning };
+}
+
+export async function fingerprintDirectNativeImage(
+    dap: DapClient,
+    width: number,
+    height: number,
+    channels: number,
+    displayDtype: ScalarType,
+    channelOrder: ChannelOrder,
+    nativeFormat: NativeScalarFormat,
+    dataSource: DapImageDataSource
+): Promise<string | null> {
+    const result = await fingerprintDirectNativeImageWithHealth(
+        dap,
+        width,
+        height,
+        channels,
+        displayDtype,
+        channelOrder,
+        nativeFormat,
+        dataSource
+    );
+    return result ? result.fingerprint : null;
 }

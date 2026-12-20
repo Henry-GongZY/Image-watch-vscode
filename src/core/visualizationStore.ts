@@ -81,6 +81,46 @@ export class VisualizationStore {
         }
     }
 
+    public renameWatchExpression(oldExpression: string, newExpression: string): boolean {
+        const oldNorm = oldExpression.trim();
+        const newNorm = newExpression.trim();
+        if (!oldNorm || !newNorm || oldNorm === newNorm || !this.watchExpressions.has(oldNorm)) {
+            return false;
+        }
+        if (this.watchExpressions.has(newNorm)) {
+            return false;
+        }
+
+        const nextWatches = new Set<string>();
+        for (const expr of this.watchExpressions) {
+            nextWatches.add(expr === oldNorm ? newNorm : expr);
+        }
+        this.watchExpressions.clear();
+        for (const expr of nextWatches) {
+            this.watchExpressions.add(expr);
+        }
+
+        const existingId = this.watchIds.get(oldNorm) ?? this.watchIdFor(oldNorm);
+        this.watchIds.delete(oldNorm);
+        this.watchIds.set(newNorm, existingId);
+
+        const oldKey = `watch:${oldNorm}`;
+        const newKey = `watch:${newNorm}`;
+        const nextItems = new Map<string, VisualizationItem>();
+        for (const [key, item] of this.items) {
+            if (key === oldKey) {
+                nextItems.set(newKey, { ...item, id: existingId, name: newNorm });
+            } else {
+                nextItems.set(key, item);
+            }
+        }
+        this.items.clear();
+        for (const [key, item] of nextItems) {
+            this.items.set(key, item);
+        }
+        return true;
+    }
+
     public setWatchStatus(expression: string, status: WatchStatus, error?: string): boolean {
         const normalized = expression.trim();
         if (!normalized || !this.watchExpressions.has(normalized)) { return false; }

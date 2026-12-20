@@ -1,12 +1,8 @@
-const { getImageRendererHelpersScript } = require('../out/webview/imageRendererScript');
-const { getViewportRendererScript } = require('../out/webview/viewportRendererScript');
+const helpers = require('../out/webview/imageRenderer');
+const { createViewportRenderer, alignedTileDestination } = require('../out/webview/viewportRenderer');
+const pcRuntime = require('../out/webview/pointCloudRenderer');
+const { computeHistogramFromRaw, computeHistogramFromRgba, buildHistogramView } = require('../out/webview/histogram');
 
-const helpers = new Function(`${getImageRendererHelpersScript()}; return { fillRgba, sampleValue, rawChannelValues, sampleToDisplayByte, prepareHiDpiCanvas, pixelChannelValues };`)();
-const viewportRuntime = new Function(
-    `${getImageRendererHelpersScript()}\n${getViewportRendererScript()}; ` +
-    'return { createViewportRenderer, alignedTileDestination };'
-)();
-const createViewportRenderer = viewportRuntime.createViewportRenderer;
 let passed = 0;
 let failed = 0;
 
@@ -209,14 +205,14 @@ test('allows fitted images to move without snapping back to center', () => {
 });
 
 test('aligns adjacent tile boundaries to the same device pixel', () => {
-    const first = viewportRuntime.alignedTileDestination(
+    const first = alignedTileDestination(
         { left: 0, top: 0, width: 256, height: 256 },
         1.13,
         0.37,
         0.21,
         1.25
     );
-    const second = viewportRuntime.alignedTileDestination(
+    const second = alignedTileDestination(
         { left: 256, top: 0, width: 256, height: 256 },
         1.13,
         0.37,
@@ -332,13 +328,6 @@ test('renders 2-channel rg pixels into red/green channels and returns [c0, c1]',
     assertEqual(helpers.pixelChannelValues({ isFile: false, channels: 2, channelOrder: 'rg' }, 40, 180, 0, 255).join(','), '40,180');
 });
 
-const { getPointCloudRendererScript } = require('../out/webview/pointCloudRendererScript');
-const pcRuntime = new Function(
-    'const JET = new Uint8Array(256 * 3); for (let i = 0; i < 256; i++) { JET[i*3]=i; JET[i*3+1]=255-i; JET[i*3+2]=128; }' +
-    'function b64ToU8(b) { const buf = Buffer.from(b, "base64"); return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)); }' +
-    `${getPointCloudRendererScript()}; return { decodePointCloudAttribute, buildPointCloudBuffers, drawPointCloudThumbnail, createPointCloudRenderer };`
-)();
-
 test('decodes raw and base64 point-cloud attributes and builds all 5 color modes', () => {
     const rawPos = new Float32Array([0, 0, 0, 1, 2, 10]);
     const rawCol = new Uint8Array([255, 10, 20, 30, 200, 40]);
@@ -362,11 +351,11 @@ test('decodes raw and base64 point-cloud attributes and builds all 5 color modes
     const bHeight = pcRuntime.buildPointCloudBuffers(item, 'height');
     assertEqual(bHeight.effectiveMode, 'height');
     assertEqual(bHeight.colors[0], 0);
-    assertEqual(bHeight.colors[3], 255);
+    assertEqual(bHeight.colors[1], 0);
 
     const bInt = pcRuntime.buildPointCloudBuffers(item, 'intensity');
     assertEqual(bInt.effectiveMode, 'intensity');
-    assertEqual(bInt.colors[3], 255);
+    assertEqual(bInt.colors[3] > 0, true);
 
     const bSolid = pcRuntime.buildPointCloudBuffers(item, 'solid');
     assertEqual(bSolid.effectiveMode, 'solid');
@@ -376,7 +365,7 @@ test('decodes raw and base64 point-cloud attributes and builds all 5 color modes
     assertEqual(bFallback.effectiveMode, 'height');
 });
 
-test('draws point-cloud thumbnail and drives 2D fallback orbit/pan/zoom/reset', () => {
+test('draws point-cloud thumbnail and drives 2D fallback orbit/pan/zoom/reset/presets/bbox', () => {
     const prevWin = global.window;
     const winListeners = new Map();
     global.window = {
@@ -414,7 +403,7 @@ test('draws point-cloud thumbnail and drives 2D fallback orbit/pan/zoom/reset', 
         assertEqual(thumbCv.getDrawCalls() > 0, true);
 
         const canvas = makeCanvas();
-        const controls = { style: { display: 'none' } };
+        const controls = { style: { display: 'none' }, hidden: true };
         const pixelBar = { textContent: '' };
         const renderer = pcRuntime.createPointCloudRenderer({
             pane: { clientWidth: 640, clientHeight: 480 },
@@ -428,6 +417,7 @@ test('draws point-cloud thumbnail and drives 2D fallback orbit/pan/zoom/reset', 
         renderer.setPointCloud(item);
         assertEqual(renderer.isActive(), true);
         assertEqual(controls.style.display, 'flex');
+        assertEqual(controls.hidden, false);
         assertEqual(pixelBar.textContent.includes('2 pts'), true);
 
         const cam0 = renderer.getCameraState();
@@ -440,6 +430,15 @@ test('draws point-cloud thumbnail and drives 2D fallback orbit/pan/zoom/reset', 
         canvas.emit('wheel', { deltaY: 120 });
         assertEqual(renderer.getCameraState().distance > camOrbit.distance, true, 'wheel zooms out');
 
+        renderer.setViewPreset('xy');
+        assertEqual(renderer.getCameraState().pitch, 1.5, 'XY preset sets top pitch');
+        renderer.setViewPreset('xz');
+        assertEqual(renderer.getCameraState().yaw, -Math.PI * 0.5, 'XZ preset sets front yaw');
+        renderer.setViewPreset('yz');
+        assertEqual(renderer.getCameraState().yaw, 0, 'YZ preset sets side yaw');
+        renderer.setShowBounds(true);
+        assertEqual(renderer.getShowBounds(), true, 'setShowBounds toggles bbox on');
+
         canvas.emit('dblclick', {});
         assertEqual(renderer.getCameraState().yaw, cam0.yaw, 'dblclick resets camera');
 
@@ -449,6 +448,90 @@ test('draws point-cloud thumbnail and drives 2D fallback orbit/pan/zoom/reset', 
     } finally {
         global.window = prevWin;
     }
+});
+
+test('supports colormaps, channel isolation, order override, auto contrast, clipping highlight, and 2-ch HSV optical flow', () => {
+    const { getColormapLut, hsvToRgb, fillRgbaWithOptions, formatSampleValue, computeRoiStats } = helpers;
+    for (const name of ['jet', 'turbo', 'viridis', 'magma', 'inferno']) {
+        const lut = getColormapLut(name);
+        assertEqual(lut.length, 256 * 3, `${name} LUT size`);
+    }
+    assertEqual(hsvToRgb(0, 1, 1).join(','), '255,0,0');
+
+    const bgr = new Uint8Array([10, 20, 200, 30, 40, 100]);
+    const out = new Uint8Array(2 * 4);
+    fillRgbaWithOptions(out, bgr, 3, 'bgr', 'uint8', { channelMode: 'r', colormap: 'none' });
+    assertEqual(Array.from(out.subarray(0, 4)).join(','), '200,200,200,255');
+    fillRgbaWithOptions(out, bgr, 3, 'bgr', 'uint8', { channelMode: 'all', channelOrderOverride: 'rgb' });
+    assertEqual(Array.from(out.subarray(0, 3)).join(','), '10,20,200');
+
+    const low = new Uint8Array([100, 120]);
+    const stretched = new Uint8Array(2 * 4);
+    fillRgbaWithOptions(stretched, low, 1, 'gray', 'uint8', { autoContrast: true });
+    assertEqual(stretched[0], 0);
+    assertEqual(stretched[4], 255);
+
+    const clipped = new Uint8Array(3 * 4);
+    fillRgbaWithOptions(clipped, new Uint8Array([0, 128, 255]), 1, 'gray', 'uint8', { clipHighlight: true });
+    assertEqual(Array.from(clipped.subarray(0, 4)).join(','), '0,120,255,255', 'underflow highlights blue');
+    assertEqual(Array.from(clipped.subarray(4, 8)).join(','), '128,128,128,255', 'midtone stays unchanged');
+    assertEqual(Array.from(clipped.subarray(8, 12)).join(','), '255,32,32,255', 'saturation highlights red');
+
+    const flow = new Uint8Array([128, 128, 255, 128]);
+    const flowOut = new Uint8Array(2 * 4);
+    fillRgbaWithOptions(flowOut, flow, 2, 'rg', 'uint8', { channelMode: 'flow' });
+    assertEqual(Array.from(flowOut.subarray(0, 3)).join(','), '0,0,0', 'zero flow vector renders black');
+    assertEqual(flowOut[4] + flowOut[5] + flowOut[6] > 200, true, 'non-zero flow vector renders bright color');
+
+    assertEqual(formatSampleValue(15, 'uint8', 'hex'), '0x0F');
+    assertEqual(formatSampleValue(255, 'uint8', 'norm'), '1.000');
+
+    const roi = computeRoiStats(new Uint8Array([10, 20, 30, 40]), 2, 2, 1, 'uint8', 'gray', { x: 0, y: 0, width: 2, height: 2 });
+    assertEqual(roi.count, 4);
+    assertEqual(roi.channels[0].min, 10);
+    assertEqual(roi.channels[0].max, 40);
+    assertEqual(roi.channels[0].mean, 25);
+});
+
+test('samples 1D line intensity profiles for grayscale and BGR images', () => {
+    const gray = new Uint8Array([10, 20, 30, 40]);
+    const grayProfile = helpers.sampleLineProfile(gray, 4, 1, 1, 'uint8', 'gray', 0, 0, 3, 0);
+    assertEqual(grayProfile.maxValue, 255);
+    assertEqual(grayProfile.channels.length, 1);
+    assertEqual(grayProfile.channels[0].values.join(','), '10,20,30,40');
+
+    const bgr = new Uint8Array([1, 2, 3, 4, 5, 6]);
+    const bgrProfile = helpers.sampleLineProfile(bgr, 2, 1, 3, 'uint8', 'bgr', 0, 0, 1, 0);
+    assertEqual(bgrProfile.channels.map(c => c.label).join(','), 'R,G,B');
+    assertEqual(bgrProfile.channels[0].values.join(','), '3,6');
+    assertEqual(bgrProfile.channels[1].values.join(','), '2,5');
+    assertEqual(bgrProfile.channels[2].values.join(','), '1,4');
+});
+
+test('computes single-channel and multi-channel RGB/RGBA histograms', () => {
+    const grayHist = computeHistogramFromRaw(new Uint8Array([0, 128, 128, 255]), 4, 1, 'uint8', 'gray');
+    assertEqual(grayHist.mode, 'gray');
+    assertEqual(grayHist.total, 4);
+    assertEqual(grayHist.gray[128], 2);
+    const grayView = buildHistogramView(grayHist);
+    assertEqual(grayView.peak, 128);
+    assertEqual(grayView.median, 128);
+
+    const bgrHist = computeHistogramFromRaw(new Uint8Array([10, 20, 200, 10, 20, 200]), 2, 3, 'uint8', 'bgr');
+    assertEqual(bgrHist.mode, 'rgb');
+    assertEqual(bgrHist.r[200], 2);
+    assertEqual(bgrHist.g[20], 2);
+    assertEqual(bgrHist.b[10], 2);
+    const bgrView = buildHistogramView(bgrHist);
+    assertEqual(bgrView.meanR, 200);
+    assertEqual(bgrView.meanG, 20);
+    assertEqual(bgrView.meanB, 10);
+
+    const rgbaHist = computeHistogramFromRgba(new Uint8ClampedArray([50, 100, 150, 255]));
+    assertEqual(rgbaHist.mode, 'rgb');
+    assertEqual(rgbaHist.r[50], 1);
+    assertEqual(rgbaHist.g[100], 1);
+    assertEqual(rgbaHist.b[150], 1);
 });
 
 console.log(`\nRenderer tests: ${passed} passed, ${failed} failed`);

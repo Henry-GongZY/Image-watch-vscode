@@ -12,7 +12,7 @@ import { DapVariable } from '../../debug/types';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
 import {
-    fingerprintDirectNativeImage,
+    fingerprintDirectNativeImageWithHealth,
     isNullPointer,
     parseIntegerFromString,
     parsePointerFromString,
@@ -247,7 +247,7 @@ export class EigenMatrixExtractor implements ContainerExtractor {
             nativeFormat: descriptor.scalar.nativeFormat
         };
 
-        const fingerprint = await fingerprintDirectNativeImage(
+        const fp = await fingerprintDirectNativeImageWithHealth(
             context.dap,
             cols,
             rows,
@@ -257,7 +257,7 @@ export class EigenMatrixExtractor implements ContainerExtractor {
             descriptor.scalar.nativeFormat,
             dataSource
         );
-        if (!fingerprint) { return null; }
+        if (!fp) { return null; }
 
         const orderLabel = columnMajor ? 'ColMajor' : 'RowMajor';
         return {
@@ -271,10 +271,10 @@ export class EigenMatrixExtractor implements ContainerExtractor {
             channelOrder: 'gray',
             encoding: 'dap',
             dataSource,
-            contentFingerprint: fingerprint,
+            contentFingerprint: fp.fingerprint,
             isFile: false,
             source: context.source,
-            typeInfo: `Eigen ${rows}x${cols} ${descriptor.scalar.label} (${orderLabel})`,
+            typeInfo: `Eigen ${rows}x${cols} ${descriptor.scalar.label} (${orderLabel})${fp.healthWarning}`,
             origin: {
                 providerId: 'cpp',
                 extractorId: this.id,

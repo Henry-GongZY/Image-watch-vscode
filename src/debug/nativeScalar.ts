@@ -157,3 +157,69 @@ export function convertNativePixels(
     }
     return output;
 }
+
+export interface NativeFloatHealth {
+    finiteCount: number;
+    nanCount: number;
+    posInfCount: number;
+    negInfCount: number;
+    min: number;
+    max: number;
+}
+
+export function inspectNativeFloatBuffer(
+    raw: Uint8Array,
+    format: NativeScalarFormat
+): NativeFloatHealth | null {
+    if (!isFloatNativeFormat(format)) { return null; }
+    const stride = bytesForNativeFormat(format);
+    const count = Math.floor(raw.byteLength / stride);
+    if (count <= 0) {
+        return { finiteCount: 0, nanCount: 0, posInfCount: 0, negInfCount: 0, min: NaN, max: NaN };
+    }
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    let finiteCount = 0;
+    let nanCount = 0;
+    let posInfCount = 0;
+    let negInfCount = 0;
+    let min = Infinity;
+    let max = -Infinity;
+
+    for (let index = 0; index < count; index++) {
+        const value = readNativeSampleNumber(view, index * stride, format);
+        if (Number.isNaN(value)) {
+            nanCount++;
+        } else if (value === Infinity) {
+            posInfCount++;
+        } else if (value === -Infinity) {
+            negInfCount++;
+        } else {
+            finiteCount++;
+            if (value < min) { min = value; }
+            if (value > max) { max = value; }
+        }
+    }
+
+    return {
+        finiteCount,
+        nanCount,
+        posInfCount,
+        negInfCount,
+        min: finiteCount > 0 ? min : NaN,
+        max: finiteCount > 0 ? max : NaN
+    };
+}
+
+export function formatFloatHealthWarning(
+    raw: Uint8Array,
+    format: NativeScalarFormat
+): string {
+    const health = inspectNativeFloatBuffer(raw, format);
+    if (!health) { return ''; }
+    const parts: string[] = [];
+    if (health.nanCount > 0) { parts.push(`NaN:${health.nanCount}`); }
+    const infTotal = health.posInfCount + health.negInfCount;
+    if (infTotal > 0) { parts.push(`Inf:${infTotal}`); }
+    return parts.length > 0 ? ` [${parts.join(' ')}]` : '';
+}
+

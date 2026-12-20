@@ -18,5 +18,20 @@
   "env": {
     "node": true,
     "es6": true
-  }
+  },
+  "overrides": [
+    {
+      "files": ["webview/src/**/*.ts"],
+      "parserOptions": {
+        "ecmaVersion": 2020,
+        "sourceType": "module",
+        "project": "./webview/tsconfig.json"
+      },
+      "env": {
+        "browser": true,
+        "es2020": true,
+        "node": false
+      }
+    }
+  ]
 }

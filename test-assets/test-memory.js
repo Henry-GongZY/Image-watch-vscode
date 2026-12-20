@@ -9,9 +9,8 @@ const { ImageWatchPanel } = require('../out/imageWatchPanel');
 const { pauseDebugSession, startDebugSession, stopDebugSession, updateDebugSessionState } = require('../out/debug/sessionState');
 const { flushNativeCleanup, discardNativeCleanup } = require('../out/debug/nativeResourceCleanup');
 const { DapRequestTimeoutError } = require('../out/debug/dapClient');
-const { getImageRendererHelpersScript } = require('../out/webview/imageRendererScript');
-const { getViewportRendererScript } = require('../out/webview/viewportRendererScript');
-const { getWebviewHtml } = require('../out/webviewTemplate');
+const { createViewportRenderer } = require('../out/webview/viewportRenderer');
+const { createThumbnailLoader } = require('../out/webview/thumbnailLoader');
 
 const tests = [];
 const test = (name, run) => tests.push({ name, run });
@@ -254,8 +253,7 @@ test('viewport and sidebar consume binary uint16 data without Base64 decoding', 
         putImageData: pixels => draws.push([...pixels.data])
     }) }) };
     try {
-        const create = new Function(getImageRendererHelpersScript() + getViewportRendererScript() + ';return createViewportRenderer;')();
-        const renderer = create({ pane: { clientWidth: 100, clientHeight: 100 }, canvas: { style: {} },
+        const renderer = createViewportRenderer({ pane: { clientWidth: 100, clientHeight: 100 }, canvas: { style: {} },
             tooltip: { style: {} }, pixelBar: {}, requestRegion: () => 'overview' });
         renderer.setImage({ ...image(), channels: 1, dtype: 'uint16', width: 1, height: 1 });
         renderer.handleRegionMessage({ type: 'imageRegion', requestId: 'overview', imageId: 'image',
@@ -263,21 +261,22 @@ test('viewport and sidebar consume binary uint16 data without Base64 decoding', 
         assert.deepEqual(draws[0], [255, 255, 255, 255]);
         assert.equal(renderer.getHistogramBins()[255], 1);
 
-        const html = getWebviewHtml();
-        const handler = html.slice(html.indexOf('function handleThumbnailMessage'), html.indexOf('function drawPackedThumbnailForImage'));
-        const makeHandler = new Function('images', getImageRendererHelpersScript() + `
-            const thumbnailPending = new Map([['thumbnail_1', { id: 'image', fingerprint: 'content', width: 1, height: 1, channels: 1, dtype: 'uint16' }]]);
-            const thumbnailQueued = new Set(['image']), thumbnailCache = new Map();
-            let thumbnailActiveCount = 1;
-            function drawPackedThumbnailForImage() {}
-            function pumpThumbnailRequests() {}
-            function requestRawThumbnail() { throw new Error('unexpected retry'); }
-            ${handler}
-            return { handleThumbnailMessage, thumbnailCache };`);
-        const runtime = makeHandler([image()]);
+        const img = { ...image(), width: 1, height: 1, channels: 1, dtype: 'uint16', dataSource: image().dataSource };
+        let requested;
+        let ready;
+        const loader = createThumbnailLoader({
+            thumbWidth: 64,
+            thumbHeight: 48,
+            getImages: () => [img],
+            requestRegion: req => { requested = req; },
+            onThumbnailReady: (_image, packed) => { ready = packed; }
+        });
+        loader.requestRawThumbnail(img);
+        assert(requested && requested.requestId === 'thumbnail_1', 'thumbnail request should be issued');
         const pixelData = new Uint8Array([0, 128]).buffer;
-        assert(runtime.handleThumbnailMessage({ type: 'imageRegion', requestId: 'thumbnail_1', width: 1, height: 1, pixelData }));
-        assert.equal(runtime.thumbnailCache.get('image').bytes.buffer, pixelData);
+        assert(loader.handleThumbnailMessage({ type: 'imageRegion', requestId: requested.requestId, width: 1, height: 1, pixelData }));
+        assert.equal(ready.bytes.buffer, pixelData);
+        assert.equal(loader.getCache().get('image').bytes.buffer, pixelData);
     } finally { Object.assign(global, saved); }
 });
 
@@ -361,6 +360,52 @@ test('reconcileItem treats missing contentFingerprint as changed rather than ide
     assert.equal(store.reconcileItem('watch:image', first), true);
     assert.equal(store.reconcileItem('watch:image', second), true,
         'two images without fingerprints must not be considered identical');
+});
+
+test('pinItem freezes a lazy dap image into an independent snapshot without retaining native staging ownership', async () => {
+    const rawPixels = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    const svc = service(async () => rawPixels);
+    const { panel } = panelFixture(svc, 'pin-lazy-session');
+    const lazy = { ...image('live_gpu'), source: 'watch' };
+    panel.store.upsert(lazy, 'watch:live_gpu');
+
+    await panel.pinItem('live_gpu', 'srgb');
+    const snap = panel.store.list().find(item => item.source === 'file');
+    assert.ok(snap, 'pinItem should create a file-source snapshot');
+    assert.equal(snap.encoding, 'raw');
+    assert.equal(snap.dataSource, undefined, 'snapshot must not hold native dataSource/stagingKey');
+    assert.equal(snap.name, 'live_gpu [snap #1]');
+    assert.deepEqual([...new Uint8Array(snap.pixelData)], [...rawPixels]);
+});
+
+test('workspaceState persists and restores watch expressions across panel instances', async () => {
+    const backing = new Map();
+    const memento = {
+        get: (key) => backing.get(key),
+        update: (key, value) => { backing.set(key, value); return Promise.resolve(); }
+    };
+    const svc = service(async () => null);
+    svc.extractExpression = async (expr) => image(expr);
+    let close;
+    const panelA = new ImageWatchPanel({
+        webview: { onDidReceiveMessage() {}, postMessage() { return Promise.resolve(true); } },
+        onDidDispose(cb) { close = cb; }
+    }, memento);
+    panelA.visualizationService = svc;
+    vscode.debug.activeDebugSession = { id: 'persist-session' };
+    pauseDebugSession('persist-session');
+    await panelA.addToWatchList('@norm(frame)');
+    assert.deepEqual(backing.get('imageWatch.watchExpressions'), ['@norm(frame)']);
+    close();
+
+    const posted = [];
+    const panelB = new ImageWatchPanel({
+        webview: { onDidReceiveMessage() {}, postMessage(m) { posted.push(m); return Promise.resolve(true); } },
+        onDidDispose() {}
+    }, memento);
+    assert.deepEqual(panelB.store.getWatchExpressions(), ['@norm(frame)']);
+    assert.equal(panelB.store.list()[0].kind, 'watchStatus');
+    assert.ok(posted.some(m => m.type === 'updateImages'));
 });
 
 (async () => {

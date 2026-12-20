@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
-import { ImageVisualization, VisualizationItem, VisualizationSource } from '../core/visualization';
+import { exactArrayBuffer } from '../core/binary';
+import { applyWatchOperator, parseWatchOperator } from '../core/watchOperators';
+import { ImageVisualization, isImageVisualization, VisualizationItem, VisualizationSource } from '../core/visualization';
 import { DapClient } from '../debug/dapClient';
 import { ImageRegion, readDapImageRegion } from '../debug/imageRegion';
 import { getDebugSessionStopSequence, isDebugSessionStopped } from '../debug/sessionState';
@@ -11,6 +13,9 @@ import { ExtractionContext } from '../providers/types';
 
 export class UnsupportedDebugSessionError extends Error {}
 export class NoActiveFrameError extends Error {}
+
+const MAX_WATCH_OPERATOR_DEPTH = 8;
+const MAX_OPERATOR_IMAGE_PIXELS = 4_194_304;
 
 export class VisualizationService {
     private idCounter = 0;
@@ -50,6 +55,37 @@ export class VisualizationService {
         previousContentFingerprint?: string,
         typeHint?: string
     ): Promise<VisualizationItem | null> {
+        return await this.extractExpressionAtDepth(expression, session, previousContentFingerprint, typeHint, 0);
+    }
+
+    private async extractExpressionAtDepth(
+        expression: string,
+        session: vscode.DebugSession,
+        previousContentFingerprint: string | undefined,
+        typeHint: string | undefined,
+        depth: number
+    ): Promise<VisualizationItem | null> {
+        if (depth > MAX_WATCH_OPERATOR_DEPTH) {
+            throw new Error(`Watch operator nesting exceeded maximum depth (${MAX_WATCH_OPERATOR_DEPTH}).`);
+        }
+
+        const operator = parseWatchOperator(expression);
+        if (operator) {
+            const prepared = await this.prepare(session, 'watch', undefined);
+            const operands: ImageVisualization[] = [];
+            for (const operandExpr of operator.imageExpressions) {
+                const resolved = await this.extractExpressionAtDepth(operandExpr, session, undefined, undefined, depth + 1);
+                if (!resolved || !isImageVisualization(resolved)) {
+                    throw new Error(`Watch operator @${operator.name} operand '${operandExpr}' did not resolve to an image.`);
+                }
+                operands.push(await this.materializeImage(resolved, session));
+            }
+            return applyWatchOperator(operator, operands, {
+                id: prepared.context.createId('op', expression),
+                name: expression
+            });
+        }
+
         const previous = previousContentFingerprint
             ? new Map([[expression, previousContentFingerprint]])
             : undefined;
@@ -59,6 +95,37 @@ export class VisualizationService {
             if (item) { return item; }
         }
         return null;
+    }
+
+    private async materializeImage(item: ImageVisualization, session: vscode.DebugSession): Promise<ImageVisualization> {
+        if (item.encoding === 'raw' && item.pixelData instanceof ArrayBuffer) {
+            return item;
+        }
+        if (item.encoding === 'base64' && item.base64Data && !item.isFile) {
+            return item;
+        }
+        if (item.encoding !== 'dap' || !item.dataSource) {
+            throw new Error(`Image '${item.name}' cannot be read for watch operator processing.`);
+        }
+        if (item.width * item.height > MAX_OPERATOR_IMAGE_PIXELS) {
+            throw new Error(
+                `Image too large for watch operator (${item.width}x${item.height}; limit is ${MAX_OPERATOR_IMAGE_PIXELS.toLocaleString()} pixels).`
+            );
+        }
+        const bytes = await this.readImageRegion(item, session, {
+            x: 0,
+            y: 0,
+            width: item.width,
+            height: item.height
+        });
+        if (!bytes) {
+            throw new Error(`Failed to materialize pixels for '${item.name}'.`);
+        }
+        return {
+            ...item,
+            encoding: 'raw',
+            pixelData: exactArrayBuffer(bytes)
+        };
     }
 
     public async readImageRegion(

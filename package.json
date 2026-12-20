@@ -1,7 +1,7 @@
 {
   "name": "image-watch-vscode",
   "displayName": "Image Watch",
-  "description": "Inspect OpenCV, NumPy, Pillow, and PyTorch image values while debugging, with an extensible visualization protocol for future point-cloud support.",
+  "description": "Inspect OpenCV, NumPy, Pillow, PyTorch, Eigen, LibTorch, PCL, Open3D, Rust containers, and 3D point clouds while debugging — with watch operators, RGB/gray histograms, ROI/ruler profiles, and PNG/NPY/PLY export.",
   "version": "0.2.0",
   "publisher": "image-watch-vscode",
   "license": "MIT",
@@ -70,6 +70,11 @@
         "title": "Refresh Image Watch Debug Variables",
         "category": "Image Watch",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "image-watch-vscode.visualizeSelection",
+        "title": "Image Watch: Visualize Selection",
+        "category": "Image Watch"
       }
     ],
     "keybindings": [
@@ -113,15 +118,38 @@
           "when": "debugState == stopped",
           "command": "image-watch-vscode.addToWatch",
           "group": "debug@1"
+        },
+        {
+          "when": "debugState == stopped && editorHasSelection",
+          "command": "image-watch-vscode.visualizeSelection",
+          "group": "debug@2"
         }
       ],
       "commandPalette": [
-        { "command": "image-watch-vscode.openPanel" },
-        { "command": "image-watch-vscode.clearImages" },
-        { "command": "image-watch-vscode.addToWatch" },
-        { "command": "image-watch-vscode.refresh" },
-        { "command": "image-watch-vscode.visualizeDebugVariable", "when": "false" },
-        { "command": "image-watch-vscode.refreshDebugVariables", "when": "inDebugMode" }
+        {
+          "command": "image-watch-vscode.openPanel"
+        },
+        {
+          "command": "image-watch-vscode.clearImages"
+        },
+        {
+          "command": "image-watch-vscode.addToWatch"
+        },
+        {
+          "command": "image-watch-vscode.refresh"
+        },
+        {
+          "command": "image-watch-vscode.visualizeDebugVariable",
+          "when": "false"
+        },
+        {
+          "command": "image-watch-vscode.refreshDebugVariables",
+          "when": "inDebugMode"
+        },
+        {
+          "command": "image-watch-vscode.visualizeSelection",
+          "when": "debugState == stopped && editorHasSelection"
+        }
       ]
     },
     "views": {
@@ -153,15 +181,25 @@
           "type": "boolean",
           "default": false,
           "description": "Allow inspecting cv::UMat expressions in Watch mode by reading host memory or calling getMat(cv::ACCESS_READ) when needed."
+        },
+        "imageWatch.persistWatchExpressions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Persist Image Watch expressions per workspace across panel reloads and debug sessions."
         }
       }
     }
   },
   "scripts": {
-    "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p ./",
+    "vscode:prepublish": "npm run compile:prod",
+    "typecheck": "tsc -p ./ && tsc -p webview/tsconfig.json --noEmit",
+    "build:webview": "node scripts/build-webview.mjs",
+    "build:webview:prod": "node scripts/build-webview.mjs --minify",
+    "compile": "npm run typecheck && npm run build:webview",
+    "compile:prod": "npm run typecheck && npm run build:webview:prod",
     "watch": "tsc -watch -p ./",
-    "lint": "eslint src --ext ts",
+    "watch:webview": "node scripts/build-webview.mjs --watch",
+    "lint": "eslint src webview/src --ext ts",
     "test": "npm run compile && node test-assets/test-logic.js && node test-assets/test-architecture.js && node test-assets/test-dap.js && node test-assets/test-renderer.js && node test-assets/test-webview.js && node test-assets/test-memory.js",
     "package": "vsce package",
     "publish": "vsce publish"
@@ -171,6 +209,7 @@
     "@types/vscode": "^1.85.0",
     "@typescript-eslint/eslint-plugin": "^6.15.0",
     "@typescript-eslint/parser": "^6.15.0",
+    "esbuild": "^0.28.2",
     "eslint": "^8.55.0",
     "typescript": "^5.3.3",
     "vsce": "^2.15.0"

@@ -2934,3 +2934,158 @@ addTest('supports Rust image, DynamicImage, ndarray C/F order, Vec<[f32;3]>, and
     stopDebugSession(sessionId);
 });
 
+addTest('RawMemoryExtractor prefers pointer result over stack memoryReference, supports eager/lazy reads, and rejects bad syntax', async () => {
+    const { RawMemoryExtractor } = require('../out/providers/cpp/rawMemoryExtractor');
+    const heap = Buffer.from([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+    const readRefs = [];
+    const dap = {
+        session: { id: 'raw-mem-test', type: 'cppdbg' },
+        async evaluate(expr) {
+            if (expr === 'ptr') {
+                return { result: '0x9000', memoryReference: '0xSTACK', variablesReference: 0 };
+            }
+            if (expr === 'w') { return { result: '2', variablesReference: 0 }; }
+            if (expr === 'h') { return { result: '2', variablesReference: 0 }; }
+            if (expr === 'big_ptr') { return { result: '0xa000', variablesReference: 0 }; }
+            throw new Error(`unexpected eval ${expr}`);
+        },
+        async readMemory(ref, count, offset = 0) {
+            readRefs.push(ref);
+            if (ref === '0x9000') {
+                return { data: heap.subarray(offset, offset + count).toString('base64') };
+            }
+            if (ref === '0xa000') {
+                return { data: Buffer.alloc(count, 42).toString('base64') };
+            }
+            throw new Error(`unexpected readMemory ref ${ref}`);
+        }
+    };
+    const ctx = makeContext(dap);
+    ctx.source = 'watch';
+    const extractor = new RawMemoryExtractor();
+    const item = await extractor.extract({ expression: '@mem(ptr, u8, rgb, w, h)' }, ctx);
+    assert(item, 'eager @mem item should extract');
+    assertEqual(item.encoding, 'raw');
+    assertEqual(item.dataSource.memoryReference, '0x9000');
+    assert(readRefs.every(ref => ref === '0x9000'), 'must read target pointer 0x9000, never stack slot 0xSTACK');
+    assertEqual(Array.from(new Uint8Array(item.pixelData)).join(','), Array.from(heap).join(','));
+
+    // > 4 MiB switches to lazy DAP mode
+    const lazyItem = await extractor.extract({ expression: '@mem(big_ptr, u8, 1, 2500, 2000)' }, ctx);
+    assertEqual(lazyItem.encoding, 'dap');
+    assertEqual(lazyItem.width, 2500);
+    assertEqual(lazyItem.height, 2000);
+
+    let badRejected = false;
+    try {
+        await extractor.extract({ expression: '@mem(ptr, u8, 9, 2, 2)' }, ctx);
+    } catch {
+        badRejected = true;
+    }
+    assert(badRejected, 'invalid channel count must throw');
+});
+
+addTest('VisualizationService evaluates nested watch operators and materializes lazy DAP operands', async () => {
+    const { VisualizationService } = require('../out/services/visualizationService');
+    const sessionId = 'watch-op-svc';
+    pauseDebugSession(sessionId);
+    const bufA = new Uint8Array([10, 20, 30, 40]);
+    const bufB = new Uint8Array([10, 30, 50, 20]);
+    const bufRgb = new Uint8Array([1, 2, 100, 3, 4, 200]);
+
+    const fakeProvider = {
+        id: 'fake',
+        supports: () => true,
+        scan: async () => [],
+        extractExpression: async (expr) => {
+            if (expr === 'a') {
+                return {
+                    id: 'a', kind: 'image', name: 'a', source: 'watch', width: 2, height: 2,
+                    channels: 1, dtype: 'uint8', channelOrder: 'gray', encoding: 'raw',
+                    pixelData: bufA.buffer.slice(0), isFile: false
+                };
+            }
+            if (expr === 'b') {
+                return {
+                    id: 'b', kind: 'image', name: 'b', source: 'watch', width: 2, height: 2,
+                    channels: 1, dtype: 'uint8', channelOrder: 'gray', encoding: 'dap',
+                    dataSource: { kind: 'dap', expression: 'b', frameId: 1, byteLength: 4, memoryReference: '0xb000', rowStride: 2 },
+                    isFile: false
+                };
+            }
+            if (expr === 'rgb') {
+                return {
+                    id: 'rgb', kind: 'image', name: 'rgb', source: 'watch', width: 2, height: 1,
+                    channels: 3, dtype: 'uint8', channelOrder: 'bgr', encoding: 'raw',
+                    pixelData: bufRgb.buffer.slice(0), isFile: false
+                };
+            }
+            if (expr === 'huge') {
+                return {
+                    id: 'huge', kind: 'image', name: 'huge', source: 'watch', width: 3000, height: 3000,
+                    channels: 1, dtype: 'uint8', channelOrder: 'gray', encoding: 'dap',
+                    dataSource: { kind: 'dap', expression: 'huge', frameId: 1, byteLength: 9000000, memoryReference: '0xc000', rowStride: 3000 },
+                    isFile: false
+                };
+            }
+            return null;
+        }
+    };
+
+    const session = {
+        id: sessionId,
+        type: 'cppdbg',
+        async customRequest(command, args) {
+            if (command === 'threads') { return { threads: [{ id: 1 }] }; }
+            if (command === 'stackTrace') { return { stackFrames: [{ id: 1 }] }; }
+            if (command === 'readMemory' && args.memoryReference === '0xb000') {
+                return { data: Buffer.from(bufB.subarray(args.offset || 0, (args.offset || 0) + args.count)).toString('base64') };
+            }
+            return {};
+        }
+    };
+
+    const svc = new VisualizationService(new (require('../out/providers/providerRegistry').ProviderRegistry)([fakeProvider]));
+    const diff = await svc.extractExpression('@diff(a, b)', session);
+    assertEqual(Array.from(new Uint8Array(diff.pixelData)).join(','), '0,10,20,20');
+
+    const nested = await svc.extractExpression('@norm(@band(rgb, r))', session);
+    assertEqual(Array.from(new Uint8Array(nested.pixelData)).join(','), '0,255');
+
+    let tooLargeRejected = false;
+    try {
+        await svc.extractExpression('@norm(huge)', session);
+    } catch (err) {
+        tooLargeRejected = /too large/i.test(String(err));
+    }
+    assert(tooLargeRejected, 'huge lazy operand must fail with size-limit error');
+    stopDebugSession(sessionId);
+});
+
+addTest('RawMemoryExtractor appends NaN/Inf health warning to float typeInfo only when non-finite values exist', async () => {
+    const { RawMemoryExtractor } = require('../out/providers/cpp/rawMemoryExtractor');
+    const badFloat = Buffer.from(new Float32Array([0.1, Number.NaN, -Infinity, 0.9]).buffer);
+    const okFloat = Buffer.from(new Float32Array([0.1, 0.2, 0.3, 0.9]).buffer);
+    const dap = {
+        session: { id: 'raw-mem-health', type: 'cppdbg' },
+        async evaluate(expr) {
+            if (expr === 'bad_ptr') { return { result: '0x1100', variablesReference: 0 }; }
+            if (expr === 'ok_ptr') { return { result: '0x1200', variablesReference: 0 }; }
+            throw new Error(`unexpected eval ${expr}`);
+        },
+        async readMemory(ref, count, offset = 0) {
+            const src = ref === '0x1100' ? badFloat : okFloat;
+            return { data: src.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const ctx = makeContext(dap);
+    ctx.source = 'watch';
+    const extractor = new RawMemoryExtractor();
+    const badItem = await extractor.extract({ expression: '@mem(bad_ptr, f32, 1, 2, 2)' }, ctx);
+    assert(badItem && badItem.typeInfo.includes('[NaN:1 Inf:1]'),
+        `expected NaN/Inf warning in typeInfo, got: ${badItem && badItem.typeInfo}`);
+
+    const okItem = await extractor.extract({ expression: '@mem(ok_ptr, f32, 1, 2, 2)' }, ctx);
+    assert(okItem && !okItem.typeInfo.includes('NaN:') && !okItem.typeInfo.includes('Inf:'),
+        `expected clean typeInfo for finite floats, got: ${okItem && okItem.typeInfo}`);
+});

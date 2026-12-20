@@ -14,7 +14,7 @@ import { DapVariable } from '../../debug/types';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
 import {
-    fingerprintDirectNativeImage,
+    fingerprintDirectNativeImageWithHealth,
     isNullPointer,
     parseIntegerFromString,
     parsePointerFromString,
@@ -159,7 +159,7 @@ export class LibTorchTensorExtractor implements ContainerExtractor {
             nativeFormat: meta.scalar.nativeFormat
         };
 
-        const fingerprint = await fingerprintDirectNativeImage(
+        const fp = await fingerprintDirectNativeImageWithHealth(
             context.dap,
             layout.width,
             layout.height,
@@ -169,7 +169,7 @@ export class LibTorchTensorExtractor implements ContainerExtractor {
             meta.scalar.nativeFormat,
             dataSource
         );
-        if (!fingerprint) { return null; }
+        if (!fp) { return null; }
 
         return {
             id: context.createId(this.id, target.expression),
@@ -182,10 +182,10 @@ export class LibTorchTensorExtractor implements ContainerExtractor {
             channelOrder,
             encoding: 'dap',
             dataSource,
-            contentFingerprint: fingerprint,
+            contentFingerprint: fp.fingerprint,
             isFile: false,
             source: context.source,
-            typeInfo: `Tensor [${meta.sizes.join('x')}] ${meta.scalar.label} (${layout.transform})`,
+            typeInfo: `Tensor [${meta.sizes.join('x')}] ${meta.scalar.label} (${layout.transform})${fp.healthWarning}`,
             origin: {
                 providerId: 'cpp',
                 extractorId: this.id,

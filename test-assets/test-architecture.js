@@ -584,6 +584,187 @@ test('recognizes Eigen, LibTorch, PCL/Open3D, Python point clouds, and Rust cont
     }
 });
 
+test('parses @mem raw memory expressions and rejects invalid syntax', () => {
+    const { parseRawMemoryExpression, isRawMemoryExpression, splitTopLevelArgs } = require('../out/core/rawMemoryExpression');
+    assert(isRawMemoryExpression('@mem(ptr, u8, rgb, 64, 48)'));
+    assert(!isRawMemoryExpression('mat_a'));
+    assertEqual(splitTopLevelArgs('a(1, 2), b[3, 4], "x,y"').length, 3);
+    const parsed = parseRawMemoryExpression('@MEM(buf.data(), float32, rgb, w, h, w * 12)');
+    assert(parsed);
+    assertEqual(parsed.addrExpr, 'buf.data()');
+    assertEqual(parsed.format.nativeFormat, 'float32');
+    assertEqual(parsed.format.elementBytes, 4);
+    assertEqual(parsed.channels, 3);
+    assertEqual(parsed.channelOrder, 'rgb');
+    assertEqual(parsed.widthExpr, 'w');
+    assertEqual(parsed.heightExpr, 'h');
+    assertEqual(parsed.strideExpr, 'w * 12');
+    assertEqual(parseRawMemoryExpression('@mem(ptr, bogus, rgb, 4, 4)'), null);
+    assertEqual(parseRawMemoryExpression('@mem(ptr, u8, rgb, 4)'), null);
+    assertEqual(parseRawMemoryExpression('@mem(ptr, u8, 5, 4, 4)'), null);
+});
+
+test('parses and executes all watch operators including nested composition', () => {
+    const { parseWatchOperator, applyWatchOperator } = require('../out/core/watchOperators');
+    assertEqual(parseWatchOperator('@pc(cloud)'), null);
+    assertEqual(parseWatchOperator('@mem(ptr, u8, 1, 4, 4)'), null);
+    assert(parseWatchOperator('@diff(a, b)'));
+    assert(parseWatchOperator('@norm(@band(rgb, r))'));
+
+    const mkImg = (name, w, h, ch, order, vals, dtype = 'uint8') => {
+        const bytes = dtype === 'uint16'
+            ? new Uint8Array(new Uint16Array(vals).buffer.slice(0))
+            : new Uint8Array(vals);
+        return {
+            id: name, kind: 'image', name, source: 'watch', width: w, height: h,
+            channels: ch, dtype, channelOrder: order, encoding: 'raw',
+            pixelData: bytes.buffer, isFile: false
+        };
+    };
+
+    const a = mkImg('a', 2, 2, 1, 'gray', [10, 20, 30, 40]);
+    const b = mkImg('b', 2, 2, 1, 'gray', [10, 30, 50, 20]);
+    const diff = applyWatchOperator(parseWatchOperator('@diff(a, b)'), [a, b], { id: 'd', name: '@diff(a, b)' });
+    assertEqual(Array.from(new Uint8Array(diff.pixelData)).join(','), '0,10,20,20');
+    assert(diff.typeInfo.includes('max=20') && diff.typeInfo.includes('psnr='));
+
+    const bgr = mkImg('bgr', 2, 1, 3, 'bgr', [1, 2, 200, 3, 4, 100]);
+    const bandR = applyWatchOperator(parseWatchOperator('@band(bgr, r)'), [bgr], { id: 'br', name: '@band(bgr, r)' });
+    assertEqual(bandR.channels, 1);
+    assertEqual(Array.from(new Uint8Array(bandR.pixelData)).join(','), '200,100');
+
+    const normed = applyWatchOperator(parseWatchOperator('@norm(a)'), [a], { id: 'n', name: '@norm(a)' });
+    assertEqual(Array.from(new Uint8Array(normed.pixelData)).join(','), '0,85,170,255');
+
+    const clamped = applyWatchOperator(parseWatchOperator('@clamp(a, 20, 30)'), [a], { id: 'cl', name: '@clamp(a, 20, 30)' });
+    assertEqual(Array.from(new Uint8Array(clamped.pixelData)).join(','), '0,0,255,255');
+
+    const threshed = applyWatchOperator(parseWatchOperator('@thresh(a, 25)'), [a], { id: 'th', name: '@thresh(a, 25)' });
+    assertEqual(Array.from(new Uint8Array(threshed.pixelData)).join(','), '0,0,255,255');
+
+    const flipH = applyWatchOperator(parseWatchOperator('@flip(a, h)'), [a], { id: 'fh', name: '@flip(a, h)' });
+    assertEqual(Array.from(new Uint8Array(flipH.pixelData)).join(','), '20,10,40,30');
+
+    const flipV = applyWatchOperator(parseWatchOperator('@flip(a, v)'), [a], { id: 'fv', name: '@flip(a, v)' });
+    assertEqual(Array.from(new Uint8Array(flipV.pixelData)).join(','), '30,40,10,20');
+
+    const rot90 = applyWatchOperator(parseWatchOperator('@rot90(a)'), [a], { id: 'r90', name: '@rot90(a)' });
+    assertEqual(Array.from(new Uint8Array(rot90.pixelData)).join(','), '30,10,40,20');
+
+    const rot180 = applyWatchOperator(parseWatchOperator('@rot180(a)'), [a], { id: 'r180', name: '@rot180(a)' });
+    assertEqual(Array.from(new Uint8Array(rot180.pixelData)).join(','), '40,30,20,10');
+
+    const rot270 = applyWatchOperator(parseWatchOperator('@rot270(a)'), [a], { id: 'r270', name: '@rot270(a)' });
+    assertEqual(Array.from(new Uint8Array(rot270.pixelData)).join(','), '20,40,10,30');
+
+    const rect = mkImg('rect', 3, 2, 1, 'gray', [1, 2, 3, 4, 5, 6]);
+    const cropped = applyWatchOperator(parseWatchOperator('@crop(rect, 1, 0, 2, 2)'), [rect], { id: 'cr', name: '@crop(rect, 1, 0, 2, 2)' });
+    assertEqual(cropped.width, 2);
+    assertEqual(cropped.height, 2);
+    assertEqual(Array.from(new Uint8Array(cropped.pixelData)).join(','), '2,3,5,6');
+
+    const nestedNormDiff = applyWatchOperator(parseWatchOperator('@norm(@diff(a, b))'), [diff], { id: 'nd', name: '@norm(@diff(a, b))' });
+    assertEqual(Array.from(new Uint8Array(nestedNormDiff.pixelData)).join(','), '0,128,255,255');
+});
+
+test('encodes valid PNG-32, NumPy .npy v1.0, and roundtrip ASCII .ply exports', async () => {
+    const zlib = require('node:zlib');
+    const { imageVisualizationToRgba, encodePng, encodeNpy, encodePly } = require('../out/core/exportEncoder');
+    const { buildPointCloudVisualization } = require('../out/core/pointCloud');
+
+    const bgr = new Uint8Array([10, 20, 30, 40, 50, 60]);
+    const rgba = imageVisualizationToRgba({ width: 2, height: 1, channels: 3, dtype: 'uint8', channelOrder: 'bgr' }, bgr);
+    assertEqual(Array.from(rgba).join(','), '30,20,10,255,60,50,40,255');
+
+    const png = encodePng(2, 1, rgba);
+    assertEqual(Buffer.from(png.subarray(0, 8)).toString('hex'), '89504e470d0a1a0a');
+    assertEqual(Buffer.from(png.subarray(12, 16)).toString('ascii'), 'IHDR');
+    assertEqual(Buffer.from(png.subarray(37, 41)).toString('ascii'), 'IDAT');
+    const idatLen = Buffer.from(png).readUInt32BE(33);
+    const idat = png.subarray(41, 41 + idatLen);
+    const scanlines = zlib.inflateSync(idat);
+    assertEqual(scanlines[0], 0);
+    assertEqual(Array.from(scanlines.subarray(1)).join(','), Array.from(rgba).join(','));
+    assertEqual(Buffer.from(png.subarray(41 + idatLen + 8, 41 + idatLen + 12)).toString('ascii'), 'IEND');
+
+    const npy = encodeNpy([1, 2, 3], 'uint8', bgr);
+    assertEqual(Buffer.from(npy.subarray(0, 6)).toString('latin1'), '\x93NUMPY');
+    const hdrLen = Buffer.from(npy).readUInt16LE(8);
+    assertEqual((10 + hdrLen) % 64, 0, 'npy header must align to 64 bytes');
+    const hdr = Buffer.from(npy.subarray(10, 10 + hdrLen)).toString('ascii');
+    assert(hdr.includes("'descr': '|u1'") && hdr.includes("'shape': (1, 2, 3)"));
+    assertEqual(Array.from(npy.subarray(10 + hdrLen)).join(','), Array.from(bgr).join(','));
+
+    const pc = buildPointCloudVisualization({
+        id: 'pc-exp',
+        name: 'exp',
+        source: 'scan',
+        positions: new Float32Array([1, 2, 3, -4, 5, 6]),
+        colors: new Uint8Array([255, 0, 128, 0, 255, 64]),
+        intensity: new Float32Array([0.5, 1.5])
+    });
+    const plyBytes = encodePly(pc);
+    const loadedResult = await new FileLoaderRegistry().load({ id: 'reloaded', name: 'exp.ply', extension: 'ply', bytes: plyBytes });
+    const loaded = loadedResult.item;
+    assertEqual(loaded.pointCount, 2);
+    assertEqual(Array.from(new Float32Array(loaded.positions.rawData)).join(','), '1,2,3,-4,5,6');
+    assertEqual(Array.from(new Uint8Array(loaded.colors.rawData)).join(','), '255,0,128,0,255,64');
+    assertEqual(Array.from(new Float32Array(loaded.intensity.rawData)).join(','), '0.5,1.5');
+
+    assertEqual(manifest.contributes.configuration.properties['imageWatch.persistWatchExpressions'].default, true);
+});
+
+test('inspects float buffers for NaN/Inf health diagnostics', () => {
+    const { inspectNativeFloatBuffer, formatFloatHealthWarning } = require('../out/debug/nativeScalar');
+    const mixed = new Float32Array([0.25, Number.NaN, Infinity, 0.75]);
+    const health = inspectNativeFloatBuffer(new Uint8Array(mixed.buffer), 'float32');
+    assert(health);
+    assertEqual(health.finiteCount, 2);
+    assertEqual(health.nanCount, 1);
+    assertEqual(health.posInfCount, 1);
+    assertEqual(health.negInfCount, 0);
+    assertEqual(health.min, 0.25);
+    assertEqual(health.max, 0.75);
+    assertEqual(formatFloatHealthWarning(new Uint8Array(mixed.buffer), 'float32'), ' [NaN:1 Inf:1]');
+
+    const clean = new Float32Array([0.0, 0.5, 1.0]);
+    assertEqual(formatFloatHealthWarning(new Uint8Array(clean.buffer), 'float32'), '');
+    assertEqual(inspectNativeFloatBuffer(new Uint8Array([1, 2, 3]), 'uint8'), null);
+});
+
+test('renames watch expressions in place while preserving order and id', () => {
+    const store = new VisualizationStore();
+    store.addWatchExpression('alpha');
+    store.addWatchExpression('beta');
+    store.setWatchStatus('alpha', 'refreshing');
+    store.setWatchStatus('beta', 'refreshing');
+    const alphaId = store.list()[0].id;
+
+    assertEqual(store.renameWatchExpression('alpha', 'alpha_norm'), true);
+    assertEqual(store.getWatchExpressions().join(','), 'alpha_norm,beta');
+    assertEqual(store.list()[0].id, alphaId);
+    assertEqual(store.list()[0].name, 'alpha_norm');
+    assertEqual(store.renameWatchExpression('alpha_norm', 'beta'), false, 'must reject duplicate target');
+    assertEqual(store.renameWatchExpression('missing', 'gamma'), false, 'must reject unknown source');
+});
+
+test('contributes editor visualizeSelection command and context menu', () => {
+    const command = manifest.contributes.commands.find(
+        item => item.command === 'image-watch-vscode.visualizeSelection'
+    );
+    const editorMenu = manifest.contributes.menus['editor/context'].find(
+        item => item.command === 'image-watch-vscode.visualizeSelection'
+    );
+    const paletteMenu = manifest.contributes.menus.commandPalette.find(
+        item => item.command === 'image-watch-vscode.visualizeSelection'
+    );
+    assert(command, 'visualizeSelection command must exist');
+    assert(editorMenu, 'editor/context entry must exist');
+    assert(editorMenu.when.includes('debugState == stopped') && editorMenu.when.includes('editorHasSelection'));
+    assertEqual(editorMenu.group, 'debug@2');
+    assert(paletteMenu && paletteMenu.when.includes('editorHasSelection'));
+});
+
 Promise.all(pendingTests).then(() => {
     console.log(`\nArchitecture tests: ${passed} passed, ${failed} failed`);
     if (failed > 0) { process.exit(1); }

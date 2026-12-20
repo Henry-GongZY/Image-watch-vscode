@@ -55,6 +55,8 @@ jobs:
           grep -Fxq 'extension/node_modules/web-worker/dist/node/index.cjs' vsix-contents.txt
           grep -Fxq 'extension/third_party/libraw/LICENSE.CDDL' vsix-contents.txt
           grep -Fxq 'extension/third_party/libraw/SOURCE.md' vsix-contents.txt
+          grep -Fxq 'extension/media/webview.js' vsix-contents.txt
+          grep -Fxq 'extension/media/webview.css' vsix-contents.txt
           echo "vsix=${VSIX}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload VSIX artifact

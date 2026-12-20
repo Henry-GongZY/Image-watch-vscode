@@ -14,8 +14,10 @@ import {
     isPrimitiveCppType,
     isStlContainerType
 } from './openCvFormat';
+import { isRawMemoryExpression } from '../../core/rawMemoryExpression';
 import { OpenCvMatExtractor } from './openCvMatExtractor';
 import { CppPointCloudExtractor, isExplicitCppPointCloudType } from './pointCloudExtractor';
+import { RawMemoryExtractor } from './rawMemoryExtractor';
 
 const DEBUGGER_RETURN_VALUE_NAME = /(?:\s+returned$|^<?\s*return(?:[_ ]value| value)?\s*>?\s*$)/i;
 const CPP_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -24,6 +26,7 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
     public readonly id = 'cpp';
 
     private readonly extractors: readonly ContainerExtractor[] = [
+        new RawMemoryExtractor(),
         new CppPointCloudExtractor(),
         new OpenCvMatExtractor(),
         new EigenMatrixExtractor(),
@@ -75,6 +78,9 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
         context: ExtractionContext,
         typeHint?: string
     ): Promise<VisualizationItem | null> {
+        if (isRawMemoryExpression(expression)) {
+            return await this.extractTarget({ expression }, context);
+        }
         const parsed = parsePointCloudWatchExpression(expression);
         const evalExpression = parsed.explicit ? parsed.innerExpression : expression;
         try {

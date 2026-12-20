@@ -7,7 +7,7 @@ import { readMemoryBytes } from '../../debug/memory';
 import { deferNativeCleanup } from '../../debug/nativeResourceCleanup';
 import { isDebugSessionStopped } from '../../debug/sessionState';
 import { ImageRegion, readDapImageRegion, readRawNativeMemoryRegion } from '../../debug/imageRegion';
-import { convertNativePixels, isFloatNativeFormat, shouldScaleFloatTo255 } from '../../debug/nativeScalar';
+import { convertNativePixels, formatFloatHealthWarning, isFloatNativeFormat, shouldScaleFloatTo255 } from '../../debug/nativeScalar';
 import { DapVariable } from '../../debug/types';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
@@ -85,6 +85,7 @@ export class OpenCvMatExtractor implements ContainerExtractor {
     public readonly id = 'opencv-mat';
     private readonly gpuStaging = new Map<string, NativeMatStaging>();
     private readonly cpuStaging = new Map<string, NativeMatStaging>();
+    private readonly floatHealthWarnings = new WeakMap<DapImageDataSource, string>();
     private readonly gpuModuleCache = new Map<string, {
         allocModule?: string;
         loadedModules?: string[];
@@ -293,7 +294,9 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             if (!contentFingerprint) { return null; }
 
             const baseLabel = formatOpenCvTypeLabel(target.type, metadata.descriptor, metadata.channels);
-            const typeInfo = metadata.shapeLabel ? `${baseLabel} [${metadata.shapeLabel}]` : baseLabel;
+            const healthWarning = this.floatHealthWarnings.get(dataSource) ?? '';
+            this.floatHealthWarnings.delete(dataSource);
+            const typeInfo = `${metadata.shapeLabel ? `${baseLabel} [${metadata.shapeLabel}]` : baseLabel}${healthWarning}`;
             return {
                 id: context.createId(this.id, target.expression),
                 kind: 'image',
@@ -721,6 +724,8 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             dataSource.conversion = conversion;
             staging.conversion = conversion;
         }
+        const warning = formatFloatHealthWarning(rawThumbnail, format);
+        if (warning) { this.floatHealthWarnings.set(dataSource, warning); }
         const displayThumbnail = convertNativePixels(rawThumbnail, format, dataSource.conversion);
         staging.thumbnailBytes = displayThumbnail;
 
@@ -754,6 +759,8 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         if (isFloatNativeFormat(format)) {
             dataSource.conversion = shouldScaleFloatTo255(rawSample, format) ? 'scale-255-uint8' : 'clamp-uint8';
         }
+        const warning = formatFloatHealthWarning(rawSample, format);
+        if (warning) { this.floatHealthWarnings.set(dataSource, warning); }
         const displaySample = convertNativePixels(rawSample, format, dataSource.conversion);
         const hash = createHash('sha256');
         hash.update(`${metadata.width}x${metadata.height}:${metadata.channels}:${metadata.descriptor.displayDtype}:${channelOrder}:`);
