@@ -35,7 +35,7 @@
   "activationEvents": [
     "onDebug"
   ],
-  "main": "./out/extension.js",
+  "main": "./dist/extension.js",
   "contributes": {
     "commands": [
       {
@@ -192,11 +192,14 @@
   "scripts": {
     "vscode:prepublish": "npm run compile:prod",
     "typecheck": "tsc -p ./ && tsc -p webview/tsconfig.json --noEmit",
+    "build:extension": "node scripts/build-extension.mjs",
+    "build:extension:prod": "node scripts/build-extension.mjs --minify",
     "build:webview": "node scripts/build-webview.mjs",
     "build:webview:prod": "node scripts/build-webview.mjs --minify",
-    "compile": "npm run typecheck && npm run build:webview",
-    "compile:prod": "npm run typecheck && npm run build:webview:prod",
+    "compile": "npm run typecheck && npm run build:extension && npm run build:webview",
+    "compile:prod": "npm run typecheck && npm run build:extension:prod && npm run build:webview:prod",
     "watch": "tsc -watch -p ./",
+    "watch:extension": "node scripts/build-extension.mjs --watch",
     "watch:webview": "node scripts/build-webview.mjs --watch",
     "lint": "eslint src webview/src --ext ts",
     "test": "npm run compile && node test-assets/test-logic.js && node test-assets/test-architecture.js && node test-assets/test-dap.js && node test-assets/test-renderer.js && node test-assets/test-webview.js && node test-assets/test-memory.js",
@@ -208,10 +211,10 @@
     "@types/vscode": "^1.85.0",
     "@typescript-eslint/eslint-plugin": "^6.15.0",
     "@typescript-eslint/parser": "^6.15.0",
+    "@vscode/vsce": "^3.9.2",
     "esbuild": "^0.28.2",
     "eslint": "^8.55.0",
-    "typescript": "^5.3.3",
-    "vsce": "^2.15.0"
+    "typescript": "^5.3.3"
   },
   "dependencies": {
     "libraw-wasm": "1.6.0",
