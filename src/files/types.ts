@@ -1,4 +1,4 @@
-import { ChannelOrder, ImageVisualization } from '../core/visualization';
+import { ChannelOrder, ImageVisualization, VisualizationItem } from '../core/visualization';
 
 export interface FileLoadInput {
     id: string;
@@ -17,7 +17,8 @@ export interface FileRawData {
 }
 
 export interface FileLoadResult {
-    image: ImageVisualization;
+    item?: VisualizationItem;
+    image?: ImageVisualization;
     rawData?: FileRawData;
 }
 

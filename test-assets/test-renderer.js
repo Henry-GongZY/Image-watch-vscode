@@ -332,5 +332,124 @@ test('renders 2-channel rg pixels into red/green channels and returns [c0, c1]',
     assertEqual(helpers.pixelChannelValues({ isFile: false, channels: 2, channelOrder: 'rg' }, 40, 180, 0, 255).join(','), '40,180');
 });
 
+const { getPointCloudRendererScript } = require('../out/webview/pointCloudRendererScript');
+const pcRuntime = new Function(
+    'const JET = new Uint8Array(256 * 3); for (let i = 0; i < 256; i++) { JET[i*3]=i; JET[i*3+1]=255-i; JET[i*3+2]=128; }' +
+    'function b64ToU8(b) { const buf = Buffer.from(b, "base64"); return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)); }' +
+    `${getPointCloudRendererScript()}; return { decodePointCloudAttribute, buildPointCloudBuffers, drawPointCloudThumbnail, createPointCloudRenderer };`
+)();
+
+test('decodes raw and base64 point-cloud attributes and builds all 5 color modes', () => {
+    const rawPos = new Float32Array([0, 0, 0, 1, 2, 10]);
+    const rawCol = new Uint8Array([255, 10, 20, 30, 200, 40]);
+    const rawInt = new Float32Array([0.0, 1.0]);
+    const item = {
+        id: 'pc-test',
+        kind: 'pointCloud',
+        pointCount: 2,
+        positions: { name: 'positions', components: 3, dtype: 'float32', encoding: 'raw', rawData: rawPos.buffer },
+        colors: { name: 'colors', components: 3, dtype: 'uint8', encoding: 'raw', rawData: rawCol.buffer },
+        intensity: { name: 'intensity', components: 1, dtype: 'float32', encoding: 'base64', base64Data: Buffer.from(rawInt.buffer).toString('base64') }
+    };
+    const decodedPos = pcRuntime.decodePointCloudAttribute(item.positions);
+    assertEqual(decodedPos.length, 6);
+    assertEqual(decodedPos[5], 10);
+
+    const bAuto = pcRuntime.buildPointCloudBuffers(item, 'auto');
+    assertEqual(bAuto.effectiveMode, 'rgb');
+    assertEqual(Array.from(bAuto.colors.subarray(0, 3)).join(','), '255,10,20');
+
+    const bHeight = pcRuntime.buildPointCloudBuffers(item, 'height');
+    assertEqual(bHeight.effectiveMode, 'height');
+    assertEqual(bHeight.colors[0], 0);
+    assertEqual(bHeight.colors[3], 255);
+
+    const bInt = pcRuntime.buildPointCloudBuffers(item, 'intensity');
+    assertEqual(bInt.effectiveMode, 'intensity');
+    assertEqual(bInt.colors[3], 255);
+
+    const bSolid = pcRuntime.buildPointCloudBuffers(item, 'solid');
+    assertEqual(bSolid.effectiveMode, 'solid');
+    assertEqual(Array.from(bSolid.colors.subarray(0, 3)).join(','), '96,190,255');
+
+    const bFallback = pcRuntime.buildPointCloudBuffers({ ...item, colors: undefined, intensity: undefined }, 'rgb');
+    assertEqual(bFallback.effectiveMode, 'height');
+});
+
+test('draws point-cloud thumbnail and drives 2D fallback orbit/pan/zoom/reset', () => {
+    const prevWin = global.window;
+    const winListeners = new Map();
+    global.window = {
+        devicePixelRatio: 1,
+        addEventListener: (t, fn) => {
+            if (!winListeners.has(t)) { winListeners.set(t, []); }
+            winListeners.get(t).push(fn);
+        }
+    };
+    const makeCanvas = () => {
+        const listeners = new Map();
+        let drawCalls = 0;
+        const ctx = {
+            setTransform() {}, fillRect() { drawCalls++; }, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, fillText() {},
+            fillStyle: '', strokeStyle: '', font: '', lineWidth: 1
+        };
+        return {
+            width: 0, height: 0, style: {},
+            getContext: () => ctx,
+            addEventListener: (t, fn) => { if (!listeners.has(t)) { listeners.set(t, []); } listeners.get(t).push(fn); },
+            emit: (t, ev) => (listeners.get(t) || []).forEach(fn => fn({ preventDefault() {}, stopPropagation() {}, ...ev })),
+            getDrawCalls: () => drawCalls
+        };
+    };
+    try {
+        const thumbCv = makeCanvas();
+        const item = {
+            id: 'pc-ui',
+            kind: 'pointCloud',
+            pointCount: 2,
+            positions: { name: 'positions', components: 3, dtype: 'float32', encoding: 'raw', rawData: new Float32Array([0, 0, 0, 1, 1, 1]).buffer }
+        };
+        pcRuntime.drawPointCloudThumbnail(thumbCv, item);
+        assertEqual(thumbCv.width, 64);
+        assertEqual(thumbCv.getDrawCalls() > 0, true);
+
+        const canvas = makeCanvas();
+        const controls = { style: { display: 'none' } };
+        const pixelBar = { textContent: '' };
+        const renderer = pcRuntime.createPointCloudRenderer({
+            pane: { clientWidth: 640, clientHeight: 480 },
+            canvas,
+            controls,
+            pixelBar,
+            colorSelect: { value: 'auto', addEventListener() {} },
+            sizeInput: { value: '2.5', addEventListener() {} },
+            resetBtn: { addEventListener() {} }
+        });
+        renderer.setPointCloud(item);
+        assertEqual(renderer.isActive(), true);
+        assertEqual(controls.style.display, 'flex');
+        assertEqual(pixelBar.textContent.includes('2 pts'), true);
+
+        const cam0 = renderer.getCameraState();
+        canvas.emit('mousedown', { button: 0, shiftKey: false, clientX: 100, clientY: 100 });
+        (winListeners.get('mousemove') || []).forEach(fn => fn({ clientX: 150, clientY: 120 }));
+        (winListeners.get('mouseup') || []).forEach(fn => fn({}));
+        const camOrbit = renderer.getCameraState();
+        assertEqual(camOrbit.yaw !== cam0.yaw, true, 'orbit updates yaw');
+
+        canvas.emit('wheel', { deltaY: 120 });
+        assertEqual(renderer.getCameraState().distance > camOrbit.distance, true, 'wheel zooms out');
+
+        canvas.emit('dblclick', {});
+        assertEqual(renderer.getCameraState().yaw, cam0.yaw, 'dblclick resets camera');
+
+        renderer.clear();
+        assertEqual(renderer.isActive(), false);
+        assertEqual(controls.style.display, 'none');
+    } finally {
+        global.window = prevWin;
+    }
+});
+
 console.log(`\nRenderer tests: ${passed} passed, ${failed} failed`);
 if (failed > 0) { process.exit(1); }

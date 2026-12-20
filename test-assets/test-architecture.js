@@ -8,16 +8,20 @@ const manifest = require('../package.json');
 
 let passed = 0;
 let failed = 0;
+const pendingTests = [];
 
 function test(name, fn) {
-    try {
-        fn();
-        console.log('  PASS:', name);
-        passed++;
-    } catch (error) {
-        console.error('  FAIL:', name, error.message);
-        failed++;
-    }
+    const run = async () => {
+        try {
+            await fn();
+            console.log('  PASS:', name);
+            passed++;
+        } catch (error) {
+            console.error('  FAIL:', name, error.message);
+            failed++;
+        }
+    };
+    pendingTests.push(run());
 }
 
 function assert(condition, message) {
@@ -382,5 +386,205 @@ test('reads stepped multi-channel uint16 RAW regions', () => {
     assertEqual(values.join(','), '1,2,3,4,5,6');
 });
 
-console.log(`\nArchitecture tests: ${passed} passed, ${failed} failed`);
-if (failed > 0) { process.exit(1); }
+console.log('\n[Architecture] point clouds and reserved containers');
+
+const { parsePointCloudWatchExpression, buildPointCloudVisualization } = require('../out/core/pointCloud');
+
+test('parses @pc(), pc:, and pointcloud: explicit watch expressions', () => {
+    assertEqual(parsePointCloudWatchExpression('@pc(my_pts)').explicit, true);
+    assertEqual(parsePointCloudWatchExpression('@pc(my_pts)').innerExpression, 'my_pts');
+    assertEqual(parsePointCloudWatchExpression('@pc(a.get(0))').innerExpression, 'a.get(0)');
+    assertEqual(parsePointCloudWatchExpression('pointcloud:cloud_arr').explicit, true);
+    assertEqual(parsePointCloudWatchExpression('pc: arr[:, :3]').innerExpression, 'arr[:, :3]');
+    assertEqual(parsePointCloudWatchExpression('normal_img').explicit, false);
+    assertEqual(parsePointCloudWatchExpression('@pc(a) + b').explicit, false);
+});
+
+test('loads ASCII, binary LE, and binary BE PLY point clouds with colors/intensity', async () => {
+    const registry = new FileLoaderRegistry();
+    assert(registry.extensions().includes('ply'));
+    assert(registry.extensions().includes('pcd'));
+
+    const asciiPly = Buffer.from([
+        'ply',
+        'format ascii 1.0',
+        'element vertex 2',
+        'property float x',
+        'property float y',
+        'property float z',
+        'property uchar red',
+        'property uchar green',
+        'property uchar blue',
+        'property float intensity',
+        'end_header',
+        '1.0 2.0 3.0 255 128 0 0.5',
+        '-1.0 0.5 4.0 0 64 255 0.9'
+    ].join('\n'));
+    const loadedAscii = await registry.load({ id: 'p1', name: 'a.ply', extension: 'ply', bytes: asciiPly });
+    assertEqual(loadedAscii.item.kind, 'pointCloud');
+    assertEqual(loadedAscii.item.pointCount, 2);
+    assertEqual(new Float32Array(loadedAscii.item.positions.rawData)[0], 1);
+    assertEqual(new Uint8Array(loadedAscii.item.colors.rawData)[0], 255);
+    assertEqual(new Float32Array(loadedAscii.item.intensity.rawData)[0], 0.5);
+
+    const headerLe = Buffer.from([
+        'ply',
+        'format binary_little_endian 1.0',
+        'element comment_meta 1',
+        'property list uchar uchar payload',
+        'element vertex 2',
+        'property float x',
+        'property float y',
+        'property float z',
+        'end_header\n'
+    ].join('\n'));
+    const metaBytes = Buffer.from([2, 0xaa, 0xbb]);
+    const vertsLe = Buffer.alloc(24);
+    [1, 2, 3, 4, 5, 6].forEach((v, i) => vertsLe.writeFloatLE(v, i * 4));
+    const loadedLe = await registry.load({ id: 'p2', name: 'le.ply', extension: 'ply', bytes: Buffer.concat([headerLe, metaBytes, vertsLe]) });
+    assertEqual(loadedLe.item.pointCount, 2);
+    assertEqual(new Float32Array(loadedLe.item.positions.rawData)[5], 6);
+
+    const headerBe = Buffer.from([
+        'ply',
+        'format binary_big_endian 1.0',
+        'element vertex 1',
+        'property float x',
+        'property float y',
+        'property float z',
+        'property float red',
+        'property float green',
+        'property float blue',
+        'end_header\n'
+    ].join('\n'));
+    const vertsBe = Buffer.alloc(24);
+    [2.5, -1.5, 0.5, 1.0, 0.0, 0.5].forEach((v, i) => vertsBe.writeFloatBE(v, i * 4));
+    const loadedBe = await registry.load({ id: 'p3', name: 'be.ply', extension: 'ply', bytes: Buffer.concat([headerBe, vertsBe]) });
+    assertEqual(new Float32Array(loadedBe.item.positions.rawData)[0], 2.5);
+    assertEqual(Array.from(new Uint8Array(loadedBe.item.colors.rawData)).join(','), '255,0,128');
+});
+
+function encodeLzfLiteralOnly(input) {
+    const chunks = [];
+    for (let i = 0; i < input.length; i += 32) {
+        const slice = input.subarray(i, Math.min(i + 32, input.length));
+        chunks.push(Buffer.from([slice.length - 1]), slice);
+    }
+    return Buffer.concat(chunks);
+}
+
+test('loads ASCII, binary, and binary_compressed LZF PCD point clouds with packed RGB', async () => {
+    const registry = new FileLoaderRegistry();
+
+    const rgbFloat = new Float32Array(new Uint32Array([0x00ff8040]).buffer)[0];
+    const asciiPcd = Buffer.from([
+        'VERSION 0.7',
+        'FIELDS x y z rgb',
+        'SIZE 4 4 4 4',
+        'TYPE F F F F',
+        'COUNT 1 1 1 1',
+        'WIDTH 2',
+        'HEIGHT 1',
+        'POINTS 2',
+        'DATA ascii',
+        `1 2 3 ${rgbFloat}`,
+        '4 5 6 0'
+    ].join('\n'));
+    const loadedAscii = await registry.load({ id: 'pcd1', name: 'a.pcd', extension: 'pcd', bytes: asciiPcd });
+    assertEqual(loadedAscii.item.pointCount, 2);
+    assertEqual(Array.from(new Uint8Array(loadedAscii.item.colors.rawData).subarray(0, 3)).join(','), '255,128,64');
+
+    const binHeader = Buffer.from([
+        'VERSION 0.7',
+        'FIELDS x y z intensity',
+        'SIZE 4 4 4 4',
+        'TYPE F F F F',
+        'WIDTH 2',
+        'HEIGHT 1',
+        'POINTS 2',
+        'DATA binary\n'
+    ].join('\n'));
+    const binBody = Buffer.alloc(32);
+    [1, 2, 3, 0.25, 4, 5, 6, 0.75].forEach((v, i) => binBody.writeFloatLE(v, i * 4));
+    const loadedBin = await registry.load({ id: 'pcd2', name: 'b.pcd', extension: 'pcd', bytes: Buffer.concat([binHeader, binBody]) });
+    assertEqual(loadedBin.item.pointCount, 2);
+    assertEqual(new Float32Array(loadedBin.item.intensity.rawData)[1], 0.75);
+
+    const compHeader = Buffer.from([
+        'VERSION 0.7',
+        'FIELDS x y z rgb',
+        'SIZE 4 4 4 4',
+        'TYPE F F F U',
+        'WIDTH 2',
+        'HEIGHT 1',
+        'POINTS 2',
+        'DATA binary_compressed\n'
+    ].join('\n'));
+    // Columnar layout: x0,x1, y0,y1, z0,z1, rgb0,rgb1
+    const unpacked = Buffer.alloc(32);
+    unpacked.writeFloatLE(1, 0); unpacked.writeFloatLE(4, 4);
+    unpacked.writeFloatLE(2, 8); unpacked.writeFloatLE(5, 12);
+    unpacked.writeFloatLE(3, 16); unpacked.writeFloatLE(6, 20);
+    unpacked.writeUInt32LE(0x00112233, 24); unpacked.writeUInt32LE(0x00445566, 28);
+    const compressed = encodeLzfLiteralOnly(unpacked);
+    const sizesBuf = Buffer.alloc(8);
+    sizesBuf.writeUInt32LE(compressed.length, 0);
+    sizesBuf.writeUInt32LE(unpacked.length, 4);
+    const loadedComp = await registry.load({ id: 'pcd3', name: 'c.pcd', extension: 'pcd', bytes: Buffer.concat([compHeader, sizesBuf, compressed]) });
+    assertEqual(loadedComp.item.pointCount, 2);
+    assertEqual(new Float32Array(loadedComp.item.positions.rawData)[3], 4);
+    assertEqual(Array.from(new Uint8Array(loadedComp.item.colors.rawData).subarray(3, 6)).join(','), '68,85,102');
+});
+
+test('reconciles PointCloudVisualization by contentFingerprint instead of JSON.stringify on ArrayBuffers', () => {
+    const store = new VisualizationStore();
+    const pc1 = buildPointCloudVisualization({
+        id: 'pc-1',
+        name: 'cloud',
+        source: 'scan',
+        positions: new Float32Array([0, 0, 0, 1, 1, 1])
+    });
+    const pc1Same = buildPointCloudVisualization({
+        id: 'pc-2',
+        name: 'cloud',
+        source: 'scan',
+        positions: new Float32Array([0, 0, 0, 1, 1, 1])
+    });
+    const pc2Diff = buildPointCloudVisualization({
+        id: 'pc-3',
+        name: 'cloud',
+        source: 'scan',
+        positions: new Float32Array([0, 0, 0, 9, 9, 9])
+    });
+    assert(store.reconcileItem('scan:cloud', pc1));
+    assertEqual(store.reconcileItem('scan:cloud', pc1Same), false, 'identical cloud must report unchanged');
+    assertEqual(store.reconcileItem('scan:cloud', pc2Diff), true, 'modified cloud rawData must report changed');
+    assertEqual(store.list()[0].id, 'pc-1');
+});
+
+test('recognizes Eigen, LibTorch, PCL/Open3D, Python point clouds, and Rust containers in context menu and selection parser', () => {
+    const menu = manifest.contributes.menus['debug/variables/context'].find(
+        item => item.command === 'image-watch-vscode.visualizeDebugVariable'
+    );
+    for (const token of ['rust', 'Eigen::', 'Tensor', 'pcl::PointCloud', 'open3d::geometry::PointCloud', 'ImageBuffer', 'ndarray::', 'open3d', 'trimesh']) {
+        assert(menu.when.includes(token), `context menu when clause missing ${token}`);
+    }
+    for (const [name, type] of [
+        ['mat', 'Eigen::MatrixXf'],
+        ['t', 'at::Tensor'],
+        ['pc', 'pcl::PointCloud<pcl::PointXYZRGB>'],
+        ['o3d', 'open3d::geometry::PointCloud'],
+        ['rimg', 'image::ImageBuffer<image::Rgb<u8>, Vec<u8>>'],
+        ['rnd', 'ndarray::ArrayBase<ndarray::OwnedRepr<f32>, ndarray::Ix2>'],
+        ['rpc', 'alloc::vec::Vec<[f32; 3]>'],
+        ['pypc', 'open3d.geometry.PointCloud']
+    ]) {
+        const sel = parseDebugVariableSelection({ sessionId: 's', variable: { name, type } });
+        assert(sel && sel.expression === name, `parseDebugVariableSelection failed for ${type}`);
+    }
+});
+
+Promise.all(pendingTests).then(() => {
+    console.log(`\nArchitecture tests: ${passed} passed, ${failed} failed`);
+    if (failed > 0) { process.exit(1); }
+});

@@ -112,10 +112,10 @@ export class LibRawLoader implements VisualizationFileLoader {
                 : undefined;
             if (rawData) {
                 visualization.rawSource = toRawSource(rawData);
-                return { image: visualization, rawData };
+                return { item: visualization, image: visualization, rawData };
             }
 
-            return { image: visualization };
+            return { item: visualization, image: visualization };
         } catch (error) {
             throw new Error(`LibRaw could not decode ${input.name}: ${errorMessage(error)}`);
         } finally {

@@ -1,4 +1,5 @@
 import { getImageRendererHelpersScript } from './webview/imageRendererScript';
+import { getPointCloudRendererScript } from './webview/pointCloudRendererScript';
 import { getViewportRendererScript } from './webview/viewportRendererScript';
 
 
@@ -186,6 +187,26 @@ canvas.pixel-overlay-cv{
 canvas.viewport-cv{
   position:absolute;top:0;left:0;display:block;image-rendering:auto;
 }
+canvas.pc-cv{
+  position:absolute;top:0;left:0;width:100%;height:100%;display:block;cursor:grab;
+}
+canvas.pc-cv:active{cursor:grabbing}
+.pc-controls{
+  position:absolute;top:8px;right:10px;z-index:6;
+  display:flex;align-items:center;gap:6px;padding:3px 6px;border-radius:4px;
+  background:var(--vscode-editorWidget-background,#252526);
+  background:color-mix(in srgb,var(--vscode-editorWidget-background,#252526) 92%,transparent);
+  border:1px solid var(--vscode-editorWidget-border,rgba(255,255,255,.18));
+  box-shadow:0 2px 8px rgba(0,0,0,.35);font-size:11px;
+}
+.pc-controls select,.pc-controls button{
+  height:22px;padding:0 6px;border-radius:3px;font-size:11px;cursor:pointer;
+  background:var(--vscode-input-background,#3c3c3c);
+  color:var(--vscode-input-foreground,#e0e0e0);
+  border:1px solid var(--vscode-input-border,#555);
+}
+.pc-controls button:hover{background:var(--vscode-button-secondaryHoverBackground,#4c4c4c)}
+.pc-controls input[type="range"]{width:64px;accent-color:var(--vscode-button-background,#0e639c)}
 
 /* Zoom label */
 .zoom-lbl{
@@ -272,10 +293,10 @@ function getBody(): string {
 
 <!-- Toolbar -->
 <div class="topbar">
-  <button class="btn"     id="btnLoad"    title="Load an image or camera RAW file">Load</button>
-  <button class="btn"     id="btnScan"    title="Scan current debug frame for image variables">Scan</button>
+  <button class="btn"     id="btnLoad"    title="Load an image, camera RAW, or point cloud file (.ply/.pcd)">Load</button>
+  <button class="btn"     id="btnScan"    title="Scan current debug frame for image or point cloud variables">Scan</button>
   <button class="btn sec" id="btnRefresh" title="Refresh all watch expressions">Refresh</button>
-  <button class="btn sec" id="btnClear"   title="Clear all images">Clear</button>
+  <button class="btn sec" id="btnClear"   title="Clear all items">Clear</button>
   <span class="spacer"></span>
   <span id="statusTxt" class="status-txt"></span>
 </div>
@@ -293,7 +314,7 @@ function getBody(): string {
     <div class="watch-input-area" id="watchInputArea" style="display:none">
       <div class="watch-row">
         <input class="watch-inp" id="watchInp" type="text"
-               placeholder="Variable or expression..."
+               placeholder="Variable, expression, or @pc(expr)..."
                onkeydown="if(event.key==='Enter')addWatch()">
         <button class="watch-add" onclick="addWatch()">+ Add</button>
       </div>
@@ -310,7 +331,7 @@ function getBody(): string {
   <div class="preview-pane" id="previewPane">
     <div class="preview-empty" id="previewEmpty">
       <div class="preview-empty-icon">🔭</div>
-      <span>Select an image from the list</span>
+      <span>Select an image or point cloud from the list</span>
     </div>
     <div class="raw-mode-switch" id="rawModeSwitch" style="display:none" role="group" aria-label="DNG display mode">
       <button class="raw-mode-btn active" id="modeSrgb" type="button" data-mode="srgb">sRGB</button>
@@ -320,6 +341,18 @@ function getBody(): string {
       <canvas class="preview-cv" id="previewCv"></canvas>
     </div>
     <canvas class="viewport-cv" id="viewportCv" style="display:none"></canvas>
+    <canvas class="pc-cv" id="pcCv" style="display:none"></canvas>
+    <div class="pc-controls" id="pcControls" style="display:none" aria-label="Point cloud controls">
+      <select id="pcColorMode" title="Color mode">
+        <option value="auto">Auto</option>
+        <option value="rgb">RGB</option>
+        <option value="height">Height (Z)</option>
+        <option value="intensity">Intensity</option>
+        <option value="solid">Solid</option>
+      </select>
+      <input id="pcPointSize" type="range" min="1" max="8" step="0.5" value="2.5" title="Point size">
+      <button id="pcResetBtn" type="button" title="Reset camera">Reset</button>
+    </div>
     <!-- Pixel overlay is NOT inside canvas-wrap: it renders in screen space, not scaled -->
     <canvas class="pixel-overlay-cv" id="pixelOverlayCv" style="display:none"></canvas>
     <div class="zoom-lbl"  id="zoomLbl"  style="display:none"></div>
@@ -422,6 +455,11 @@ const previewEmpty   = document.getElementById('previewEmpty');
 const canvasWrap     = document.getElementById('canvasWrap');
 const previewCv      = document.getElementById('previewCv');
 const viewportCv     = document.getElementById('viewportCv');
+const pcCv           = document.getElementById('pcCv');
+const pcControls     = document.getElementById('pcControls');
+const pcColorMode    = document.getElementById('pcColorMode');
+const pcPointSize    = document.getElementById('pcPointSize');
+const pcResetBtn     = document.getElementById('pcResetBtn');
 const pixelOverlayCv = document.getElementById('pixelOverlayCv');
 const zoomLbl        = document.getElementById('zoomLbl');
 const pixelBar     = document.getElementById('pixelBar');
@@ -429,7 +467,7 @@ const statusTxt    = document.getElementById('statusTxt');
 const tooltip      = document.getElementById('tooltip');
 const contextMenu  = document.getElementById('contextMenu');
 const previewEmptyText = previewEmpty.querySelector('span');
-const defaultPreviewMessage = previewEmptyText ? previewEmptyText.textContent : 'Select an image from the list';
+const defaultPreviewMessage = previewEmptyText ? previewEmptyText.textContent : 'Select an image or point cloud from the list';
 const ctxLinkView  = document.getElementById('ctxLinkView');
 const ctxHistogram = document.getElementById('ctxHistogram');
 const ctxHeatmap   = document.getElementById('ctxHeatmap');
@@ -442,6 +480,15 @@ const histTotal    = document.getElementById('histTotal');
 const histReadout  = document.getElementById('histReadout');
 const histLinear   = document.getElementById('histLinear');
 const histLog      = document.getElementById('histLog');
+const pointCloudRenderer = createPointCloudRenderer({
+  pane: previewPane,
+  canvas: pcCv,
+  controls: pcControls,
+  pixelBar,
+  colorSelect: pcColorMode,
+  sizeInput: pcPointSize,
+  resetBtn: pcResetBtn
+});
 const viewportRenderer = createViewportRenderer({
   pane: previewPane,
   canvas: viewportCv,
@@ -482,7 +529,7 @@ function applyImageUpdate(newImages) {
 
   for (let index = 0; index < newImages.length; index++) {
     const next = newImages[index];
-    if (next.isFile && decoded.has(next.id)) {
+    if (next.kind === 'image' && next.isFile && decoded.has(next.id)) {
       const cached = decoded.get(next.id);
       if (cached && cached.w > 0 && cached.h > 0) {
         next.width = cached.w;
@@ -497,13 +544,14 @@ function applyImageUpdate(newImages) {
         previous.name !== next.name || previous.kind !== next.kind || previous.source !== next.source ||
         previous.width !== next.width || previous.height !== next.height ||
         previous.channels !== next.channels || previous.dtype !== next.dtype ||
+        previous.pointCount !== next.pointCount ||
         previous.typeInfo !== next.typeInfo || previous.watchStatus !== next.watchStatus ||
         previous.watchError !== next.watchError) {
       listChanged = true;
     }
     if (!previous || previous.contentFingerprint !== next.contentFingerprint ||
-        previous.kind !== next.kind || previous.watchStatus !== next.watchStatus ||
-        previous.watchError !== next.watchError) {
+        previous.kind !== next.kind || previous.pointCount !== next.pointCount ||
+        previous.watchStatus !== next.watchStatus || previous.watchError !== next.watchError) {
       changedIds.add(next.id);
     }
   }
@@ -640,6 +688,11 @@ function renderList() {
   meta1.id = 'dims_' + imgData.id;
   if (imgData.kind === 'watchStatus') {
     meta1.textContent = watchStatusLabel(imgData.watchStatus);
+  } else if (imgData.kind === 'pointCloud') {
+    const total = imgData.totalPointCount && imgData.totalPointCount > imgData.pointCount
+      ? imgData.pointCount.toLocaleString() + ' / ' + imgData.totalPointCount.toLocaleString()
+      : (imgData.pointCount || 0).toLocaleString();
+    meta1.textContent = total + ' pts';
   } else if (imgData.width > 0 && imgData.height > 0) {
     meta1.textContent = imgData.width + ' x ' + imgData.height;
   }
@@ -650,6 +703,11 @@ function renderList() {
   if (imgData.kind === 'watchStatus') {
     meta2.textContent = imgData.watchError || 'No details available.';
     meta2.title = meta2.textContent;
+  } else if (imgData.kind === 'pointCloud') {
+    const tags = ['3D'];
+    if (imgData.colors) tags.push('RGB');
+    if (imgData.intensity) tags.push('I');
+    meta2.textContent = tags.join(' | ');
   } else if (imgData.isFile) {
     meta2.textContent = (imgData.mimeType || 'image').replace('image/', '').toUpperCase();
   } else if (imgData.channels > 0) {
@@ -680,7 +738,11 @@ function renderList() {
   item.appendChild(del);
 
   // Decode + draw thumbnail
-  if (imgData.kind !== 'watchStatus') { drawThumb(cv, imgData); }
+  if (imgData.kind === 'pointCloud') {
+    drawPointCloudThumbnail(cv, imgData);
+  } else if (imgData.kind !== 'watchStatus') {
+    drawThumb(cv, imgData);
+  }
 
   return item;
 }
@@ -832,9 +894,12 @@ function clearPreview() {
   lastHoverPixelKey = '';
   if (previewEmptyText) { previewEmptyText.textContent = defaultPreviewMessage; }
   viewportRenderer.clear();
+  pointCloudRenderer.clear();
   previewEmpty.style.display    = 'flex';
   canvasWrap.style.display      = 'none';
   viewportCv.style.display      = 'none';
+  pcCv.style.display            = 'none';
+  pcControls.style.display      = 'none';
   zoomLbl.style.display         = 'none';
   pixelBar.style.display        = 'none';
   pixelOverlayCv.style.display  = 'none';
@@ -873,6 +938,26 @@ function renderPreview(imgData) {
     }
     return;
   }
+  if (imgData.kind === 'pointCloud') {
+    viewportRenderer.clear();
+    previewEmpty.style.display   = 'none';
+    canvasWrap.style.display     = 'none';
+    viewportCv.style.display     = 'none';
+    pixelOverlayCv.style.display = 'none';
+    zoomLbl.style.display        = 'none';
+    histPanel.style.display      = 'none';
+    rawModeSwitch.style.display  = 'none';
+    histogramView                = null;
+    pv.loaded = false;
+    pcCv.style.display           = 'block';
+    pcControls.style.display     = 'flex';
+    pixelBar.style.display       = 'block';
+    pointCloudRenderer.setPointCloud(imgData);
+    return;
+  }
+  pointCloudRenderer.clear();
+  pcCv.style.display = 'none';
+  pcControls.style.display = 'none';
   const displayImage = activeDisplayImage(imgData);
   if (!displayImage) { clearPreview(); return; }
   const mode = displayImage.displayMode;
@@ -1358,6 +1443,8 @@ function hideContextMenu() {
   contextMenu.classList.remove('show');
 }
 previewPane.addEventListener('contextmenu', e => {
+  const active = images.find(i => i.id === selectedId);
+  if (active && active.kind === 'pointCloud') return;
   e.preventDefault();
   showContextMenu(e.clientX, e.clientY);
 });
@@ -1686,6 +1773,9 @@ if (typeof ResizeObserver !== 'undefined') {
   new ResizeObserver(() => {
     if (histogramView && histPanel.style.display !== 'none') drawHistogram(histogramView, -1);
   }).observe(histPanel);
+  new ResizeObserver(() => {
+    if (pointCloudRenderer.isActive()) pointCloudRenderer.resize();
+  }).observe(previewPane);
 }
 
 function jetLUT() {
@@ -1723,6 +1813,7 @@ function applyHeatmap(src, w, h) {
 
 // ���� Pixel fill helper ������������������������������������������������������������������������������������������������������������
 ${getViewportRendererScript()}
+${getPointCloudRendererScript()}
 ${getImageRendererHelpersScript()}
 
 function b64ToU8(b64) {

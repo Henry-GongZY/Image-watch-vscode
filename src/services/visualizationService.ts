@@ -6,6 +6,7 @@ import { getDebugSessionStopSequence, isDebugSessionStopped } from '../debug/ses
 import { CppVisualizationProvider } from '../providers/cpp/cppProvider';
 import { ProviderRegistry } from '../providers/providerRegistry';
 import { PythonVisualizationProvider } from '../providers/python/pythonProvider';
+import { RustVisualizationProvider } from '../providers/rust/rustProvider';
 import { ExtractionContext } from '../providers/types';
 
 export class UnsupportedDebugSessionError extends Error {}
@@ -20,7 +21,8 @@ export class VisualizationService {
     public constructor(
         private readonly registry = new ProviderRegistry([
             new PythonVisualizationProvider(),
-            new CppVisualizationProvider()
+            new CppVisualizationProvider(),
+            new RustVisualizationProvider()
         ])
     ) {}
 
@@ -29,7 +31,17 @@ export class VisualizationService {
         previousContentFingerprints?: ReadonlyMap<string, string>
     ): Promise<VisualizationItem[]> {
         const prepared = await this.prepare(session, 'scan', previousContentFingerprints);
-        return await prepared.provider.scan(prepared.context);
+        const results: VisualizationItem[] = [];
+        const seen = new Set<string>();
+        for (const provider of prepared.providers) {
+            const items = await provider.scan(prepared.context);
+            for (const item of items) {
+                if (seen.has(item.name)) { continue; }
+                seen.add(item.name);
+                results.push(item);
+            }
+        }
+        return results;
     }
 
     public async extractExpression(
@@ -42,7 +54,11 @@ export class VisualizationService {
             ? new Map([[expression, previousContentFingerprint]])
             : undefined;
         const prepared = await this.prepare(session, 'watch', previous);
-        return await prepared.provider.extractExpression(expression, prepared.context, typeHint);
+        for (const provider of prepared.providers) {
+            const item = await provider.extractExpression(expression, prepared.context, typeHint);
+            if (item) { return item; }
+        }
+        return null;
     }
 
     public async readImageRegion(
@@ -77,7 +93,9 @@ export class VisualizationService {
     ): Promise<Uint8Array | null> {
         if (!image.dataSource) { return null; }
         if (image.dataSource.nativeBuffer) {
-            const provider = this.registry.find(session);
+            const provider = (image.origin?.providerId
+                ? this.registry.list().find(candidate => candidate.id === image.origin?.providerId)
+                : undefined) ?? this.registry.find(session);
             const nativeBytes = await provider?.readImageRegion?.(image, session, region);
             if (nativeBytes) { return nativeBytes; }
             // CPU cv::Mat native thumbnailing is an opportunistic fast path.
@@ -118,8 +136,8 @@ export class VisualizationService {
         if (!isDebugSessionStopped(session.id)) {
             throw new NoActiveFrameError('Pause the debugger before scanning image data.');
         }
-        const provider = this.registry.find(session);
-        if (!provider) {
+        const providers = this.registry.findAll(session);
+        if (providers.length === 0) {
             throw new UnsupportedDebugSessionError(`Unsupported debugger: ${session.type}`);
         }
 
@@ -139,6 +157,6 @@ export class VisualizationService {
             },
             previousContentFingerprint: expression => previousContentFingerprints?.get(expression)
         };
-        return { provider, context };
+        return { providers, context };
     }
 }
