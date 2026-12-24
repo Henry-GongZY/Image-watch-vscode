@@ -3145,6 +3145,7 @@ addTest('supports Python cv2.UMat, direct ndarray (N,3)/(N,6) & list/tuple point
                     { name: 'np_pc6', type: 'numpy.ndarray', variablesReference: 13 },
                     { name: 'list_pc', type: 'list', variablesReference: 14 },
                     { name: 'np_1d', type: 'numpy.ndarray', variablesReference: 15 },
+                    { name: 'np_2d', type: 'numpy.ndarray', variablesReference: 18 },
                     { name: 'tuple_1d', type: 'tuple', variablesReference: 16 },
                     { name: 'pairs_2d', type: 'list', variablesReference: 17 }
                 ];
@@ -3175,6 +3176,11 @@ addTest('supports Python cv2.UMat, direct ndarray (N,3)/(N,6) & list/tuple point
                     if (expr.includes('ndarray-pointcloud')) { return { result: JSON.stringify(null) }; }
                     return { result: JSON.stringify({ shape: [4], dtype: 'float64' }) };
                 }
+                if (expr.includes('(np_2d)')) {
+                    if (expr.includes('ndarray-2d')) { return { result: JSON.stringify({ kind: 'ndarray-2d', count: 3, dtype: 'float64' }) }; }
+                    if (expr.includes('ndarray-pointcloud')) { return { result: JSON.stringify(null) }; }
+                    return { result: JSON.stringify({ shape: [3, 2], dtype: 'float64' }) };
+                }
                 if (expr.includes('(tuple_1d)')) {
                     if (expr.includes('seq-1d')) { return { result: JSON.stringify({ kind: 'seq-1d', count: 4 }) }; }
                     return { result: JSON.stringify(null) };
@@ -3204,6 +3210,9 @@ addTest('supports Python cv2.UMat, direct ndarray (N,3)/(N,6) & list/tuple point
             }
             if (expr.includes('np_1d') && expr.includes('b64encode')) {
                 return { result: `'${vec1d.toString('base64')}'` };
+            }
+            if (expr.includes('np_2d') && expr.includes('b64encode')) {
+                return { result: `'${pairs2d.toString('base64')}'` };
             }
             if (expr.includes('tuple_1d') && expr.includes('struct')) {
                 return { result: `'${vec1d.toString('base64')}'` };
@@ -3238,6 +3247,10 @@ addTest('supports Python cv2.UMat, direct ndarray (N,3)/(N,6) & list/tuple point
     assertEqual(Array.from(new Float32Array(byName.get('list_pc').positions.rawData)).join(','), '1,2,3,4,5,6');
     assertEqual(byName.get('np_1d')?.kind, 'plot');
     assertEqual(byName.get('np_1d')?.plotMode, 'line');
+    assertEqual(byName.get('np_2d')?.kind, 'plot');
+    assertEqual(byName.get('np_2d')?.plotMode, 'scatter');
+    assertEqual(Array.from(new Float64Array(byName.get('np_2d').xData)).join(','), '1,2,3');
+    assertEqual(Array.from(new Float64Array(byName.get('np_2d').yData)).join(','), '10,20,30');
     assertEqual(byName.get('tuple_1d')?.kind, 'plot');
     assertEqual(byName.get('tuple_1d')?.plotMode, 'line');
     assertEqual(byName.get('pairs_2d')?.kind, 'plot');
@@ -3754,4 +3767,147 @@ addTest('handles GDB 15.1 get() smart-pointer child, value pointer wrapper, and 
     );
     assert(qt5Item && qt5Item.kind === 'pointCloud' && qt5Item.pointCount === 2);
 });
+
+addTest('supports C arrays, Qt5/Qt6 QVector/QList/QPolygonF/QVector2D curves, smart pointers, and Eigen 3.4 aliases', async () => {
+    const { CppPlotExtractor } = require('../out/providers/cpp/cppPlotExtractor');
+    const { EigenMatrixExtractor, parseEigenTypeDescriptor } = require('../out/providers/cpp/eigenMatrixExtractor');
+    const { unwrapCppPointerType } = require('../out/providers/cpp/cppTypeUtils');
+
+    // Type utils: T(&)[N], T(*)[N], shared_ptr<T[N]>
+    assertEqual(unwrapCppPointerType('float (&)[4]').innerType, 'float [4]');
+    assertEqual(unwrapCppPointerType('float (&)[4]').kind, 'value');
+    assertEqual(unwrapCppPointerType('float (*)[4]').innerType, 'float [4]');
+    assertEqual(unwrapCppPointerType('float (*)[4]').kind, 'rawPtr');
+    assertEqual(unwrapCppPointerType('std::shared_ptr<float[4]>').innerType, 'float[4]');
+    assertEqual(unwrapCppPointerType('std::shared_ptr<float[4]>').kind, 'sharedPtr');
+    assertEqual(unwrapCppPointerType('std::vector<float>*').innerType, 'std::vector<float>');
+    assertEqual(unwrapCppPointerType('std::vector<float>*').kind, 'rawPtr');
+    assertEqual(unwrapCppPointerType('std::vector<cv::Mat>*').innerType, 'std::vector<cv::Mat>');
+    assertEqual(unwrapCppPointerType('std::vector<cv::Mat>*').kind, 'rawPtr');
+
+    // Eigen 3.4 aliases & Array3f fix
+    const arr3 = parseEigenTypeDescriptor('Eigen::Array3f');
+    assert(arr3 && arr3.compileRows === 3 && arr3.compileCols === 1, 'Eigen::Array3f must be 3x1');
+    const vecT = parseEigenTypeDescriptor('Eigen::Vector<float, 4>');
+    assert(vecT && vecT.compileRows === 4 && vecT.compileCols === 1, 'Eigen::Vector<float,4> must be 4x1');
+    const rvecT = parseEigenTypeDescriptor('Eigen::RowVector<double, 3>');
+    assert(rvecT && rvecT.compileRows === 1 && rvecT.compileCols === 3, 'Eigen::RowVector<double,3> must be 1x3');
+    const vecXT = parseEigenTypeDescriptor('Eigen::VectorX<int>');
+    assert(vecXT && vecXT.compileRows === -1 && vecXT.compileCols === 1, 'Eigen::VectorX<int> must be Dynamic x 1');
+
+    const f4Buf = Buffer.from(new Float32Array([1.5, 2.5, 3.5, 4.5]).buffer);
+    const d3Buf = Buffer.from(new Float64Array([0.5, 1.5, 2.5]).buffer);
+    const qlist5SlotBuf = Buffer.alloc(24);
+    qlist5SlotBuf.writeFloatLE(-1, 0);
+    qlist5SlotBuf.writeFloatLE(2, 8);
+    qlist5SlotBuf.writeFloatLE(5, 16);
+    const i3Buf = Buffer.from(new Int32Array([10, 20, 30]).buffer);
+    const polyBuf = Buffer.from(new Float64Array([0, 1, 10, 11, 20, 21]).buffer);
+    const v2dBuf = Buffer.from(new Float32Array([1, 2, 3, 4]).buffer);
+    const eigScatterBuf = Buffer.from(new Float32Array([10, 20, 30, 1, 2, 3]).buffer);
+
+    const memMap = {
+        '0x1000': f4Buf,
+        '0x2010': d3Buf,
+        '0x3010': qlist5SlotBuf,
+        '0x4000': i3Buf,
+        '0x5010': polyBuf,
+        '0x6000': polyBuf,
+        '0x7010': v2dBuf,
+        '0x8000': v2dBuf,
+        '0x9000': eigScatterBuf
+    };
+
+    const dap = {
+        session: { id: 'cpp-curves-full', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 10) { return [{ name: 'get()', value: '0x1000', memoryReference: '0x1000', variablesReference: 0 }]; }
+            // Qt5 QVector<double>: d=0x2000, offset=16
+            if (ref === 20) { return [{ name: 'd', value: '0x2000', memoryReference: '0x2000', variablesReference: 21 }]; }
+            if (ref === 21) { return [{ name: 'size', value: '3' }, { name: 'offset', value: '16' }]; }
+            // Qt5 QList<float>: p.d=0x3000 -> begin=0, end=3, array=0x3010 (8-byte inline slots)
+            if (ref === 30) { return [{ name: 'p', variablesReference: 31 }]; }
+            if (ref === 31) { return [{ name: 'd', value: '0x3000', memoryReference: '0x3000', variablesReference: 32 }]; }
+            if (ref === 32) { return [{ name: 'begin', value: '0' }, { name: 'end', value: '3' }, { name: 'array', value: '0x3010', memoryReference: '0x3010' }]; }
+            // Qt6 QList<int>: d.ptr=0x4000, d.size=3
+            if (ref === 40) { return [{ name: 'd', variablesReference: 41 }]; }
+            if (ref === 41) { return [{ name: 'ptr', value: '0x4000', memoryReference: '0x4000' }, { name: 'size', value: '3' }]; }
+            // Qt5 QPolygonF inheriting QVector<QPointF>
+            if (ref === 50) { return [{ name: 'QVector<QPointF>', variablesReference: 51 }]; }
+            if (ref === 51) { return [{ name: 'd', value: '0x5000', memoryReference: '0x5000', variablesReference: 52 }]; }
+            if (ref === 52) { return [{ name: 'size', value: '3' }, { name: 'offset', value: '16' }]; }
+            // std::shared_ptr<QPolygonF> (Qt6)
+            if (ref === 60) { return [{ name: 'get()', value: '0x6001', variablesReference: 61 }]; }
+            if (ref === 61) { return [{ name: 'QList<QPointF>', variablesReference: 62 }]; }
+            if (ref === 62) { return [{ name: 'd', variablesReference: 63 }]; }
+            if (ref === 63) { return [{ name: 'ptr', value: '0x6000', memoryReference: '0x6000' }, { name: 'size', value: '3' }]; }
+            // Qt5 QVector<QVector2D> & Qt5 QList<QVector2D> (8-byte inline slots)
+            if (ref === 70) { return [{ name: 'd', value: '0x7000', memoryReference: '0x7000', variablesReference: 71 }]; }
+            if (ref === 71) { return [{ name: 'size', value: '2' }, { name: 'offset', value: '16' }]; }
+            if (ref === 72) { return [{ name: 'd', value: '0x7ff0', memoryReference: '0x7ff0', variablesReference: 73 }]; }
+            if (ref === 73) { return [{ name: 'begin', value: '0' }, { name: 'end', value: '2' }, { name: 'array', value: '0x8000', memoryReference: '0x8000' }]; }
+            // live & expired weak_ptr<QList<QVector2D>> (Qt6)
+            if (ref === 80) { return [{ name: 'get()', value: '0x8001', variablesReference: 81 }]; }
+            if (ref === 81) { return [{ name: 'd', variablesReference: 82 }]; }
+            if (ref === 82) { return [{ name: 'ptr', value: '0x8000', memoryReference: '0x8000' }, { name: 'size', value: '2' }]; }
+            if (ref === 85) { return [{ name: 'get()', value: '0x8001', variablesReference: 81 }]; }
+            // Eigen::Matrix<float, 3, 2>*
+            if (ref === 90) { return [{ name: 'm_storage', variablesReference: 91 }]; }
+            if (ref === 91) { return [{ name: 'm_data', value: '0x9000', memoryReference: '0x9000' }, { name: 'm_rows', value: '3' }, { name: 'm_cols', value: '2' }]; }
+            return [];
+        },
+        async evaluate(expr) {
+            if (expr.includes('wp_exp')) { return { result: '1' }; }
+            if (expr.includes('wp_live')) { return { result: '0' }; }
+            throw new Error(`unexpected eval: ${expr}`);
+        },
+        async readMemory(ref, count, offset = 0) {
+            const buf = memMap[ref];
+            assert(buf, `unexpected readMemory ref ${ref}`);
+            return { data: buf.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+
+    const plotExt = new CppPlotExtractor();
+    const scanCtx = { ...makeContext(dap), source: 'scan' };
+
+    assert(!plotExt.canExtract({ expression: 's', type: 'char[16]' }), 'char[16] must be excluded');
+    const cVal = await plotExt.extract({ expression: 'a', type: 'float [4]', variablesReference: 0, variable: { name: 'a', value: '', memoryReference: '0x1000', variablesReference: 0 } }, scanCtx);
+    assert(cVal && cVal.plotMode === 'line' && Array.from(new Float64Array(cVal.yData)).join(',') === '1.5,2.5,3.5,4.5');
+    const cPtr = await plotExt.extract({ expression: 'pa', type: 'float (*)[4]', variablesReference: 0, variable: { name: 'pa', value: '0x1000', variablesReference: 0 } }, scanCtx);
+    assert(cPtr && cPtr.plotMode === 'line' && Array.from(new Float64Array(cPtr.yData)).join(',') === '1.5,2.5,3.5,4.5');
+    const cNull = await plotExt.extract({ expression: 'np', type: 'float (*)[4]', variablesReference: 0, variable: { name: 'np', value: '0x0', variablesReference: 0 } }, scanCtx);
+    assertEqual(cNull, null, 'null float (*)[4] must return null');
+    const cSp = await plotExt.extract({ expression: 'spa', type: 'std::shared_ptr<float[4]>', variablesReference: 10 }, scanCtx);
+    assert(cSp && cSp.plotMode === 'line' && Array.from(new Float64Array(cSp.yData)).join(',') === '1.5,2.5,3.5,4.5');
+
+    const q5v = await plotExt.extract({ expression: 'q5v', type: 'QVector<double>', variablesReference: 20 }, scanCtx);
+    assert(q5v && q5v.plotMode === 'line' && Array.from(new Float64Array(q5v.yData)).join(',') === '0.5,1.5,2.5');
+    const q5l = await plotExt.extract({ expression: 'q5l', type: 'QList<float>', variablesReference: 30 }, scanCtx);
+    assert(q5l && q5l.plotMode === 'line' && Array.from(new Float64Array(q5l.yData)).join(',') === '-1,2,5');
+    const q6l = await plotExt.extract({ expression: 'q6l', type: 'QList<int>', variablesReference: 40 }, scanCtx);
+    assert(q6l && q6l.plotMode === 'line' && Array.from(new Float64Array(q6l.yData)).join(',') === '10,20,30');
+
+    const q5p = await plotExt.extract({ expression: 'q5p', type: 'QPolygonF', variablesReference: 50 }, scanCtx);
+    assert(q5p && q5p.plotMode === 'scatter' && Array.from(new Float64Array(q5p.xData)).join(',') === '0,10,20');
+    const spP = await plotExt.extract({ expression: 'spp', type: 'std::shared_ptr<QPolygonF>', variablesReference: 60 }, scanCtx);
+    assert(spP && spP.plotMode === 'scatter' && Array.from(new Float64Array(spP.yData)).join(',') === '1,11,21');
+    const rawP = await plotExt.extract({ expression: 'rp', type: 'QPolygonF*', variablesReference: 61, variable: { name: 'rp', value: '0x6001', variablesReference: 61 } }, scanCtx);
+    assert(rawP && rawP.plotMode === 'scatter');
+
+    const q5v2 = await plotExt.extract({ expression: 'q5v2', type: 'QVector<QVector2D>', variablesReference: 70 }, scanCtx);
+    assert(q5v2 && q5v2.plotMode === 'scatter' && Array.from(new Float64Array(q5v2.xData)).join(',') === '1,3');
+    const q5l2 = await plotExt.extract({ expression: 'q5l2', type: 'QList<QVector2D>', variablesReference: 72 }, scanCtx);
+    assert(q5l2 && q5l2.plotMode === 'scatter' && Array.from(new Float64Array(q5l2.yData)).join(',') === '2,4');
+    const wpLive = await plotExt.extract({ expression: 'wp_live', type: 'std::weak_ptr<QList<QVector2D>>', variablesReference: 80, variable: { name: 'wp_live', value: 'std::weak_ptr (use count 1, weak count 1)', variablesReference: 80 } }, scanCtx);
+    assert(wpLive && wpLive.plotMode === 'scatter' && Array.from(new Float64Array(wpLive.xData)).join(',') === '1,3');
+    const wpExp = await plotExt.extract({ expression: 'wp_exp', type: 'std::weak_ptr<QList<QVector2D>>', variablesReference: 85, variable: { name: 'wp_exp', value: '', variablesReference: 85 } }, scanCtx);
+    assertEqual(wpExp, null, 'expired weak_ptr<QList<QVector2D>> must return null');
+
+    const eigPtr = await new EigenMatrixExtractor().extract({ expression: 'ep', type: 'Eigen::Matrix<float, 3, 2>*', variablesReference: 90, variable: { name: 'ep', value: '0x9001', variablesReference: 90 } }, scanCtx);
+    assert(eigPtr && eigPtr.kind === 'plot' && eigPtr.plotMode === 'scatter');
+    assertEqual(Array.from(new Float64Array(eigPtr.xData)).join(','), '10,20,30');
+    assertEqual(Array.from(new Float64Array(eigPtr.yData)).join(','), '1,2,3');
+});
+
 

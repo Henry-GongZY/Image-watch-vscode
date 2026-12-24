@@ -183,6 +183,28 @@ async function main() {
         assert(plot2d && plot2d.kind === 'plot' && plot2d.plotMode === 'scatter', 'live Python 2-tuple list scatter must extract');
         assert.deepEqual(Array.from(new Float64Array(plot2d.xData)), [1, 3, 5]);
         assert.deepEqual(Array.from(new Float64Array(plot2d.yData)), [2, 4, 6]);
+
+        const plotRealCheck = runPython(`
+import numbers
+is_real = lambda x: isinstance(x, numbers.Real) and not isinstance(x, bool)
+print(is_real(1.5) and is_real(3) and not is_real(True) and not is_real(False))
+`, []).trim();
+        assert.equal(plotRealCheck, 'True', 'numbers.Real check must accept numbers and reject bool');
+
+        if (numpyStatus === 'NUMPY_AVAILABLE=1') {
+            const npDap = {
+                session: { id: 'ci-py-np', type: 'debugpy' },
+                async evaluate(expr) {
+                    const script = `import numpy as np\narr_2d = np.array([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]], dtype=np.float32)\nprint(${expr})`;
+                    return { result: runPython(script, []).trim() };
+                }
+            };
+            const npCtx = { dap: npDap, frameId: 1, source: 'scan', createId: (p, n) => `${p}:${n}` };
+            const np2d = await new PythonPlotExtractor().extract({ expression: 'arr_2d', type: 'numpy.ndarray' }, npCtx);
+            assert(np2d && np2d.kind === 'plot' && np2d.plotMode === 'scatter', 'live NumPy (3,2) must extract as 2D scatter');
+            assert.deepEqual(Array.from(new Float64Array(np2d.xData)), [1, 2, 3]);
+            assert.deepEqual(Array.from(new Float64Array(np2d.yData)), [10, 20, 30]);
+        }
         console.log('  PASS: live python3 pure-Python point cloud & 1D/2D plot expressions verified');
 
         console.log('\nCI Python smoke tests: 4 passed, 0 failed');

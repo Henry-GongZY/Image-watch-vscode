@@ -65,7 +65,7 @@ export interface UnwrapCppOptions {
 }
 
 const POINTER_CHILD_NAMES = /^(?:_M_ptr|_Ptr|__ptr_|_M_head_impl|px|ptr|\[ptr\]|get\(\))$/i;
-const BASE_WRAPPER_NAMES = /^(?:\*.*|\[0\]|value|deref|get\(\)|_M_ptr|_Ptr|__ptr_|px|ptr|\[ptr\]|obj|target_|_M_t|_M_head_impl|__value_|_Myval2|_Mypair|std::__shared_ptr\b|std::__weak_ptr\b|std::_Ptr_base\b|std::__uniq_ptr_data\b|std::__uniq_ptr_impl\b|std::_Tuple_impl\b|std::_Head_base\b|std::__compressed_pair\b|std::_Compressed_pair\b|QPaintDevice\b|QArrayData\b|QTypedArrayData\b|Eigen::PlainObjectBase\b|Eigen::MatrixBase\b|pcl::PointCloud\b|open3d::geometry::PointCloud\b|at::TensorBase\b)/i;
+const BASE_WRAPPER_NAMES = /^(?:\*.*|\[0\]|value|deref|get\(\)|_M_ptr|_Ptr|__ptr_|px|ptr|\[ptr\]|obj|target_|_M_t|_M_head_impl|__value_|_Myval2|_Mypair|std::__shared_ptr\b|std::__weak_ptr\b|std::_Ptr_base\b|std::__uniq_ptr_data\b|std::__uniq_ptr_impl\b|std::_Tuple_impl\b|std::_Head_base\b|std::__compressed_pair\b|std::_Compressed_pair\b|QPaintDevice\b|QArrayData\b|QTypedArrayData\b|QVector<|QList<|QPolygonF\b|QListData\b|<anonymous\s+(?:union|struct)>|Eigen::PlainObjectBase\b|Eigen::MatrixBase\b|pcl::PointCloud\b|open3d::geometry::PointCloud\b|at::TensorBase\b)/i;
 
 function getChildPointer(child: DapVariable): string | null {
     return child.memoryReference ?? parsePointerFromString(child.value);
@@ -190,10 +190,7 @@ export async function resolveCppDerefExpression(
     if (kind === 'rawPtr' || kind === 'sharedPtr' || kind === 'uniquePtr' || kind === 'cvPtr') {
         return `(*(${expression}))`;
     }
-    // weak_ptr cannot use operator* in C++.
-    if (context.source === 'scan') {
-        return null;
-    }
+    // weak_ptr cannot use operator* in C++; probe pure refcount/pointer fields.
     const expiryProbes: readonly { expiredExpr: string; ptrExpr: string }[] = [
         {
             expiredExpr: `(int)((${expression})._M_refcount._M_pi == 0 || (${expression})._M_refcount._M_pi->_M_use_count <= 0)`,
@@ -296,26 +293,33 @@ export async function readStdVectorBuffer(
         if (parsed) { return parsed; }
     }
     if (expression && context.source === 'scan') {
-        try {
-            const startRes = await context.dap.evaluate(`(const void*)((${expression})._M_impl._M_start)`, context.frameId, 'watch');
-            const endRes = await context.dap.evaluate(`(const void*)((${expression})._M_impl._M_finish)`, context.frameId, 'watch');
-            const startPtr = startRes.memoryReference ?? parsePointerFromString(startRes.result);
-            const endPtr = endRes.memoryReference ?? parsePointerFromString(endRes.result);
-            const startBig = parsePointerBigInt(startPtr);
-            const endBig = parsePointerBigInt(endPtr);
-            if (startPtr && startBig !== null && endBig !== null && endBig >= startBig) {
-                const byteSpan = Number(endBig - startBig);
-                const sizeMatch = /length\s+(\d+)/i.exec(vectorVar?.value ?? '');
-                const count = sizeMatch
-                    ? Number.parseInt(sizeMatch[1], 10)
-                    : (elementBytesHint && elementBytesHint > 0 && byteSpan % elementBytesHint === 0 ? byteSpan / elementBytesHint : 0);
-                if (count > 0) {
-                    return { dataPointer: startPtr, count, endPointer: endPtr ?? undefined, byteSpan };
+        const layouts: readonly { start: string; end: string }[] = [
+            { start: `(${expression})._M_impl._M_start`, end: `(${expression})._M_impl._M_finish` },
+            { start: `(${expression}).__begin_`, end: `(${expression}).__end_` },
+            { start: `(${expression})._Mypair._Myval2._Myfirst`, end: `(${expression})._Mypair._Myval2._Mylast` }
+        ];
+        for (const layout of layouts) {
+            try {
+                const startRes = await context.dap.evaluate(`(const void*)(${layout.start})`, context.frameId, 'watch');
+                const endRes = await context.dap.evaluate(`(const void*)(${layout.end})`, context.frameId, 'watch');
+                const startPtr = startRes.memoryReference ?? parsePointerFromString(startRes.result);
+                const endPtr = endRes.memoryReference ?? parsePointerFromString(endRes.result);
+                const startBig = parsePointerBigInt(startPtr);
+                const endBig = parsePointerBigInt(endPtr);
+                if (startPtr && startBig !== null && endBig !== null && endBig >= startBig) {
+                    const byteSpan = Number(endBig - startBig);
+                    const sizeMatch = /length\s+(\d+)/i.exec(vectorVar?.value ?? '');
+                    const count = sizeMatch
+                        ? Number.parseInt(sizeMatch[1], 10)
+                        : (elementBytesHint && elementBytesHint > 0 && byteSpan % elementBytesHint === 0 ? byteSpan / elementBytesHint : 0);
+                    if (count > 0) {
+                        return { dataPointer: startPtr, count, endPointer: endPtr ?? undefined, byteSpan };
+                    }
+                    if (byteSpan === 0) { return { dataPointer: '0x0', count: 0 }; }
                 }
-                if (byteSpan === 0) { return { dataPointer: '0x0', count: 0 }; }
+            } catch {
+                // Try next STL ABI layout.
             }
-        } catch {
-            // Fall through if not libstdc++ layout.
         }
     }
     if (expression && context.source !== 'scan') {
@@ -336,13 +340,11 @@ export async function readStdVectorBuffer(
     return null;
 }
 
-async function parseStdVectorChildren(
-    ref: number,
+export async function parseStdVectorFromChildren(
+    children: readonly DapVariable[],
     elementBytesHint: number | undefined,
     context: ExtractionContext
 ): Promise<StdVectorBuffer | null> {
-    const children = await context.dap.getVariables(ref, 64);
-
     // 1. Direct libstdc++ (_M_impl -> _M_start / _M_finish)
     const mImpl = children.find(child => child.name === '_M_impl');
     if (mImpl?.variablesReference) {
@@ -396,6 +398,15 @@ async function parseStdVectorChildren(
         }
     }
     return null;
+}
+
+async function parseStdVectorChildren(
+    ref: number,
+    elementBytesHint: number | undefined,
+    context: ExtractionContext
+): Promise<StdVectorBuffer | null> {
+    const children = await context.dap.getVariables(ref, 64);
+    return await parseStdVectorFromChildren(children, elementBytesHint, context);
 }
 
 function computeVectorRange(
@@ -533,6 +544,300 @@ export async function readStdArrayBuffer(
         }
     }
     return null;
+}
+
+export interface QtArrayBuffer {
+    dataPointer: string;
+    count: number;
+    slotStride: number;
+    indirect: boolean;
+}
+
+function isExplicitNullValue(value?: string): boolean {
+    return Boolean(value && /^\s*(?:0x0+|0|nullptr|NULL)\s*$/i.test(value));
+}
+
+export async function readCArrayBuffer(
+    target: ExtractionTarget,
+    accessExpr: string,
+    context: ExtractionContext
+): Promise<string | null> {
+    const { kind } = unwrapCppPointerType(target.type);
+
+    if (kind === 'rawPtr') {
+        const valPtr = parsePointerFromString(target.variable?.value);
+        if ((valPtr !== null && isNullPointer(valPtr)) || isExplicitNullValue(target.variable?.value)) {
+            return null;
+        }
+        if (valPtr && !isNullPointer(valPtr)) {
+            return valPtr;
+        }
+        if (target.variablesReference) {
+            const children = await context.dap.getVariables(target.variablesReference, 4);
+            const first = children.find(v => /^\[0\]$|^0$/.test(v.name.trim()));
+            const firstPtr = first ? getChildPointer(first) : null;
+            if (firstPtr && !isNullPointer(firstPtr)) { return firstPtr; }
+        }
+        try {
+            const res = await context.dap.evaluate(`(const void*)(${target.expression})`, context.frameId, 'watch');
+            const ptr = res.memoryReference ?? parsePointerFromString(res.result);
+            if (ptr && !isNullPointer(ptr)) { return ptr; }
+        } catch {
+            // Fall through.
+        }
+        return null;
+    }
+
+    if (kind === 'value') {
+        const directMem = target.variable?.memoryReference;
+        if (directMem && !isNullPointer(directMem)) { return directMem; }
+        if (target.variablesReference) {
+            const children = await context.dap.getVariables(target.variablesReference, 4);
+            const first = children.find(v => /^\[0\]$|^0$/.test(v.name.trim()));
+            const firstPtr = first ? getChildPointer(first) : null;
+            if (firstPtr && !isNullPointer(firstPtr)) { return firstPtr; }
+        }
+        try {
+            const res = await context.dap.evaluate(`(const void*)(&((${accessExpr})[0]))`, context.frameId, 'watch');
+            const ptr = res.memoryReference ?? parsePointerFromString(res.result);
+            if (ptr && !isNullPointer(ptr)) { return ptr; }
+        } catch {
+            // Fall through.
+        }
+        return null;
+    }
+
+    // Smart pointer to C array: shared_ptr<T[N]>, unique_ptr<T[N]>, weak_ptr<T[N]>, cv::Ptr<T[N]>
+    if (target.variablesReference) {
+        const children = await unwrapCppVariable(
+            target.variablesReference,
+            context,
+            vars => vars.some(v => POINTER_CHILD_NAMES.test(v.name.trim()) || /^\[0\]$|^0$/.test(v.name.trim())),
+            10,
+            { variableValue: target.variable?.value, type: target.type, expression: target.expression }
+        );
+        if (children.length === 0) { return null; }
+        const ptrChild = children.find(v => POINTER_CHILD_NAMES.test(v.name.trim()));
+        if (ptrChild) {
+            const addr = parsePointerFromString(ptrChild.value) ?? ptrChild.memoryReference ?? null;
+            if ((addr !== null && isNullPointer(addr)) || isExplicitNullValue(ptrChild.value)) {
+                return null;
+            }
+            if (addr && !isNullPointer(addr)) { return addr; }
+            if (ptrChild.variablesReference > 0) {
+                const sub = await context.dap.getVariables(ptrChild.variablesReference, 4);
+                const first = sub.find(v => /^\[0\]$|^0$/.test(v.name.trim()));
+                const firstPtr = first ? getChildPointer(first) : null;
+                if (firstPtr && !isNullPointer(firstPtr)) { return firstPtr; }
+            }
+        }
+        const firstDirect = children.find(v => /^\[0\]$|^0$/.test(v.name.trim()));
+        const firstDirectPtr = firstDirect ? getChildPointer(firstDirect) : null;
+        if (firstDirectPtr && !isNullPointer(firstDirectPtr)) { return firstDirectPtr; }
+        return null;
+    }
+
+    if (kind === 'weakPtr') {
+        const deref = await resolveCppDerefExpression(target.expression, target.type, context);
+        if (!deref) { return null; }
+        try {
+            const res = await context.dap.evaluate(`(const void*)(&((${deref})[0]))`, context.frameId, 'watch');
+            const ptr = res.memoryReference ?? parsePointerFromString(res.result);
+            if (ptr && !isNullPointer(ptr)) { return ptr; }
+        } catch {
+            // Fall through.
+        }
+        return null;
+    }
+
+    const candidates = [
+        `(const void*)((${target.expression})._M_ptr)`,
+        `(const void*)((${target.expression}).__ptr_)`,
+        `(const void*)((${target.expression})._Ptr)`,
+        `(const void*)((${target.expression})._M_t._M_t._M_head_impl)`,
+        `(const void*)((${target.expression}).get())`
+    ];
+    for (const expr of candidates) {
+        try {
+            const res = await context.dap.evaluate(expr, context.frameId, 'watch');
+            const ptr = res.memoryReference ?? parsePointerFromString(res.result);
+            if (ptr && !isNullPointer(ptr)) { return ptr; }
+        } catch {
+            // Try next smart-pointer ABI layout.
+        }
+    }
+    return null;
+}
+
+export async function readQtArrayContainer(
+    target: ExtractionTarget,
+    accessExpr: string,
+    elementBytes: number,
+    context: ExtractionContext
+): Promise<QtArrayBuffer | null> {
+    const { kind } = unwrapCppPointerType(target.type);
+    if (kind === 'rawPtr') {
+        const valPtr = parsePointerFromString(target.variable?.value);
+        if ((valPtr !== null && isNullPointer(valPtr)) || isExplicitNullValue(target.variable?.value)) {
+            return null;
+        }
+    }
+
+    let dataPointer: string | null = null;
+    let count = 0;
+    let slotStride = elementBytes;
+    let indirect = false;
+
+    if (target.variablesReference) {
+        const children = await unwrapCppVariable(
+            target.variablesReference,
+            context,
+            vars => vars.some(v => v.name === 'd' || v.name === 'p' || /^(?:\[size\]|size)$/i.test(v.name)),
+            10,
+            { variableValue: target.variable?.value, type: target.type, expression: target.expression }
+        );
+        if (children.length === 0) { return null; }
+
+        let dVar = children.find(v => v.name === 'd');
+        if (!dVar) {
+            const pVar = children.find(v => v.name === 'p');
+            if (pVar?.variablesReference) {
+                const pChildren = await unwrapCppVariable(
+                    pVar.variablesReference,
+                    context,
+                    vars => vars.some(v => v.name === 'd'),
+                    4
+                );
+                dVar = pChildren.find(v => v.name === 'd');
+            }
+        }
+
+        if (dVar) {
+            const dBasePtr = dVar.memoryReference ?? parsePointerFromString(dVar.value);
+            if ((dBasePtr !== null && isNullPointer(dBasePtr)) || isExplicitNullValue(dVar.value)) {
+                return null;
+            }
+            if (dVar.variablesReference > 0) {
+                const dChildren = await unwrapCppVariable(
+                    dVar.variablesReference,
+                    context,
+                    vars => vars.some(v => /^(?:size|ptr|offset|begin|end|array)$/i.test(v.name)),
+                    4
+                );
+                const ptrVar = dChildren.find(v => v.name === 'ptr');
+                const sizeVar = dChildren.find(v => v.name === 'size');
+                const offsetVar = dChildren.find(v => v.name === 'offset');
+                const beginVar = dChildren.find(v => v.name === 'begin');
+                const endVar = dChildren.find(v => v.name === 'end');
+                const arrayVar = dChildren.find(v => v.name === 'array');
+
+                const parsedSize = parseIntegerFromString(sizeVar?.value);
+                if (parsedSize !== null && parsedSize > 0) {
+                    count = parsedSize;
+                }
+                // 1. Qt6 QList/QVector/QPolygonF: d.ptr, d.size
+                if (ptrVar) {
+                    const ptr = ptrVar.memoryReference ?? parsePointerFromString(ptrVar.value);
+                    if (ptr && !isNullPointer(ptr)) {
+                        dataPointer = ptr;
+                        slotStride = elementBytes;
+                        indirect = false;
+                    }
+                }
+                // 2. Qt5 QVector/QPolygonF: QTypedArrayData<T>* d -> d + d->offset, d->size
+                if (!dataPointer && offsetVar && dBasePtr && !isNullPointer(dBasePtr)) {
+                    const offset = parseIntegerFromString(offsetVar.value);
+                    const baseBig = parsePointerBigInt(dBasePtr);
+                    if (offset !== null && offset >= 0 && baseBig !== null) {
+                        dataPointer = `0x${(baseBig + BigInt(offset)).toString(16)}`;
+                        slotStride = elementBytes;
+                        indirect = false;
+                    }
+                }
+                // 3. Qt5 QList: QListData::Data* (p.d or d) -> array + begin * sizeof(void*), count = end - begin
+                if (!dataPointer && beginVar && endVar) {
+                    const beginIdx = parseIntegerFromString(beginVar.value);
+                    const endIdx = parseIntegerFromString(endVar.value);
+                    if (beginIdx !== null && endIdx !== null && beginIdx >= 0 && endIdx > beginIdx) {
+                        const ptrBytes = 8;
+                        let arrayBasePtr = arrayVar ? getChildPointer(arrayVar) : null;
+                        if (!arrayBasePtr && arrayVar?.variablesReference) {
+                            const arrChildren = await context.dap.getVariables(arrayVar.variablesReference, 4);
+                            const firstElem = arrChildren.find(v => /^\[0\]$|^0$/.test(v.name.trim()));
+                            arrayBasePtr = firstElem ? getChildPointer(firstElem) : null;
+                        }
+                        if (!arrayBasePtr && dBasePtr && !isNullPointer(dBasePtr)) {
+                            const baseBig = parsePointerBigInt(dBasePtr);
+                            if (baseBig !== null) {
+                                arrayBasePtr = `0x${(baseBig + BigInt(16)).toString(16)}`;
+                            }
+                        }
+                        const arrayBaseBig = parsePointerBigInt(arrayBasePtr);
+                        if (arrayBaseBig !== null) {
+                            dataPointer = `0x${(arrayBaseBig + BigInt(beginIdx * ptrBytes)).toString(16)}`;
+                            count = endIdx - beginIdx;
+                            slotStride = ptrBytes;
+                            indirect = elementBytes > ptrBytes;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Pretty-printer fallback: [size]/size + [0]/0
+        if (!dataPointer) {
+            const sizeVar = children.find(v => /^(?:\[size\]|size)$/i.test(v.name));
+            const firstVar = children.find(v => /^\[0\]$|^0$/.test(v.name));
+            const parsedSize = parseIntegerFromString(sizeVar?.value);
+            const firstPtr = firstVar ? getChildPointer(firstVar) : null;
+            if (parsedSize && parsedSize > 0 && firstPtr && !isNullPointer(firstPtr)) {
+                count = parsedSize;
+                dataPointer = firstPtr;
+                slotStride = elementBytes;
+                indirect = false;
+            }
+        }
+    }
+
+    // 5. Watch fallback
+    if (context.source !== 'scan') {
+        if (count <= 0) {
+            try {
+                const res = await context.dap.evaluate(`(long long)((${accessExpr}).size())`, context.frameId, 'watch');
+                count = parseIntegerFromString(res.result) ?? 0;
+            } catch {
+                // ignore
+            }
+        }
+        if (isNullPointer(dataPointer)) {
+            try {
+                const res = await context.dap.evaluate(`(const void*)((${accessExpr}).constData())`, context.frameId, 'watch');
+                const ptr = res.memoryReference ?? parsePointerFromString(res.result);
+                if (ptr && !isNullPointer(ptr)) {
+                    dataPointer = ptr;
+                    slotStride = elementBytes;
+                    indirect = false;
+                }
+            } catch {
+                try {
+                    const res = await context.dap.evaluate(`(const void*)((${accessExpr}).p.d->array + (${accessExpr}).p.d->begin)`, context.frameId, 'watch');
+                    const ptr = res.memoryReference ?? parsePointerFromString(res.result);
+                    if (ptr && !isNullPointer(ptr)) {
+                        dataPointer = ptr;
+                        slotStride = 8;
+                        indirect = elementBytes > 8;
+                    }
+                } catch {
+                    // ignore
+                }
+            }
+        }
+    }
+
+    if (!dataPointer || isNullPointer(dataPointer) || count <= 0) {
+        return null;
+    }
+    return { dataPointer, count, slotStride, indirect };
 }
 
 function unescapeCString(value: string): string {

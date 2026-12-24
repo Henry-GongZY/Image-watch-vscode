@@ -310,7 +310,53 @@ async function main() {
         assert.deepEqual(Array.from(new Float64Array(vec1d.yData)), [10, 20, 30, 40]);
         console.log('  PASS: buf_a (std::vector<float> -> 1D line plot)');
 
-        console.log('\nCI C++ GDB smoke tests: 20 passed, 0 failed');
+        for (const vName of ['sp_vec_f', 'wp_vec_f_live', 'ptr_vec_f']) {
+            const vItem = byName.get(vName);
+            assert(vItem && vItem.kind === 'plot' && vItem.plotMode === 'line', `${vName} must scan as 1D line plot`);
+            assert.deepEqual(Array.from(new Float64Array(vItem.yData)), [10, 20, 30, 40]);
+        }
+        assert(!byName.has('wp_vec_f_expired'), 'wp_vec_f_expired must NOT be extracted');
+        console.log('  PASS: sp_vec_f / wp_vec_f_live / ptr_vec_f unwrapped; wp_vec_f_expired skipped');
+
+        for (const aName of ['c_arr_1d', 'ptr_c_arr', 'sp_c_arr']) {
+            const aItem = byName.get(aName);
+            assert(aItem && aItem.kind === 'plot' && aItem.plotMode === 'line', `${aName} must scan as 1D line plot`);
+            assert.deepEqual(Array.from(new Float64Array(aItem.yData)), [1.5, 2.5, 3.5, 4.5]);
+        }
+        assert(!byName.has('c_str'), 'c_str (char[8]) must NOT be scanned as plot');
+        console.log('  PASS: c_arr_1d / ptr_c_arr / sp_c_arr -> 1D line plot; c_str excluded');
+
+        const qt5VecD = byName.get('qt5_vec_d');
+        assert(qt5VecD && qt5VecD.kind === 'plot' && qt5VecD.plotMode === 'line', 'qt5_vec_d must scan as 1D line plot');
+        assert.deepEqual(Array.from(new Float64Array(qt5VecD.yData)), [0.5, 1.5, 2.5]);
+        console.log('  PASS: qt5_vec_d (Qt5 QVector<double> -> 1D line plot)');
+
+        const qt6ListF = byName.get('qt6_list_f');
+        assert(qt6ListF && qt6ListF.kind === 'plot' && qt6ListF.plotMode === 'line', 'qt6_list_f must scan as 1D line plot');
+        assert.deepEqual(Array.from(new Float64Array(qt6ListF.yData)), [-2, 0, 4]);
+        console.log('  PASS: qt6_list_f (Qt6 QList<float> -> 1D line plot)');
+
+        for (const pName of ['qt_poly', 'sp_poly']) {
+            const pItem = byName.get(pName);
+            assert(pItem && pItem.kind === 'plot' && pItem.plotMode === 'scatter', `${pName} must scan as 2D scatter plot`);
+            assert.deepEqual(Array.from(new Float64Array(pItem.xData)), [0, 10, 20]);
+            assert.deepEqual(Array.from(new Float64Array(pItem.yData)), [1, 11, 21]);
+        }
+        console.log('  PASS: qt_poly / sp_poly (QPolygonF -> 2D scatter plot)');
+
+        const qt5Vec2d = byName.get('qt5_vec2d');
+        assert(qt5Vec2d && qt5Vec2d.kind === 'plot' && qt5Vec2d.plotMode === 'scatter', 'qt5_vec2d must scan as 2D scatter plot');
+        assert.deepEqual(Array.from(new Float64Array(qt5Vec2d.xData)), [1, 3]);
+        assert.deepEqual(Array.from(new Float64Array(qt5Vec2d.yData)), [2, 4]);
+        console.log('  PASS: qt5_vec2d (Qt5 QVector<QVector2D> -> 2D scatter plot)');
+
+        const qt6List2d = byName.get('qt6_list2d');
+        assert(qt6List2d && qt6List2d.kind === 'plot' && qt6List2d.plotMode === 'scatter', 'qt6_list2d must scan as 2D scatter plot');
+        assert.deepEqual(Array.from(new Float64Array(qt6List2d.xData)), [5, 7]);
+        assert.deepEqual(Array.from(new Float64Array(qt6List2d.yData)), [6, 8]);
+        console.log('  PASS: qt6_list2d (Qt6 QList<QVector2D> -> 2D scatter plot)');
+
+        console.log('\nCI C++ GDB smoke tests: 26 passed, 0 failed');
     } catch (err) {
         try {
             const gdbVersion = execFileSync('gdb', ['--version'], { encoding: 'utf8' }).split(/\r?\n/)[0];

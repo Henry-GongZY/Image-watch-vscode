@@ -7,7 +7,7 @@ import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../type
 import { parseDebuggerJson, unwrapDebuggerString } from './pythonResult';
 
 interface PythonPlotMetadata {
-    kind: 'ndarray-1d' | 'torch-1d' | 'seq-1d' | 'seq-2d';
+    kind: 'ndarray-1d' | 'ndarray-2d' | 'torch-1d' | 'seq-1d' | 'seq-2d';
     count: number;
     dtype?: string;
 }
@@ -43,13 +43,20 @@ export class PythonPlotExtractor implements ContainerExtractor {
             const totalCount = meta.count;
             const step = Math.max(1, Math.ceil(totalCount / MAX_PLOT_POINTS));
             const sampledCount = Math.ceil(totalCount / step);
+            const dtypeLabel = meta.dtype ? ` ${meta.dtype}` : '';
 
-            if (meta.kind === 'seq-2d') {
-                const rawBytes = await this.readBase64Bytes(
-                    `__import__('base64').b64encode(b''.join(__import__('struct').pack('<dd', float(p[0]), float(p[1])) for p in (${expr})[::${step}])).decode()`,
-                    sampledCount * 16,
-                    context
-                );
+            if (meta.kind === 'seq-2d' || meta.kind === 'ndarray-2d') {
+                let rawBytes: Uint8Array | null;
+                if (meta.kind === 'seq-2d') {
+                    rawBytes = await this.readBase64Bytes(
+                        `__import__('base64').b64encode(b''.join(__import__('struct').pack('<dd', float(p[0]), float(p[1])) for p in (${expr})[::${step}])).decode()`,
+                        sampledCount * 16,
+                        context
+                    );
+                } else {
+                    const contExpr = `__import__('numpy').ascontiguousarray(__import__('numpy').asarray(${expr})[::${step}, :2], dtype='<f8')`;
+                    rawBytes = await this.readArrayBytes(contExpr, sampledCount * 16, context);
+                }
                 if (!rawBytes) { return null; }
                 const view = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
                 const x = new Float64Array(sampledCount);
@@ -68,7 +75,7 @@ export class PythonPlotExtractor implements ContainerExtractor {
                     totalPointCount: totalCount,
                     xLabel: 'X',
                     yLabel: 'Y',
-                    typeInfo: `${target.type ?? 'list/tuple'} (${totalCount} pts, 2D scatter)`,
+                    typeInfo: `${target.type ?? meta.kind}${dtypeLabel} (${totalCount} pts, 2D scatter)`,
                     origin: {
                         providerId: 'python',
                         extractorId: this.id,
@@ -101,7 +108,6 @@ export class PythonPlotExtractor implements ContainerExtractor {
                 if (x) { x[i] = i * step; }
             }
 
-            const dtypeLabel = meta.dtype ? ` ${meta.dtype}` : '';
             return buildPlotVisualization({
                 id: context.createId(this.id, expr),
                 name: expr,
@@ -125,19 +131,23 @@ export class PythonPlotExtractor implements ContainerExtractor {
     }
 
     private metadataExpression(expr: string, minLen: number): string {
+        const isReal = `(lambda c: isinstance(c, __import__('numbers').Real) and not isinstance(c, bool))`;
+        const isPair = `(lambda p: ((isinstance(p, (list, tuple)) and len(p) == 2) or (hasattr(p, 'shape') and getattr(p, 'shape', None) == (2,) and hasattr(p, 'dtype') and 'numpy' in type(p).__module__.lower())) and ${isReal}(p[0]) and ${isReal}(p[1]))`;
         const seqCheck =
             `(lambda s: (` +
             `{'kind': 'seq-1d', 'count': len(s)} ` +
-            `if all(isinstance(s[i], (int, float)) and not isinstance(s[i], bool) for i in ({0, len(s) - 1} | set(range(0, len(s), max(1, len(s) // 64))))) else (` +
+            `if all(${isReal}(s[i]) for i in ({0, len(s) - 1} | set(range(0, len(s), max(1, len(s) // 64))))) else (` +
             `{'kind': 'seq-2d', 'count': len(s)} ` +
-            `if (len(s) >= 2 and all(isinstance(s[i], (list, tuple)) and len(s[i]) == 2 and all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in s[i]) for i in ({0, len(s) - 1} | set(range(0, len(s), max(1, len(s) // 64)))))) else None)` +
+            `if (len(s) >= ${minLen} and all(${isPair}(s[i]) for i in ({0, len(s) - 1} | set(range(0, len(s), max(1, len(s) // 64)))))) else None)` +
             `) if (${minLen} <= len(s) <= 2000000) else None)`;
         const tensorCheck =
             `({'kind': 'torch-1d', 'count': int(v.shape[0]), 'dtype': str(v.dtype)} ` +
             `if (len(v.shape) == 1 and int(v.shape[0]) >= ${minLen} and 'bool' not in str(v.dtype).lower() and 'complex' not in str(v.dtype).lower()) else None)`;
         const ndarrayCheck =
             `({'kind': 'ndarray-1d', 'count': int(v.shape[0]), 'dtype': str(v.dtype)} ` +
-            `if (len(v.shape) == 1 and int(v.shape[0]) >= ${minLen} and getattr(v.dtype, 'kind', '') in ('f', 'i', 'u')) else None)`;
+            `if (len(v.shape) == 1 and int(v.shape[0]) >= ${minLen} and getattr(v.dtype, 'kind', '') in ('f', 'i', 'u')) else (` +
+            `{'kind': 'ndarray-2d', 'count': int(v.shape[0]), 'dtype': str(v.dtype)} ` +
+            `if (len(v.shape) == 2 and int(v.shape[0]) >= ${minLen} and int(v.shape[1]) == 2 and getattr(v.dtype, 'kind', '') in ('f', 'i', 'u')) else None))`;
         return `(lambda v: __import__('json').dumps((` +
             `${seqCheck}(v) if isinstance(v, (list, tuple)) else (` +
             `${tensorCheck} if (hasattr(v, 'detach') and hasattr(v, 'cpu') and hasattr(v, 'shape')) else (` +

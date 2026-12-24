@@ -103,11 +103,12 @@ export class PythonPointCloudExtractor implements ContainerExtractor {
 
     private metadataExpression(expr: string, allowExplicitOnlyShapes: boolean): string {
         const colsTuple = allowExplicitOnlyShapes ? '(3, 4, 6)' : '(3, 6)';
+        const isReal = `(lambda c: isinstance(c, __import__('numbers').Real) and not isinstance(c, bool))`;
+        const isTriple = `(lambda p: ((isinstance(p, (list, tuple)) and len(p) == 3) or (hasattr(p, 'shape') and getattr(p, 'shape', None) == (3,) and hasattr(p, 'dtype') and 'numpy' in type(p).__module__.lower())) and ${isReal}(p[0]) and ${isReal}(p[1]) and ${isReal}(p[2]))`;
         const seqCheck =
             `(lambda s: {'kind': 'sequence-pointcloud', 'count': len(s), 'hasColors': False, 'hasIntensity': False} ` +
             `if (0 < len(s) <= 2000000 and all(` +
-            `isinstance(s[i], (list, tuple)) and len(s[i]) == 3 and ` +
-            `all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in s[i]) ` +
+            `${isTriple}(s[i]) ` +
             `for i in ({0, len(s) - 1} | set(range(0, len(s), max(1, len(s) // 64))))` +
             `)) else None)`;
         const ndarrayDirect =

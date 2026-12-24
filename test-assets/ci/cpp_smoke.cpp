@@ -163,6 +163,16 @@ public:
     QImageData* d;
 };
 
+struct QVector2D {
+    float xp;
+    float yp;
+};
+
+struct QPointF {
+    double xp;
+    double yp;
+};
+
 struct QVector3D {
     float xp;
     float yp;
@@ -175,9 +185,10 @@ struct QArrayDataQt5 {
     int64_t offset;
 };
 
+template <typename T, size_t N>
 struct QVectorQt5Buffer {
     QArrayDataQt5 header;
-    QVector3D items[2];
+    T items[N];
 };
 
 template <typename T>
@@ -185,6 +196,8 @@ class QVector {
 public:
     QArrayDataQt5* d;
 };
+
+class QPolygonF : public QVector<QPointF> {};
 
 template <typename T>
 struct QArrayDataPointerQt6 {
@@ -327,7 +340,7 @@ int main() {
     std::array<cv::Point3d, 2> cv_pts_arr = { { { -1.0, -2.0, -3.0 }, { 7.0, 8.0, 9.0 } } };
 
     // 9. Qt5 QVector<QVector3D> & Qt6 QList<QVector3D>
-    QVectorQt5Buffer qvec5_storage{ { 2, 0, static_cast<int64_t>(sizeof(QArrayDataQt5)) }, { { 1.f, 2.f, 3.f }, { 4.f, 5.f, 6.f } } };
+    QVectorQt5Buffer<QVector3D, 2> qvec5_storage{ { 2, 0, static_cast<int64_t>(sizeof(QArrayDataQt5)) }, { { 1.f, 2.f, 3.f }, { 4.f, 5.f, 6.f } } };
     QVector<QVector3D> qt5_vec3d{ &qvec5_storage.header };
     QVector3D qt6_items[2] = { { 7.f, 8.f, 9.f }, { 10.f, 11.f, 12.f } };
     QList<QVector3D> qt6_list3d{ { qt6_items, 2 } };
@@ -357,6 +370,36 @@ int main() {
     write_f32(0, 1.f); write_f32(4, 2.f); write_f32(8, 3.f); write_u32(12, 0x00FF2244U);
     write_f32(16, 4.f); write_f32(20, 5.f); write_f32(24, 6.f); write_u32(28, 0x00112233U);
 
+    // 11. C++ curves: vector smart/raw pointers, C arrays, Qt scalar/polygon/QVector2D
+    auto sp_vec_f = std::make_shared<std::vector<float>>(buf_a);
+    std::weak_ptr<std::vector<float>> wp_vec_f_live = sp_vec_f;
+    std::weak_ptr<std::vector<float>> wp_vec_f_expired;
+    {
+        auto temp_vec = std::make_shared<std::vector<float>>(buf_a);
+        wp_vec_f_expired = temp_vec;
+    }
+    std::vector<float>* ptr_vec_f = &buf_a;
+
+    float c_arr_1d[4] = { 1.5f, 2.5f, 3.5f, 4.5f };
+    float (*ptr_c_arr)[4] = &c_arr_1d;
+    std::shared_ptr<float[4]> sp_c_arr(new float[4]{ 1.5f, 2.5f, 3.5f, 4.5f });
+    char c_str[8] = "hello";
+
+    QVectorQt5Buffer<double, 3> qvec5_d_storage{ { 3, 0, static_cast<int64_t>(sizeof(QArrayDataQt5)) }, { 0.5, 1.5, 2.5 } };
+    QVector<double> qt5_vec_d{ &qvec5_d_storage.header };
+    float qt6_f_items[3] = { -2.f, 0.f, 4.f };
+    QList<float> qt6_list_f{ { qt6_f_items, 3 } };
+
+    QVectorQt5Buffer<QPointF, 3> qpoly_storage{ { 3, 0, static_cast<int64_t>(sizeof(QArrayDataQt5)) }, { { 0.0, 1.0 }, { 10.0, 11.0 }, { 20.0, 21.0 } } };
+    QPolygonF qt_poly;
+    qt_poly.d = &qpoly_storage.header;
+    auto sp_poly = std::make_shared<QPolygonF>(qt_poly);
+
+    QVectorQt5Buffer<QVector2D, 2> qvec5_2d_storage{ { 2, 0, static_cast<int64_t>(sizeof(QArrayDataQt5)) }, { { 1.f, 2.f }, { 3.f, 4.f } } };
+    QVector<QVector2D> qt5_vec2d{ &qvec5_2d_storage.header };
+    QVector2D qt6_2d_items[2] = { { 5.f, 6.f }, { 7.f, 8.f } };
+    QList<QVector2D> qt6_list2d{ { qt6_2d_items, 2 } };
+
     std::cout << "CI_CPP_SMOKE_READY\n"; // BP_CI_CPP_SMOKE
     return (eigen_col_dyn.m_storage.m_rows +
             eigen_line_1d.m_storage.m_rows +
@@ -367,5 +410,9 @@ int main() {
             qt_img.d->width + sp_qimg->d->width + up_qimg->d->width +
             (wp_qimg_live.expired() ? 0 : 1) + (wp_qimg_expired.expired() ? 1 : 0) +
             static_cast<int64_t>(ros_img.width + cv_pts_vec.size() + cv_pts_arr.size()) +
-            qt5_vec3d.d->size + qt6_list3d.d.size + static_cast<int64_t>(ros_pc2.width)) > 0 ? 0 : 1;
+            qt5_vec3d.d->size + qt6_list3d.d.size + static_cast<int64_t>(ros_pc2.width) +
+            static_cast<int64_t>(sp_vec_f->size() + (wp_vec_f_live.expired() ? 0 : 1) + (wp_vec_f_expired.expired() ? 1 : 0) + ptr_vec_f->size()) +
+            static_cast<int64_t>(c_arr_1d[0] + (*ptr_c_arr)[0] + sp_c_arr[0] + c_str[0]) +
+            qt5_vec_d.d->size + qt6_list_f.d.size + qt_poly.d->size + sp_poly->d->size +
+            qt5_vec2d.d->size + qt6_list2d.d.size) > 0 ? 0 : 1;
 }

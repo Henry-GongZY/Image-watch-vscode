@@ -45,13 +45,27 @@ export function unwrapCppPointerType(type?: string): { innerType: string; kind: 
 
     for (let hop = 0; hop < 4; hop++) {
         current = cleanOuterQualifiers(current);
-        if (!current || NON_POINTER_CONTAINER.test(current)) {
+        if (!current) {
             break;
+        }
+        const refArrMatch = /^([\s\S]+?)\s*\(\s*&\s*\)\s*(\[\s*\d+\s*\])$/.exec(current);
+        if (refArrMatch) {
+            current = `${refArrMatch[1].trim()} ${refArrMatch[2].trim()}`;
+            continue;
+        }
+        const ptrArrMatch = /^([\s\S]+?)\s*\(\s*\*\s*(?:const|volatile)?\s*\)\s*(\[\s*\d+\s*\])$/.exec(current);
+        if (ptrArrMatch) {
+            if (outerKind === 'value') { outerKind = 'rawPtr'; }
+            current = `${ptrArrMatch[1].trim()} ${ptrArrMatch[2].trim()}`;
+            continue;
         }
         if (/\*\s*(?:const|volatile)?\s*$/.test(current)) {
             if (outerKind === 'value') { outerKind = 'rawPtr'; }
             current = current.replace(/\s*\*\s*(?:const|volatile)?\s*$/, '').trim();
             continue;
+        }
+        if (NON_POINTER_CONTAINER.test(current)) {
+            break;
         }
         const smartMatch = SMART_PTR_TEMPLATE.exec(current);
         if (smartMatch) {

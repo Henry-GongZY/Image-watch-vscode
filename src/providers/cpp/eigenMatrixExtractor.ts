@@ -61,9 +61,11 @@ const EIGEN_SCALAR_MAP: Readonly<Record<string, EigenScalarDescriptor>> = {
     char: es('int8', 1, 'char'),
     bool: es('bool', 1, 'bool'),
     'unsigned short': es('uint16', 2, 'uint16_t'),
+    'unsigned short int': es('uint16', 2, 'uint16_t'),
     uint16_t: es('uint16', 2, 'uint16_t'),
     'std::uint16_t': es('uint16', 2, 'uint16_t'),
     short: es('int16', 2, 'int16_t'),
+    'short int': es('int16', 2, 'int16_t'),
     int16_t: es('int16', 2, 'int16_t'),
     'std::int16_t': es('int16', 2, 'int16_t'),
     int: es('int32', 4, 'int32_t'),
@@ -72,10 +74,16 @@ const EIGEN_SCALAR_MAP: Readonly<Record<string, EigenScalarDescriptor>> = {
     'unsigned int': es('uint32', 4, 'uint32_t'),
     uint32_t: es('uint32', 4, 'uint32_t'),
     'std::uint32_t': es('uint32', 4, 'uint32_t'),
+    long: es('int64', 8, 'long'),
+    'long int': es('int64', 8, 'long'),
     'long long': es('int64', 8, 'int64_t'),
+    'long long int': es('int64', 8, 'int64_t'),
     int64_t: es('int64', 8, 'int64_t'),
     'std::int64_t': es('int64', 8, 'int64_t'),
+    'unsigned long': es('uint64', 8, 'unsigned long'),
+    'unsigned long int': es('uint64', 8, 'unsigned long'),
     'unsigned long long': es('uint64', 8, 'uint64_t'),
+    'unsigned long long int': es('uint64', 8, 'uint64_t'),
     uint64_t: es('uint64', 8, 'uint64_t'),
     'std::uint64_t': es('uint64', 8, 'uint64_t')
 };
@@ -166,7 +174,7 @@ export function parseEigenTypeDescriptor(type?: string): EigenTypeDescriptor | n
         if (!scalar) { return null; }
         const dim1 = arrAlias[1] === 'X' || arrAlias[1] === 'Dynamic' ? -1 : Number.parseInt(arrAlias[1], 10);
         const dim2 = !arrAlias[2]
-            ? dim1
+            ? 1
             : (arrAlias[2] === 'X' || arrAlias[2] === 'Dynamic' ? -1 : Number.parseInt(arrAlias[2], 10));
         return { scalar, compileRows: dim1, compileCols: dim2, rowMajor: false, isMap };
     }
@@ -180,6 +188,37 @@ export function parseEigenTypeDescriptor(type?: string): EigenTypeDescriptor | n
             scalar,
             compileRows: vecAlias[1] ? 1 : len,
             compileCols: vecAlias[1] ? len : 1,
+            rowMajor: false,
+            isMap
+        };
+    }
+
+    const vecXTmpl = /^Eigen::(Row)?VectorX\s*<([\s\S]+)>$/i.exec(inner);
+    if (vecXTmpl) {
+        const args = splitTopLevelTemplateArgs(vecXTmpl[2]);
+        const scalarKey = (args[0] ?? '').replace(/\s+/g, ' ').trim();
+        const scalar = EIGEN_SCALAR_MAP[scalarKey];
+        if (!scalar) { return null; }
+        return {
+            scalar,
+            compileRows: vecXTmpl[1] ? 1 : -1,
+            compileCols: vecXTmpl[1] ? -1 : 1,
+            rowMajor: false,
+            isMap
+        };
+    }
+
+    const vecTmpl = /^Eigen::(Row)?Vector\s*<([\s\S]+)>$/i.exec(inner);
+    if (vecTmpl) {
+        const args = splitTopLevelTemplateArgs(vecTmpl[2]);
+        const scalarKey = (args[0] ?? '').replace(/\s+/g, ' ').trim();
+        const scalar = EIGEN_SCALAR_MAP[scalarKey];
+        if (!scalar) { return null; }
+        const len = parseEigenDimToken(args[1]);
+        return {
+            scalar,
+            compileRows: vecTmpl[1] ? 1 : len,
+            compileCols: vecTmpl[1] ? len : 1,
             rowMajor: false,
             isMap
         };

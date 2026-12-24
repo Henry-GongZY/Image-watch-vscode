@@ -17,10 +17,10 @@ export class PythonVisualizationProvider implements DebugVisualizationProvider {
     private readonly extractors: readonly ContainerExtractor[] = [
         new PythonPointCloudExtractor(),
         new OpenCvUMatExtractor(),
+        new PythonPlotExtractor(),
         new TorchTensorExtractor(),
         new NumpyExtractor(),
         new PillowExtractor(),
-        new PythonPlotExtractor(),
         new ArrayLikeExtractor()
     ];
 

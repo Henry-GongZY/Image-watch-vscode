@@ -5,9 +5,9 @@ import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../type
 import { selectCppDialect } from './cppDialect';
 import {
     isNullPointer,
-    parseIntegerFromString,
-    parsePointerBigInt,
     parsePointerFromString,
+    parseStdVectorFromChildren,
+    readQtArrayContainer,
     readStdArrayBuffer,
     readStdVectorBuffer,
     resolveCppDerefExpression,
@@ -128,6 +128,12 @@ export class CppPointCloudExtractor implements ContainerExtractor {
         const parsedExpr = parsePointCloudWatchExpression(target.expression);
         const expr = parsedExpr.innerExpression;
         const { innerType, kind } = unwrapCppPointerType(target.type);
+        if (kind === 'rawPtr') {
+            const valPtr = parsePointerFromString(target.variable?.value);
+            if ((valPtr !== null && isNullPointer(valPtr)) || /^\s*(?:0x0+|0|nullptr|NULL)\s*$/i.test(target.variable?.value ?? '')) {
+                return null;
+            }
+        }
         const runtime = selectCppDialect(context.dap.session).id;
 
         let accessExpr = kind === 'value' ? expr : `(*(${expr}))`;
@@ -332,22 +338,10 @@ export class CppPointCloudExtractor implements ContainerExtractor {
                 { variableValue: target.variable?.value, type: target.type, expression: target.expression }
             );
             if (unwrapped.length === 0) { return null; }
-            const mImpl = unwrapped.find(v => v.name === '_M_impl');
-            if (mImpl?.variablesReference) {
-                const sub = await context.dap.getVariables(mImpl.variablesReference, 16);
-                const start = sub.find(v => v.name === '_M_start');
-                const finish = sub.find(v => v.name === '_M_finish');
-                const startPtr = start?.memoryReference ?? parsePointerFromString(start?.value);
-                const endPtr = finish?.memoryReference ?? parsePointerFromString(finish?.value);
-                const startBig = parsePointerBigInt(startPtr);
-                const endBig = parsePointerBigInt(endPtr);
-                if (startPtr && startBig !== null && endBig !== null && endBig > startBig) {
-                    const span = Number(endBig - startBig);
-                    if (span % layout.stride === 0) {
-                        dataPointer = startPtr;
-                        totalPoints = span / layout.stride;
-                    }
-                }
+            const parsed = await parseStdVectorFromChildren(unwrapped, layout.stride, context);
+            if (parsed && parsed.count > 0 && !isNullPointer(parsed.dataPointer)) {
+                dataPointer = parsed.dataPointer;
+                totalPoints = parsed.count;
             }
         }
         if (!dataPointer) {
@@ -404,95 +398,50 @@ export class CppPointCloudExtractor implements ContainerExtractor {
         runtime: string,
         context: ExtractionContext
     ): Promise<PointCloudVisualization | null> {
-        let dataPointer: string | null = null;
-        let count = 0;
-
-        if (target.variablesReference) {
-            const children = await unwrapCppVariable(
-                target.variablesReference,
-                context,
-                vars => vars.some(v => v.name === 'd' || /^(?:\[size\]|size)$/i.test(v.name)),
-                10,
-                { variableValue: target.variable?.value, type: target.type, expression: target.expression }
-            );
-            if (children.length === 0) { return null; }
-
-            const dVar = children.find(v => v.name === 'd');
-            if (dVar) {
-                const dBasePtr = dVar.memoryReference ?? parsePointerFromString(dVar.value);
-                if (dBasePtr !== null && isNullPointer(dBasePtr)) { return null; }
-                if (dVar.variablesReference > 0) {
-                    const dChildren = await unwrapCppVariable(
-                        dVar.variablesReference,
-                        context,
-                        vars => vars.some(v => /^(?:size|ptr|offset)$/i.test(v.name)),
-                        4
-                    );
-                    const ptrVar = dChildren.find(v => v.name === 'ptr');
-                    const sizeVar = dChildren.find(v => v.name === 'size');
-                    const offsetVar = dChildren.find(v => v.name === 'offset');
-                    const parsedSize = parseIntegerFromString(sizeVar?.value);
-                    if (parsedSize !== null && parsedSize > 0) {
-                        count = parsedSize;
-                    }
-                    // Qt6: QArrayDataPointer<QVector3D> d -> d.ptr, d.size
-                    if (ptrVar) {
-                        const ptr = ptrVar.memoryReference ?? parsePointerFromString(ptrVar.value);
-                        if (ptr && !isNullPointer(ptr)) { dataPointer = ptr; }
-                    }
-                    // Qt5: QTypedArrayData<QVector3D> *d -> d + d->offset, d->size
-                    if (!dataPointer && offsetVar && dBasePtr && !isNullPointer(dBasePtr)) {
-                        const offset = parseIntegerFromString(offsetVar.value);
-                        const baseBig = parsePointerBigInt(dBasePtr);
-                        if (offset !== null && offset >= 0 && baseBig !== null) {
-                            dataPointer = `0x${(baseBig + BigInt(offset)).toString(16)}`;
-                        }
-                    }
-                }
-            }
-
-            if (!dataPointer) {
-                const sizeVar = children.find(v => /^(?:\[size\]|size)$/i.test(v.name));
-                const firstVar = children.find(v => /^\[0\]$|^0$/.test(v.name));
-                const parsedSize = parseIntegerFromString(sizeVar?.value);
-                const firstPtr = firstVar?.memoryReference ?? parsePointerFromString(firstVar?.value);
-                if (parsedSize && parsedSize > 0 && firstPtr && !isNullPointer(firstPtr)) {
-                    count = parsedSize;
-                    dataPointer = firstPtr;
-                }
-            }
-        }
-
-        if (context.source !== 'scan') {
-            if (count <= 0) {
-                try {
-                    const res = await context.dap.evaluate(`(long long)((${accessExpr}).size())`, context.frameId, 'watch');
-                    count = parseIntegerFromString(res.result) ?? 0;
-                } catch {
-                    // ignore
-                }
-            }
-            if (isNullPointer(dataPointer)) {
-                try {
-                    const res = await context.dap.evaluate(`(const void*)((${accessExpr}).constData())`, context.frameId, 'watch');
-                    dataPointer = res.memoryReference ?? parsePointerFromString(res.result);
-                } catch {
-                    // ignore
-                }
-            }
-        }
-
-        if (!dataPointer || isNullPointer(dataPointer) || count <= 0) {
+        const qtBuf = await readQtArrayContainer(target, accessExpr, 12, context);
+        if (!qtBuf || isNullPointer(qtBuf.dataPointer) || qtBuf.count <= 0) {
             return null;
+        }
+        if (qtBuf.indirect) {
+            const totalPoints = qtBuf.count;
+            const step = Math.max(1, Math.ceil(totalPoints / MAX_POINT_CLOUD_POINTS));
+            const sampledCount = Math.ceil(totalPoints / step);
+            const positions = new Float32Array(sampledCount * 3);
+            for (let i = 0; i < sampledCount; i++) {
+                const idx = i * step;
+                const ptrRaw = await readMemoryBytes(context.dap, qtBuf.dataPointer, 8, undefined, idx * qtBuf.slotStride);
+                if (!ptrRaw || ptrRaw.byteLength < 8) { return null; }
+                const elemPtr = `0x${new DataView(ptrRaw.buffer, ptrRaw.byteOffset, 8).getBigUint64(0, true).toString(16)}`;
+                if (isNullPointer(elemPtr)) { return null; }
+                const elemRaw = await readMemoryBytes(context.dap, elemPtr, 12);
+                if (!elemRaw || elemRaw.byteLength < 12) { return null; }
+                const view = new DataView(elemRaw.buffer, elemRaw.byteOffset, elemRaw.byteLength);
+                positions[i * 3] = view.getFloat32(0, true);
+                positions[i * 3 + 1] = view.getFloat32(4, true);
+                positions[i * 3 + 2] = view.getFloat32(8, true);
+            }
+            return buildPointCloudVisualization({
+                id: context.createId('qt-pc', target.expression),
+                name: target.expression,
+                source: context.source,
+                positions,
+                totalPointCount: totalPoints,
+                typeInfo: 'QVector<QVector3D>',
+                origin: {
+                    providerId: 'cpp',
+                    extractorId: 'qt-qvector3d-pointcloud',
+                    runtime
+                }
+            });
         }
         return await this.buildPointCloudFromBuffer(
             target.expression,
             'qt-pc',
             'QVector<QVector3D>',
             'qt-qvector3d-pointcloud',
-            dataPointer,
-            count,
-            { stride: 12, isDouble: false, label: 'QVector3D' },
+            qtBuf.dataPointer,
+            qtBuf.count,
+            { stride: qtBuf.slotStride, isDouble: false, label: 'QVector3D' },
             runtime,
             context
         );
