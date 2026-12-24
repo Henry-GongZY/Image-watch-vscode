@@ -1,5 +1,11 @@
 import * as zlib from 'zlib';
-import { ImageVisualization, PointCloudAttribute, PointCloudVisualization, ScalarType } from './visualization';
+import {
+    ImageVisualization,
+    PlotVisualization,
+    PointCloudAttribute,
+    PointCloudVisualization,
+    ScalarType
+} from './visualization';
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const NPY_MAGIC = Buffer.from([0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59, 0x01, 0x00]);
@@ -294,6 +300,31 @@ export function encodePly(cloud: PointCloudVisualization): Uint8Array {
         lines.push(line);
     }
 
+    const encoded = Buffer.from(lines.join('\n') + '\n', 'utf8');
+    return new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+}
+
+function decodeFloat64Buffer(buf: ArrayBuffer | undefined): Float64Array | null {
+    if (!(buf instanceof ArrayBuffer)) { return null; }
+    const count = Math.floor(buf.byteLength / 8);
+    if (count <= 0) { return null; }
+    const copy = new Uint8Array(count * 8);
+    copy.set(new Uint8Array(buf, 0, count * 8));
+    return new Float64Array(copy.buffer, 0, count);
+}
+
+export function encodePlotCsv(plot: PlotVisualization): Uint8Array {
+    const y = decodeFloat64Buffer(plot.yData);
+    const x = decodeFloat64Buffer(plot.xData);
+    const hasX = Boolean(x) || plot.plotMode === 'scatter';
+    const header = hasX ? 'x,y' : 'index,y';
+    const lines: string[] = [header];
+    const count = y ? Math.min(plot.pointCount, y.length) : 0;
+    for (let i = 0; i < count; i++) {
+        const xv = x && i < x.length ? x[i] : i;
+        const yv = y ? y[i] : 0;
+        lines.push(`${xv},${yv}`);
+    }
     const encoded = Buffer.from(lines.join('\n') + '\n', 'utf8');
     return new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength);
 }

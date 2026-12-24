@@ -6,6 +6,7 @@ import { DapVariable } from '../../debug/types';
 import { imageWatchWarn } from '../../debug/logger';
 import { ContainerExtractor, DebugVisualizationProvider, ExtractionContext, ExtractionTarget } from '../types';
 import { isCppDebugSession } from './cppDialect';
+import { CppPlotExtractor, isExplicitCppPlotType } from './cppPlotExtractor';
 import { EigenMatrixExtractor, isExplicitEigenType } from './eigenMatrixExtractor';
 import { isExplicitLibTorchTensorType, LibTorchTensorExtractor } from './libTorchTensorExtractor';
 import {
@@ -17,7 +18,10 @@ import {
 import { isRawMemoryExpression } from '../../core/rawMemoryExpression';
 import { OpenCvMatExtractor } from './openCvMatExtractor';
 import { CppPointCloudExtractor, isExplicitCppPointCloudType } from './pointCloudExtractor';
+import { isExplicitQImageType, QImageExtractor } from './qImageExtractor';
 import { RawMemoryExtractor } from './rawMemoryExtractor';
+import { isExplicitRosImageType, RosImageExtractor } from './rosImageExtractor';
+import { isExplicitRosPointCloudType, RosPointCloudExtractor } from './rosPointCloudExtractor';
 
 const DEBUGGER_RETURN_VALUE_NAME = /(?:\s+returned$|^<?\s*return(?:[_ ]value| value)?\s*>?\s*$)/i;
 const CPP_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -27,10 +31,14 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
 
     private readonly extractors: readonly ContainerExtractor[] = [
         new RawMemoryExtractor(),
+        new RosPointCloudExtractor(),
+        new RosImageExtractor(),
         new CppPointCloudExtractor(),
-        new OpenCvMatExtractor(),
+        new QImageExtractor(),
         new EigenMatrixExtractor(),
-        new LibTorchTensorExtractor()
+        new LibTorchTensorExtractor(),
+        new CppPlotExtractor(),
+        new OpenCvMatExtractor()
     ];
 
     public supports(session: vscode.DebugSession): boolean {
@@ -137,9 +145,14 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
         if (!this.isSourceLevelVariableName(variable.name)) { return false; }
         const name = variable.name.toLowerCase();
         const type = (variable.type ?? '').toLowerCase();
-        if (isExplicitEigenType(variable.type) ||
+        if (isExplicitOpenCvMatType(variable.type) ||
+            isExplicitEigenType(variable.type) ||
             isExplicitLibTorchTensorType(variable.type) ||
-            isExplicitCppPointCloudType(variable.type)) {
+            isExplicitQImageType(variable.type) ||
+            isExplicitRosImageType(variable.type) ||
+            isExplicitCppPointCloudType(variable.type) ||
+            isExplicitRosPointCloudType(variable.type) ||
+            isExplicitCppPlotType(variable.type)) {
             return true;
         }
         if (isExcludedOpenCvHelperType(variable.type) ||
@@ -147,8 +160,7 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
             isStlContainerType(variable.type)) {
             return false;
         }
-        return isExplicitOpenCvMatType(variable.type) ||
-            type.includes('opencv') ||
+        return type.includes('opencv') ||
             /^(img|image|mat|frame|mask|gray|rgb|bgr|depth)$/.test(name) ||
             /_(img|image|mat|frame)$/.test(name) ||
             (variable.variablesReference > 0 && (variable.namedVariables === undefined || variable.namedVariables <= 24));

@@ -1745,19 +1745,25 @@ addTest('sizes OpenCV 5 16-bit GpuMat staging buffer within 4 MiB and gates {,,m
     await extractor.disposeSession(gdbDap.session.id);
 });
 
-addTest('excludes STL containers and smart pointers from OpenCV Mat type match so DebugVariablesView can expand them', async () => {
+addTest('excludes STL containers from OpenCV Mat type match while matching smart pointers of cv::Mat', async () => {
     for (const container of [
         'std::vector<cv::Mat>',
         'const std::vector<cv::Mat> &',
-        'std::shared_ptr<cv::Mat>',
-        'std::unique_ptr<cv::Mat>',
         'std::optional<cv::Mat>',
         'std::map<std::string, cv::Mat>',
-        'std::unordered_map<int, cv::cuda::GpuMat>',
-        'cv::Ptr<cv::Mat>'
+        'std::unordered_map<int, cv::cuda::GpuMat>'
     ]) {
         assert(!isExplicitOpenCvMatType(container), `container ${container} must NOT match as a Mat`);
         assert(!isOpenCvMatType(container), `container ${container} must fail isOpenCvMatType`);
+    }
+    for (const smartPtr of [
+        'std::shared_ptr<cv::Mat>',
+        'std::unique_ptr<cv::Mat>',
+        'std::weak_ptr<cv::Mat>',
+        'cv::Ptr<cv::Mat>',
+        'std::shared_ptr<cv::cuda::GpuMat>'
+    ]) {
+        assert(isExplicitOpenCvMatType(smartPtr), `smart pointer ${smartPtr} must match as a Mat`);
     }
 
     const view = new DebugVariablesView();
@@ -2570,11 +2576,13 @@ const { PythonPointCloudExtractor } = require('../out/providers/python/pointClou
 const { RustVisualizationProvider } = require('../out/providers/rust/rustProvider');
 const { VisualizationService } = require('../out/services/visualizationService');
 
-addTest('extracts Eigen dynamic column-major, fixed row-major, skips tiny Vector3f in scan, and supports @pc()', async () => {
+addTest('routes Eigen matrices by runtime shape (1D line, cols==2 scatter, rows>1 cols>2 image with defaultAutoContrast) and supports @pc()', async () => {
     // 2x3 column-major float: row0=[10,20,30], row1=[40,50,60] -> [10,40,20,50,30,60]
     const colMajorFloats = new Float32Array([10, 40, 20, 50, 30, 60]);
     const colBuf = Buffer.from(colMajorFloats.buffer);
-    const fixedU8 = Buffer.from([1, 2, 3, 4]);
+    const fixedScatterU8 = Buffer.from([1, 2, 3, 4]); // 2x2 row-major -> (1,2), (3,4)
+    const fixedImgU8 = Buffer.from([10, 20, 30, 40, 50, 60]); // 2x3 row-major image
+    const vec3Buf = Buffer.from(new Float32Array([5, 10, 15]).buffer);
     const pcFloats = new Float32Array([1, 4, 2, 5, 3, 6]); // 2x3 col-major -> p0=(1,2,3), p1=(4,5,6)
     const pcBuf = Buffer.from(pcFloats.buffer);
 
@@ -2600,10 +2608,17 @@ addTest('extracts Eigen dynamic column-major, fixed row-major, skips tiny Vector
                     { name: 'm_cols', value: '3', variablesReference: 0 }
                 ];
             }
+            if (ref === 8) { return [{ name: 'm_storage', variablesReference: 9 }]; }
+            if (ref === 9) { return [{ name: 'm_data', type: 'Eigen::internal::plain_array<unsigned char, 6, 0, 0>', variablesReference: 10 }]; }
+            if (ref === 10) { return [{ name: 'array', value: '0x4000', memoryReference: '0x4000', variablesReference: 0 }]; }
+            if (ref === 11) { return [{ name: 'm_storage', variablesReference: 12 }]; }
+            if (ref === 12) { return [{ name: 'm_data', type: 'Eigen::internal::plain_array<float, 3, 0, 0>', variablesReference: 13 }]; }
+            if (ref === 13) { return [{ name: 'array', value: '0x5000', memoryReference: '0x5000', variablesReference: 0 }]; }
             return [];
         },
         async readMemory(ref, count, offset = 0) {
-            const src = ref === '0x1000' ? colBuf : (ref === '0x2000' ? fixedU8 : pcBuf);
+            const map = { '0x1000': colBuf, '0x2000': fixedScatterU8, '0x3000': pcBuf, '0x4000': fixedImgU8, '0x5000': vec3Buf };
+            const src = map[ref];
             return { data: src.subarray(offset, offset + count).toString('base64') };
         }
     };
@@ -2616,27 +2631,36 @@ addTest('extracts Eigen dynamic column-major, fixed row-major, skips tiny Vector
         { expression: 'eig_dyn', type: 'Eigen::Matrix<float, -1, -1, 0>', variablesReference: 1 },
         scanCtx
     );
-    assert(dynItem && dynItem.kind === 'image', 'Eigen dynamic matrix must extract');
+    assert(dynItem && dynItem.kind === 'image', 'Eigen 2x3 dynamic matrix must extract as image');
     assertEqual(dynItem.width, 3);
     assertEqual(dynItem.height, 2);
+    assertEqual(dynItem.defaultAutoContrast, true, 'Eigen image must enable defaultAutoContrast');
     assertEqual(dynItem.dataSource.columnMajor, true);
     const dynPx = await readDapImageRegion(dap, dynItem.dataSource, { x: 0, y: 0, width: 3, height: 2 }, 1, 'uint8');
     assertEqual(Array.from(dynPx).join(','), '10,20,30,40,50,60');
 
-    const fixItem = await extractor.extract(
+    const fixScatter = await extractor.extract(
         { expression: 'eig_fix', type: 'Eigen::Matrix<unsigned char, 2, 2, 1>', variablesReference: 3 },
         scanCtx
     );
-    assert(fixItem && fixItem.kind === 'image', 'Eigen fixed row-major matrix must extract');
-    assertEqual(fixItem.dataSource.columnMajor, undefined);
-    const fixPx = await readDapImageRegion(dap, fixItem.dataSource, { x: 0, y: 0, width: 2, height: 2 }, 1, 'uint8');
-    assertEqual(Array.from(fixPx).join(','), '1,2,3,4');
+    assert(fixScatter && fixScatter.kind === 'plot' && fixScatter.plotMode === 'scatter', 'Eigen cols==2 must route to 2D scatter plot');
+    assertEqual(Array.from(new Float64Array(fixScatter.xData)).join(','), '1,3');
+    assertEqual(Array.from(new Float64Array(fixScatter.yData)).join(','), '2,4');
 
-    const vec3Skip = await extractor.extract(
-        { expression: 'pos', type: 'Eigen::Vector3f', variablesReference: 3 },
+    const fixImg = await extractor.extract(
+        { expression: 'eig_fix_img', type: 'Eigen::Array<unsigned char, 2, 3, 1>', variablesReference: 8 },
         scanCtx
     );
-    assertEqual(vec3Skip, null, 'Eigen::Vector3f must be skipped during passive scan');
+    assert(fixImg && fixImg.kind === 'image' && fixImg.defaultAutoContrast === true, 'Eigen::Array 2x3 row-major must extract as image with defaultAutoContrast');
+    const fixPx = await readDapImageRegion(dap, fixImg.dataSource, { x: 0, y: 0, width: 3, height: 2 }, 1, 'uint8');
+    assertEqual(Array.from(fixPx).join(','), '10,20,30,40,50,60');
+
+    const vec3Line = await extractor.extract(
+        { expression: 'pos', type: 'Eigen::Vector3f', variablesReference: 11 },
+        scanCtx
+    );
+    assert(vec3Line && vec3Line.kind === 'plot' && vec3Line.plotMode === 'line', 'Eigen::Vector3f must route to 1D line plot');
+    assertEqual(Array.from(new Float64Array(vec3Line.yData)).join(','), '5,10,15');
 
     const watchCtx = makeContext(dap);
     const pcItem = await extractor.extract(
@@ -2646,6 +2670,157 @@ addTest('extracts Eigen dynamic column-major, fixed row-major, skips tiny Vector
     assert(pcItem && pcItem.kind === 'pointCloud', '@pc(eig_pts) must produce PointCloudVisualization');
     assertEqual(pcItem.pointCount, 2);
     assertEqual(Array.from(new Float32Array(pcItem.positions.rawData)).join(','), '1,2,3,4,5,6');
+});
+
+addTest('supports Wave C GpuMat cudaMemcpy2D/malloc/warning, expired weak_ptr, QImage, ROS2 Image, and C++ 1D plots', async () => {
+    const { QImageExtractor } = require('../out/providers/cpp/qImageExtractor');
+    const { RosImageExtractor } = require('../out/providers/cpp/rosImageExtractor');
+    const { CppPlotExtractor } = require('../out/providers/cpp/cppPlotExtractor');
+
+    // 1. GpuMat on GDB prefers cudaMemcpy2D + malloc/free fallback when fastMalloc fails
+    const gdbCalls = [];
+    const gpuDap = {
+        session: { id: 'gpu-cuda-memcpy2d', type: 'cppdbg' },
+        async getLoadedModules() { return ['/usr/lib/libopencv_core.so.410']; },
+        async getVariables() {
+            return [
+                { name: 'rows', value: '2', variablesReference: 0 },
+                { name: 'cols', value: '2', variablesReference: 0 },
+                { name: 'flags', value: '16', variablesReference: 0 },
+                { name: 'step', value: '6', variablesReference: 0 },
+                { name: 'data', value: '0xDEADBEEF', memoryReference: '0xDEADBEEF', variablesReference: 0 }
+            ];
+        },
+        async evaluate(expr) {
+            gdbCalls.push(expr);
+            if (expr.includes('cv::fastMalloc')) { throw new Error('no symbol fastMalloc'); }
+            if (expr.includes('malloc(')) { return { result: '0xCAFE00' }; }
+            if (expr.includes('cudaMemcpy2D')) { return { result: '0' }; }
+            if (expr.includes('free(')) { return { result: 'void' }; }
+            throw new Error(`unexpected: ${expr}`);
+        },
+        async readMemory(_ref, count) { return { data: Buffer.alloc(count, 0x22).toString('base64') }; }
+    };
+    const gpuExtractor = new OpenCvMatExtractor();
+    const gpuItem = await gpuExtractor.extract({ expression: 'g_mat', type: 'cv::cuda::GpuMat', variablesReference: 1 }, makeContext(gpuDap));
+    assert(gpuItem && gpuItem.kind === 'image', 'GpuMat must succeed via malloc + cudaMemcpy2D');
+    assert(gdbCalls.some(e => e.includes('cudaMemcpy2D') && e.endsWith(', 2)')), 'GDB GpuMat must call cudaMemcpy2D with DeviceToHost=2');
+    assert(!gdbCalls.some(e => e.includes('.download(')), 'should not fall back to download() when cudaMemcpy2D returns 0');
+    pauseDebugSession(gpuDap.session.id);
+    await gpuExtractor.disposeSession(gpuDap.session.id);
+    assert(gdbCalls.some(e => e.includes('free((void*)0xCAFE00)')), 'malloc fallback buffer must be freed with free()');
+
+    // 2. Expired weak_ptr<cv::Mat> safely returns null
+    const weakDap = {
+        session: { id: 'weak-expired', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 1) { return [{ name: 'std::__weak_ptr<cv::Mat>', variablesReference: 2 }]; }
+            if (ref === 2) {
+                return [
+                    { name: '_M_ptr', value: '0x9999', variablesReference: 3 },
+                    { name: '_M_refcount', variablesReference: 4 }
+                ];
+            }
+            if (ref === 4) { return [{ name: '_M_pi', value: '0x8888', variablesReference: 5 }]; }
+            if (ref === 5) { return [{ name: '_M_use_count', value: '0', variablesReference: 0 }]; }
+            throw new Error('must never dereference expired weak_ptr target');
+        },
+        async evaluate() { return { result: '1' }; }
+    };
+    const weakRes = await gpuExtractor.extract(
+        { expression: 'wp_img', type: 'std::weak_ptr<cv::Mat>', variablesReference: 1 },
+        { ...makeContext(weakDap), source: 'scan' }
+    );
+    assertEqual(weakRes, null, 'expired weak_ptr<cv::Mat> must return null');
+
+    // 3. QImage (Format_RGB888) and shared_ptr<QImage>
+    const qBuf = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    const qDap = {
+        session: { id: 'qimage-test', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 1) { return [{ name: 'std::__shared_ptr<QImage>', variablesReference: 2 }]; }
+            if (ref === 2) { return [{ name: '_M_ptr', value: '0x2000', variablesReference: 3 }]; }
+            if (ref === 3) { return [{ name: 'd', value: '0x2100', variablesReference: 4 }]; }
+            if (ref === 4) {
+                return [
+                    { name: 'width', value: '2', variablesReference: 0 },
+                    { name: 'height', value: '2', variablesReference: 0 },
+                    { name: 'bytes_per_line', value: '6', variablesReference: 0 },
+                    { name: 'format', value: 'QImage::Format_RGB888', variablesReference: 0 },
+                    { name: 'data', value: '0x2200', memoryReference: '0x2200', variablesReference: 0 }
+                ];
+            }
+            return [];
+        },
+        async readMemory(_ref, count, offset = 0) { return { data: qBuf.subarray(offset, offset + count).toString('base64') }; }
+    };
+    const qItem = await new QImageExtractor().extract(
+        { expression: 'sp_qimg', type: 'std::shared_ptr<QImage>', variablesReference: 1 },
+        { ...makeContext(qDap), source: 'scan' }
+    );
+    assert(qItem && qItem.kind === 'image' && qItem.width === 2 && qItem.height === 2 && qItem.channels === 3 && qItem.channelOrder === 'rgb');
+
+    // 4. ROS 2 sensor_msgs::msg::Image (mono16 big-endian)
+    const rosBeBuf = Buffer.from([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+    const rosDap = {
+        session: { id: 'ros-img-test', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 1) {
+                return [
+                    { name: 'width', value: '2', variablesReference: 0 },
+                    { name: 'height', value: '2', variablesReference: 0 },
+                    { name: 'encoding', value: '"mono16"', variablesReference: 0 },
+                    { name: 'is_bigendian', value: '1', variablesReference: 0 },
+                    { name: 'step', value: '4', variablesReference: 0 },
+                    { name: 'data', variablesReference: 2 }
+                ];
+            }
+            if (ref === 2) { return [{ name: '_M_impl', variablesReference: 3 }]; }
+            if (ref === 3) {
+                return [
+                    { name: '_M_start', value: '0x3000', memoryReference: '0x3000', variablesReference: 0 },
+                    { name: '_M_finish', value: '0x3008', memoryReference: '0x3008', variablesReference: 0 }
+                ];
+            }
+            return [];
+        },
+        async readMemory(_ref, count, offset = 0) { return { data: rosBeBuf.subarray(offset, offset + count).toString('base64') }; }
+    };
+    const rosImg = await new RosImageExtractor().extract(
+        { expression: 'msg_img', type: 'sensor_msgs::msg::Image_<std::allocator<void> >', variablesReference: 1 },
+        { ...makeContext(rosDap), source: 'scan' }
+    );
+    assert(rosImg && rosImg.kind === 'image' && rosImg.dtype === 'uint16' && rosImg.encoding === 'raw');
+    assertEqual(new Uint16Array(rosImg.pixelData)[0], 0x0102, 'big-endian mono16 must byte-swap to LE uint16');
+
+    // 5. C++ 1D std::vector<float> and std::array<double, 3>
+    const vfBuf = Buffer.from(new Float32Array([1.5, 2.5, 3.5]).buffer);
+    const adBuf = Buffer.from(new Float64Array([-1, 0, 2]).buffer);
+    const plotDap = {
+        session: { id: 'cpp-plot-test', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 1) { return [{ name: '_M_impl', variablesReference: 2 }]; }
+            if (ref === 2) {
+                return [
+                    { name: '_M_start', value: '0x4000', memoryReference: '0x4000', variablesReference: 0 },
+                    { name: '_M_finish', value: '0x400c', memoryReference: '0x400c', variablesReference: 0 }
+                ];
+            }
+            if (ref === 3) { return [{ name: '_M_elems', value: '0x5000', memoryReference: '0x5000', variablesReference: 0 }]; }
+            return [];
+        },
+        async readMemory(ref, count, offset = 0) {
+            const src = ref === '0x4000' ? vfBuf : adBuf;
+            return { data: src.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const plotExt = new CppPlotExtractor();
+    const vecPlot = await plotExt.extract({ expression: 'sig_f', type: 'std::vector<float>', variablesReference: 1 }, { ...makeContext(plotDap), source: 'scan' });
+    assert(vecPlot && vecPlot.kind === 'plot' && vecPlot.plotMode === 'line');
+    assertEqual(Array.from(new Float64Array(vecPlot.yData)).join(','), '1.5,2.5,3.5');
+    const arrPlot = await plotExt.extract({ expression: 'sig_d', type: 'std::array<double, 3>', variablesReference: 3 }, { ...makeContext(plotDap), source: 'scan' });
+    assert(arrPlot && arrPlot.kind === 'plot' && arrPlot.plotMode === 'line');
+    assertEqual(Array.from(new Float64Array(arrPlot.yData)).join(','), '-1,0,2');
 });
 
 addTest('extracts CPU LibTorch NCHW tensor, safely skips CUDA tensor, and supports @pc()', async () => {
@@ -2802,6 +2977,105 @@ addTest('extracts PCL XYZRGB/XYZI, Open3D PointCloud, and @pc(std::vector<Eigen:
     assertEqual(new Float32Array(vecPc.positions.rawData)[0], 7);
 });
 
+addTest('supports Wave D direct vector/array<cv::Point3f/d>, Qt5/Qt6 QVector3D, ROS2 PointCloud2, and smart pointers', async () => {
+    const { RosPointCloudExtractor } = require('../out/providers/cpp/rosPointCloudExtractor');
+    const pt3fBuf = Buffer.from(new Float32Array([1, 2, 3, 4, 5, 6]).buffer);
+    const pt3dBuf = Buffer.from(new Float64Array([-1, -2, -3, 7, 8, 9]).buffer);
+
+    // Qt5 QVector buffer: 16-byte header + 2 QVector3D points (24 bytes)
+    const qt5Buf = Buffer.alloc(16 + 24);
+    qt5Buf.writeFloatLE(2, 16); qt5Buf.writeFloatLE(4, 20); qt5Buf.writeFloatLE(6, 24);
+    qt5Buf.writeFloatLE(8, 28); qt5Buf.writeFloatLE(10, 32); qt5Buf.writeFloatLE(12, 36);
+
+    // ROS2 PointCloud2: 2 points, point_step=20 (x,y,z float32, rgb uint32, intensity float32)
+    const pc2Buf = Buffer.alloc(40);
+    pc2Buf.writeFloatLE(1, 0); pc2Buf.writeFloatLE(2, 4); pc2Buf.writeFloatLE(3, 8);
+    pc2Buf.writeUInt32LE(0x00112233, 12); pc2Buf.writeFloatLE(0.5, 16);
+    pc2Buf.writeFloatLE(4, 20); pc2Buf.writeFloatLE(5, 24); pc2Buf.writeFloatLE(6, 28);
+    pc2Buf.writeUInt32LE(0x00445566, 32); pc2Buf.writeFloatLE(0.9, 36);
+
+    const dap = {
+        session: { id: 'wave-d-pc', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 1) { return [{ name: '_M_impl', variablesReference: 2 }]; }
+            if (ref === 2) { return [{ name: '_M_start', value: '0x1000', memoryReference: '0x1000' }, { name: '_M_finish', value: '0x1018', memoryReference: '0x1018' }]; }
+            if (ref === 3) { return [{ name: '_M_elems', value: '0x2000', memoryReference: '0x2000' }]; }
+            // Qt5 QVector<QVector3D>
+            if (ref === 4) { return [{ name: 'd', value: '0x3000', memoryReference: '0x3000', variablesReference: 5 }]; }
+            if (ref === 5) { return [{ name: 'size', value: '2' }, { name: 'offset', value: '16' }]; }
+            // Qt6 QList<QVector3D>
+            if (ref === 6) { return [{ name: 'd', variablesReference: 7 }]; }
+            if (ref === 7) { return [{ name: 'ptr', value: '0x1000', memoryReference: '0x1000' }, { name: 'size', value: '2' }]; }
+            // ROS2 PointCloud2
+            if (ref === 10) {
+                return [
+                    { name: 'width', value: '2' },
+                    { name: 'height', value: '1' },
+                    { name: 'is_bigendian', value: '0' },
+                    { name: 'point_step', value: '20' },
+                    { name: 'row_step', value: '40' },
+                    { name: 'fields', variablesReference: 11 },
+                    { name: 'data', variablesReference: 17 }
+                ];
+            }
+            if (ref === 11) {
+                return [
+                    { name: '[0]', variablesReference: 12 },
+                    { name: '[1]', variablesReference: 13 },
+                    { name: '[2]', variablesReference: 14 },
+                    { name: '[3]', variablesReference: 15 },
+                    { name: '[4]', variablesReference: 16 }
+                ];
+            }
+            if (ref === 12) { return [{ name: 'name', value: '"x"' }, { name: 'offset', value: '0' }, { name: 'datatype', value: '7' }]; }
+            if (ref === 13) { return [{ name: 'name', value: '"y"' }, { name: 'offset', value: '4' }, { name: 'datatype', value: '7' }]; }
+            if (ref === 14) { return [{ name: 'name', value: '"z"' }, { name: 'offset', value: '8' }, { name: 'datatype', value: '7' }]; }
+            if (ref === 15) { return [{ name: 'name', value: '"rgb"' }, { name: 'offset', value: '12' }, { name: 'datatype', value: '6' }]; }
+            if (ref === 16) { return [{ name: 'name', value: '"intensity"' }, { name: 'offset', value: '16' }, { name: 'datatype', value: '7' }]; }
+            if (ref === 17) { return [{ name: '_M_impl', variablesReference: 18 }]; }
+            if (ref === 18) { return [{ name: '_M_start', value: '0x4000', memoryReference: '0x4000' }, { name: '_M_finish', value: '0x4028', memoryReference: '0x4028' }]; }
+            // shared_ptr<std::vector<cv::Point3f>>
+            if (ref === 20) { return [{ name: 'std::__shared_ptr<std::vector<cv::Point3f>>', variablesReference: 21 }]; }
+            if (ref === 21) { return [{ name: '_M_ptr', value: '0x5000', variablesReference: 1 }]; }
+            return [];
+        },
+        async readMemory(ref, count, offset = 0) {
+            if (ref === '0x1000') { return { data: pt3fBuf.subarray(offset, offset + count).toString('base64') }; }
+            if (ref === '0x2000') { return { data: pt3dBuf.subarray(offset, offset + count).toString('base64') }; }
+            if (ref === '0x3010') { return { data: qt5Buf.subarray(16 + offset, 16 + offset + count).toString('base64') }; }
+            if (ref === '0x4000') { return { data: pc2Buf.subarray(offset, offset + count).toString('base64') }; }
+            throw new Error(`unexpected memory read ${ref}`);
+        }
+    };
+
+    const pcExt = new CppPointCloudExtractor();
+    const scanCtx = { ...makeContext(dap), source: 'scan' };
+    assert(pcExt.canExtract({ expression: 'v', type: 'std::vector<cv::Point3f>' }, scanCtx));
+    const vPc = await pcExt.extract({ expression: 'v', type: 'std::vector<cv::Point3f>', variablesReference: 1 }, scanCtx);
+    assert(vPc && vPc.pointCount === 2);
+    assertEqual(Array.from(new Float32Array(vPc.positions.rawData)).join(','), '1,2,3,4,5,6');
+
+    const aPc = await pcExt.extract({ expression: 'a', type: 'std::array<cv::Point3d, 2>', variablesReference: 3 }, scanCtx);
+    assert(aPc && aPc.pointCount === 2);
+    assertEqual(Array.from(new Float32Array(aPc.positions.rawData)).join(','), '-1,-2,-3,7,8,9');
+
+    const qt5Pc = await pcExt.extract({ expression: 'q5', type: 'QVector<QVector3D>', variablesReference: 4 }, scanCtx);
+    assert(qt5Pc && qt5Pc.pointCount === 2);
+    assertEqual(Array.from(new Float32Array(qt5Pc.positions.rawData)).join(','), '2,4,6,8,10,12');
+
+    const qt6Pc = await pcExt.extract({ expression: 'q6', type: 'QList<QVector3D>', variablesReference: 6 }, scanCtx);
+    assert(qt6Pc && qt6Pc.pointCount === 2);
+    assertEqual(Array.from(new Float32Array(qt6Pc.positions.rawData)).join(','), '1,2,3,4,5,6');
+
+    const spVecPc = await pcExt.extract({ expression: 'spv', type: 'std::shared_ptr<std::vector<cv::Point3f>>', variablesReference: 20 }, scanCtx);
+    assert(spVecPc && spVecPc.pointCount === 2);
+
+    const rosPc = await new RosPointCloudExtractor().extract({ expression: 'pc2', type: 'sensor_msgs::msg::PointCloud2::SharedPtr', variablesReference: 10 }, scanCtx);
+    assert(rosPc && rosPc.pointCount === 2 && rosPc.colors && rosPc.intensity);
+    assertEqual(Array.from(new Uint8Array(rosPc.colors.rawData).subarray(0, 3)).join(','), '17,34,51');
+    assert(Math.abs(new Float32Array(rosPc.intensity.rawData)[1] - 0.9) < 1e-5);
+});
+
 addTest('extracts Python open3d/trimesh and @pc() Nx3/Nx4/Nx6 point clouds while leaving image heuristics untouched', async () => {
     const posBuf = Buffer.from(new Float32Array([0, 0, 0, 1, 2, 3]).buffer);
     const colBuf = Buffer.from(new Uint8Array([255, 0, 0, 0, 255, 0]));
@@ -2841,11 +3115,135 @@ addTest('extracts Python open3d/trimesh and @pc() Nx3/Nx4/Nx6 point clouds while
     const tmItem = await extractor.extract({ expression: 'tm_cloud', type: 'trimesh.points.PointCloud' }, makeContext(dap));
     assert(tmItem && tmItem.pointCount === 2 && !tmItem.colors);
 
-    assert(!extractor.canExtract({ expression: 'arr', type: 'numpy.ndarray' }, { ...makeContext(dap), source: 'scan' }));
+    assert(extractor.canExtract({ expression: 'arr', type: 'numpy.ndarray' }, { ...makeContext(dap), source: 'scan' }));
     assert(extractor.canExtract({ expression: '@pc(arr)', type: 'numpy.ndarray' }, makeContext(dap)));
     const arrPc = await extractor.extract({ expression: '@pc(arr)', type: 'numpy.ndarray' }, makeContext(dap));
     assert(arrPc && arrPc.intensity);
     assert(Math.abs(new Float32Array(arrPc.intensity.rawData)[1] - 0.9) < 1e-5);
+});
+
+addTest('supports Python cv2.UMat, direct ndarray (N,3)/(N,6) & list/tuple point clouds, and 1D/2D plot routing', async () => {
+    const { OpenCvUMatExtractor } = require('../out/providers/python/opencvUMatExtractor');
+    const { PythonPlotExtractor } = require('../out/providers/python/pythonPlotExtractor');
+    const { PythonVisualizationProvider } = require('../out/providers/python/pythonProvider');
+
+    const imgBytes = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]); // 2x2x3 BGR
+    const ptsN3 = Buffer.from(new Float32Array([1, 2, 3, 4, 5, 6]).buffer);
+    const colsN6 = Buffer.from([255, 0, 128, 0, 255, 64]);
+    const vec1d = Buffer.from(new Float64Array([10, 20, 30, 40]).buffer);
+    const pairs2d = Buffer.from(new Float64Array([1, 10, 2, 20, 3, 30]).buffer);
+
+    const dap = {
+        session: { id: 'py-wave-b', type: 'debugpy' },
+        async getScopes() { return [{ name: 'Locals', variablesReference: 1, expensive: false }]; },
+        async getVariables(ref) {
+            if (ref === 1) {
+                return [
+                    { name: 'umat_img', type: 'cv2.UMat', variablesReference: 10 },
+                    { name: 'np_img', type: 'numpy.ndarray', variablesReference: 11 },
+                    { name: 'np_pc3', type: 'numpy.ndarray', variablesReference: 12 },
+                    { name: 'np_pc6', type: 'numpy.ndarray', variablesReference: 13 },
+                    { name: 'list_pc', type: 'list', variablesReference: 14 },
+                    { name: 'np_1d', type: 'numpy.ndarray', variablesReference: 15 },
+                    { name: 'tuple_1d', type: 'tuple', variablesReference: 16 },
+                    { name: 'pairs_2d', type: 'list', variablesReference: 17 }
+                ];
+            }
+            return [];
+        },
+        async evaluate(expr) {
+            if (expr.includes("json').dumps")) {
+                if (expr.includes('(umat_img)')) { return { result: JSON.stringify({ shape: [2, 2, 3], dtype: 'uint8' }) }; }
+                if (expr.includes('(np_img)')) {
+                    if (expr.includes('ndarray-pointcloud') || expr.includes('ndarray-1d')) { return { result: JSON.stringify(null) }; }
+                    return { result: JSON.stringify({ shape: [2, 2, 3], dtype: 'uint8' }) };
+                }
+                if (expr.includes('(np_pc3)')) {
+                    if (expr.includes('ndarray-pointcloud')) { return { result: JSON.stringify({ kind: 'ndarray-pointcloud', count: 2, hasColors: false, hasIntensity: false }) }; }
+                    return { result: JSON.stringify(null) };
+                }
+                if (expr.includes('(np_pc6)')) {
+                    if (expr.includes('ndarray-pointcloud')) { return { result: JSON.stringify({ kind: 'ndarray-pointcloud', count: 2, hasColors: true, hasIntensity: false }) }; }
+                    return { result: JSON.stringify(null) };
+                }
+                if (expr.includes('(list_pc)')) {
+                    if (expr.includes('sequence-pointcloud')) { return { result: JSON.stringify({ kind: 'sequence-pointcloud', count: 2, hasColors: false, hasIntensity: false }) }; }
+                    return { result: JSON.stringify(null) };
+                }
+                if (expr.includes('(np_1d)')) {
+                    if (expr.includes('ndarray-1d')) { return { result: JSON.stringify({ kind: 'ndarray-1d', count: 4, dtype: 'float64' }) }; }
+                    if (expr.includes('ndarray-pointcloud')) { return { result: JSON.stringify(null) }; }
+                    return { result: JSON.stringify({ shape: [4], dtype: 'float64' }) };
+                }
+                if (expr.includes('(tuple_1d)')) {
+                    if (expr.includes('seq-1d')) { return { result: JSON.stringify({ kind: 'seq-1d', count: 4 }) }; }
+                    return { result: JSON.stringify(null) };
+                }
+                if (expr.includes('(pairs_2d)')) {
+                    if (expr.includes('seq-2d')) { return { result: JSON.stringify({ kind: 'seq-2d', count: 3 }) }; }
+                    return { result: JSON.stringify(null) };
+                }
+            }
+            if (expr.includes('umat_img') && expr.includes('b64encode')) {
+                return { result: `'${imgBytes.toString('base64')}'` };
+            }
+            if (expr.includes('np_img') && expr.includes('b64encode')) {
+                return { result: `'${imgBytes.toString('base64')}'` };
+            }
+            if (expr.includes('list_pc') && expr.includes('struct')) {
+                return { result: `'${ptsN3.toString('base64')}'` };
+            }
+            if (expr.includes('np_pc3') && expr.includes('b64encode')) {
+                return { result: `'${ptsN3.toString('base64')}'` };
+            }
+            if (expr.includes('np_pc6') && expr.includes('3:6') && expr.includes('b64encode')) {
+                return { result: `'${colsN6.toString('base64')}'` };
+            }
+            if (expr.includes('np_pc6') && expr.includes(':3') && expr.includes('b64encode')) {
+                return { result: `'${ptsN3.toString('base64')}'` };
+            }
+            if (expr.includes('np_1d') && expr.includes('b64encode')) {
+                return { result: `'${vec1d.toString('base64')}'` };
+            }
+            if (expr.includes('tuple_1d') && expr.includes('struct')) {
+                return { result: `'${vec1d.toString('base64')}'` };
+            }
+            if (expr.includes('pairs_2d') && expr.includes('struct')) {
+                return { result: `'${pairs2d.toString('base64')}'` };
+            }
+            return { result: '0' };
+        }
+    };
+
+    const umatExtractor = new OpenCvUMatExtractor();
+    assert(umatExtractor.canExtract({ expression: 'u', type: 'cv2.UMat' }));
+    assert(!umatExtractor.canExtract({ expression: 'a', type: 'numpy.ndarray' }));
+
+    const plotExtractor = new PythonPlotExtractor();
+    assert(!plotExtractor.canExtract({ expression: '@pc(a)', type: 'numpy.ndarray' }));
+
+    const provider = new PythonVisualizationProvider();
+    const ctx = makeContext(dap);
+    ctx.source = 'scan';
+    const items = await provider.scan(ctx);
+    const byName = new Map(items.map(item => [item.name, item]));
+
+    assertEqual(byName.get('umat_img')?.kind, 'image');
+    assertEqual(byName.get('umat_img')?.channelOrder, 'bgr');
+    assertEqual(byName.get('np_img')?.kind, 'image');
+    assertEqual(byName.get('np_pc3')?.kind, 'pointCloud');
+    assertEqual(byName.get('np_pc6')?.kind, 'pointCloud');
+    assert(byName.get('np_pc6')?.colors, 'np_pc6 must extract RGB colors');
+    assertEqual(byName.get('list_pc')?.kind, 'pointCloud');
+    assertEqual(Array.from(new Float32Array(byName.get('list_pc').positions.rawData)).join(','), '1,2,3,4,5,6');
+    assertEqual(byName.get('np_1d')?.kind, 'plot');
+    assertEqual(byName.get('np_1d')?.plotMode, 'line');
+    assertEqual(byName.get('tuple_1d')?.kind, 'plot');
+    assertEqual(byName.get('tuple_1d')?.plotMode, 'line');
+    assertEqual(byName.get('pairs_2d')?.kind, 'plot');
+    assertEqual(byName.get('pairs_2d')?.plotMode, 'scatter');
+    assertEqual(Array.from(new Float64Array(byName.get('pairs_2d').xData)).join(','), '1,2,3');
+    assertEqual(Array.from(new Float64Array(byName.get('pairs_2d').yData)).join(','), '10,20,30');
 });
 
 addTest('supports Rust image, DynamicImage, ndarray C/F order, Vec<[f32;3]>, and multi-provider coexistence', async () => {
@@ -3290,3 +3688,70 @@ addTest('VisualizationService evaluates @slice, @grid, and @overlay watch expres
     assert(oBytes[3] !== 100 || oBytes[4] !== 100 || oBytes[5] !== 100);
     stopDebugSession(sessionId);
 });
+
+addTest('handles GDB 15.1 get() smart-pointer child, value pointer wrapper, and hidden weak_ptr refcount', async () => {
+    const { QImageExtractor } = require('../out/providers/cpp/qImageExtractor');
+    const qBuf = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    const qDap = {
+        session: { id: 'gdb15-qimg', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 1) { return [{ name: 'get()', value: '0x2000', type: 'std::__shared_ptr<QImage>::element_type *', variablesReference: 2 }]; }
+            if (ref === 2) { return [{ name: 'value', type: 'QImage', variablesReference: 3 }]; }
+            if (ref === 3) { return [{ name: 'd', value: '0x2100', type: 'QImageData *', variablesReference: 4 }]; }
+            if (ref === 4) { return [{ name: 'value', type: 'QImageData', variablesReference: 5 }]; }
+            if (ref === 5) {
+                return [
+                    { name: 'width', value: '2', variablesReference: 0 },
+                    { name: 'height', value: '2', variablesReference: 0 },
+                    { name: 'bytes_per_line', value: '6', variablesReference: 0 },
+                    { name: 'format', value: 'QImage::Format_RGB888', variablesReference: 0 },
+                    { name: 'data', value: '0x2200', memoryReference: '0x2200', variablesReference: 0 }
+                ];
+            }
+            if (ref === 10) { return [{ name: 'get()', value: '0x2000', type: 'QImage *', variablesReference: 3 }]; }
+            return [];
+        },
+        async evaluate(expr) {
+            if (expr.includes('_M_refcount._M_pi')) { return { result: '1' }; }
+            throw new Error(`unexpected eval: ${expr}`);
+        },
+        async readMemory(_ref, count, offset = 0) { return { data: qBuf.subarray(offset, offset + count).toString('base64') }; }
+    };
+    const qExt = new QImageExtractor();
+    const spItem = await qExt.extract(
+        { expression: 'sp_qimg', type: 'std::shared_ptr<QImage>', variablesReference: 1 },
+        { ...makeContext(qDap), source: 'scan' }
+    );
+    assert(spItem && spItem.kind === 'image' && spItem.width === 2 && spItem.height === 2 && spItem.channelOrder === 'rgb');
+    const expiredItem = await qExt.extract(
+        { expression: 'wp_qimg_expired', type: 'std::weak_ptr<QImage>', variablesReference: 10, variable: { name: 'wp_qimg_expired', value: '', variablesReference: 10 } },
+        { ...makeContext(qDap), source: 'scan' }
+    );
+    assertEqual(expiredItem, null, 'pretty-printed weak_ptr with empty value must be rejected via pure refcount probe');
+
+    const ptsBuf = Buffer.from(new Float32Array([1, 2, 3, 4, 5, 6]).buffer);
+    const qt5Dap = {
+        session: { id: 'gdb15-qt5', type: 'cppdbg' },
+        async getVariables(ref) {
+            if (ref === 1) { return [{ name: 'd', value: '0x7000', memoryReference: '0x7000', variablesReference: 2 }]; }
+            if (ref === 2) { return [{ name: 'value', type: 'QArrayDataQt5', variablesReference: 3 }]; }
+            if (ref === 3) {
+                return [
+                    { name: 'size', value: '2', variablesReference: 0 },
+                    { name: 'offset', value: '16', variablesReference: 0 }
+                ];
+            }
+            return [];
+        },
+        async readMemory(ref, count, offset = 0) {
+            assertEqual(ref, '0x7010');
+            return { data: ptsBuf.subarray(offset, offset + count).toString('base64') };
+        }
+    };
+    const qt5Item = await new CppPointCloudExtractor().extract(
+        { expression: 'qt5_vec3d', type: 'QVector<QVector3D>', variablesReference: 1 },
+        { ...makeContext(qt5Dap), source: 'scan' }
+    );
+    assert(qt5Item && qt5Item.kind === 'pointCloud' && qt5Item.pointCount === 2);
+});
+

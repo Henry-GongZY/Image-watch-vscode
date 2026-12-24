@@ -14,6 +14,7 @@ import {
 import { isDebugSessionStopped } from '../../debug/sessionState';
 import { ExtractionContext } from '../types';
 import { selectCppDialect } from './cppDialect';
+import { isNullPointer, parseIntegerFromString } from './cppMemoryHelpers';
 import { decodeOpenCvFlags, detectOpenCvMajorVersionFromModules, OpenCvMajorVersion } from './openCvFormat';
 import { MatMetadata, pointerFromEvaluate } from './openCvMatMetadata';
 
@@ -31,6 +32,9 @@ export interface NativeMatStaging {
     capacityBytes: number;
     ownsBuffer: boolean;
     allocationModule?: string;
+    allocator?: 'fastMalloc' | 'malloc';
+    deviceDataPointer?: string;
+    deviceRowStride?: number;
     dap: DapClient;
     frameId: number;
     width: number;
@@ -231,7 +235,11 @@ export class OpenCvStagingManager {
                 region.height,
                 staging.typeCode,
                 roiRowStride,
-                context
+                context,
+                staging.deviceDataPointer,
+                staging.deviceRowStride,
+                staging.channels,
+                staging.elementBytes
             );
             if (!copied) { return null; }
             return await this.readSharedBuffer(
@@ -267,6 +275,7 @@ export class OpenCvStagingManager {
                 capacityBytes: GPU_BUFFER_BYTES,
                 ownsBuffer: true,
                 allocationModule: allocation.module,
+                allocator: allocation.allocator,
                 dap,
                 frameId: image.dataSource?.frameId ?? 0,
                 width: image.width,
@@ -351,7 +360,8 @@ export class OpenCvStagingManager {
         stagingName: string,
         accessExpression: string,
         metadata: MatMetadata,
-        context: ExtractionContext
+        context: ExtractionContext,
+        deviceDataPointer?: string
     ): Promise<NativeMatStaging | null> {
         const started = Date.now();
         const key = `${context.dap.session.id}:${stagingName}`;
@@ -375,13 +385,16 @@ export class OpenCvStagingManager {
                 traceOpenCv(true, `shared buffer allocate failed (${Date.now() - started} ms)`);
                 return null;
             }
-            traceOpenCv(true, `shared buffer allocate ok pointer=${allocation.pointer} module=${allocation.module ?? '<unqualified>'}`);
+            traceOpenCv(true, `shared buffer allocate ok pointer=${allocation.pointer} allocator=${allocation.allocator} module=${allocation.module ?? '<unqualified>'}`);
             staging = {
                 pointer: allocation.pointer,
                 memoryReference: allocation.pointer,
                 capacityBytes: GPU_BUFFER_BYTES,
                 ownsBuffer: true,
                 allocationModule: allocation.module,
+                allocator: allocation.allocator,
+                deviceDataPointer,
+                deviceRowStride: metadata.rowStride,
                 dap: context.dap,
                 frameId: context.frameId,
                 width: metadata.width,
@@ -414,6 +427,8 @@ export class OpenCvStagingManager {
         staging.typeCode = typeCode;
         staging.maxDim = maxDim;
         staging.rowStride = rowStride;
+        staging.deviceDataPointer = deviceDataPointer;
+        staging.deviceRowStride = metadata.rowStride;
         try {
             const refreshed = await this.withGpuLock(staging, () =>
                 this.refreshGpuThumbnail(staging!, accessExpression, metadata, context));
@@ -606,8 +621,36 @@ export class OpenCvStagingManager {
         height: number,
         typeCode: number,
         rowStride: number,
-        context: ExtractionContext
+        context: ExtractionContext,
+        deviceDataPointer?: string,
+        deviceRowStride?: number,
+        channels?: number,
+        elementBytes?: number
     ): Promise<boolean> {
+        const dialect = selectCppDialect(context.dap.session);
+        // Prefer cudaMemcpy2D on GDB / CodeLLDB when device data pointer is available;
+        // MSVC (cppvsdbg) cannot invoke functions in CUDA runtime modules without PDB info.
+        if (!dialect.supportsModuleContextOperator && deviceDataPointer && !isNullPointer(deviceDataPointer)) {
+            const pixelBytes = Math.max(1, (channels ?? 1) * (elementBytes ?? 1));
+            const srcRowStride = deviceRowStride && deviceRowStride > 0 ? deviceRowStride : width * pixelBytes;
+            const srcOffset = y * srcRowStride + x * pixelBytes;
+            const widthBytes = width * pixelBytes;
+            const copyExpr = `(int)cudaMemcpy2D((void*)${hostPointer}, (size_t)${rowStride}, ` +
+                `(const void*)((const char*)${deviceDataPointer} + ${srcOffset}), (size_t)${srcRowStride}, ` +
+                `(size_t)${widthBytes}, (size_t)${height}, 2)`;
+            const startedCopy = Date.now();
+            traceOpenCv(true, `cudaMemcpy2D x=${x} y=${y} width=${width} height=${height}`);
+            try {
+                const copyResult = await this.evaluateSideEffect(copyExpr, context);
+                const copyText = String(copyResult.result ?? '').trim();
+                const ok = !CUDA_EVALUATE_ERRORS.test(copyText) && parseIntegerFromString(copyText) === 0;
+                traceOpenCv(true, `cudaMemcpy2D ${ok ? 'accepted' : 'rejected'} (${Date.now() - startedCopy} ms)`, copyResult);
+                if (ok) { return true; }
+            } catch (error) {
+                traceOpenCv(true, `cudaMemcpy2D failed (${Date.now() - startedCopy} ms), falling back to GpuMat::download`, error);
+            }
+        }
+
         const matExpression = `cv::Mat(${height}, ${width}, ${typeCode}, (void*)${hostPointer}, (size_t)${rowStride})`;
         const roiExpression = `(${expression}).rowRange(${y}, ${y + height}).colRange(${x}, ${x + width})`;
         const started = Date.now();
@@ -668,8 +711,21 @@ export class OpenCvStagingManager {
             return false;
         }
         const success = step === 1
-            ? await this.downloadGpuRegion(expression, staging.pointer, 0, 0, width, height,
-                staging.typeCode, staging.rowStride, context)
+            ? await this.downloadGpuRegion(
+                expression,
+                staging.pointer,
+                0,
+                0,
+                width,
+                height,
+                staging.typeCode,
+                staging.rowStride,
+                context,
+                staging.deviceDataPointer,
+                staging.deviceRowStride,
+                metadata.channels,
+                metadata.elementBytes
+            )
             : await this.resizeGpuToHost(expression, staging.pointer, width, height,
                 staging.typeCode, staging.rowStride, context);
         if (!success) { return false; }
@@ -707,7 +763,10 @@ export class OpenCvStagingManager {
                 if (frameId === null) { return false; }
                 // Never retry a possibly executed free in another evaluation context.
                 const freeContext = selectCppDialect(staging.dap.session).sideEffectEvalContext;
-                await staging.dap.evaluate(`(void)${module}cv::fastFree((void*)${staging.pointer})`, frameId, freeContext);
+                const freeExpr = staging.allocator === 'malloc'
+                    ? `(void)free((void*)${staging.pointer})`
+                    : `(void)${module}cv::fastFree((void*)${staging.pointer})`;
+                await staging.dap.evaluate(freeExpr, frameId, freeContext);
                 traceOpenCv(true, `staging release ok pointer=${staging.pointer}`);
             } catch (error) {
                 if (error instanceof DapTargetRunningError) { return false; }
@@ -721,7 +780,7 @@ export class OpenCvStagingManager {
     private async allocateGpuHostBuffer(
         totalBytes: number,
         context: ExtractionContext
-    ): Promise<{ pointer: string; module?: string } | null> {
+    ): Promise<{ pointer: string; module?: string; allocator: 'fastMalloc' | 'malloc' } | null> {
         const sessionId = context.dap.session.id;
         const { loadedModules: modules, majorVersion } = await this.ensureSessionLoadedModules(context);
         const cached = this.moduleCache.get(sessionId) ?? {};
@@ -748,14 +807,27 @@ export class OpenCvStagingManager {
                 if (pointer && !/^0x0+$/i.test(pointer)) {
                     traceOpenCv(true, `fastMalloc success module=${module || '<unqualified>'} pointer=${pointer} (${Date.now() - attemptStarted} ms)`);
                     this.moduleCache.set(sessionId, { ...cached, loadedModules: modules, majorVersion, allocModule: module });
-                    return { pointer, module };
+                    return { pointer, module, allocator: 'fastMalloc' };
                 }
                 traceOpenCv(true, `fastMalloc returned unusable result module=${module || '<unqualified>'} (${Date.now() - attemptStarted} ms)`, result);
             } catch (error) {
                 traceOpenCv(true, `fastMalloc failed module=${module || '<unqualified>'} (${Date.now() - attemptStarted} ms)`, error);
             }
         }
-        traceOpenCv(true, 'fastMalloc exhausted all candidates');
+        if (!supportsModuleOperator) {
+            traceOpenCv(true, `malloc fallback attempt bytes=${totalBytes}`);
+            try {
+                const result = await this.evaluateSideEffect(`(long long)malloc(${totalBytes})`, context);
+                const pointer = pointerFromEvaluate(result);
+                if (pointer && !/^0x0+$/i.test(pointer)) {
+                    traceOpenCv(true, `malloc fallback success pointer=${pointer}`);
+                    return { pointer, allocator: 'malloc' };
+                }
+            } catch (error) {
+                traceOpenCv(true, 'malloc fallback failed', error);
+            }
+        }
+        traceOpenCv(true, 'host staging allocation exhausted all candidates');
         return null;
     }
 

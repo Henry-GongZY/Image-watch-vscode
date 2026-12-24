@@ -153,7 +153,39 @@ async function main() {
         assert.deepEqual(Array.from(new Uint16Array(loadedPgm.image.pixelData)), [100, 200, 300, 65535]);
         console.log('  PASS: Python-generated 16-bit .pgm loaded');
 
-        console.log('\nCI Python smoke tests: 3 passed, 0 failed');
+        // 3. Execute real PythonPointCloudExtractor & PythonPlotExtractor expressions on pure-Python list/tuple data
+        require(path.join(REPO_ROOT, 'test-assets', 'vscode-stub.js'));
+        const { PythonPointCloudExtractor } = require(path.join(REPO_ROOT, 'out', 'providers', 'python', 'pointCloudExtractor.js'));
+        const { PythonPlotExtractor } = require(path.join(REPO_ROOT, 'out', 'providers', 'python', 'pythonPlotExtractor.js'));
+        const pyEnv = {
+            pts_list: '[(1.0, 2.0, 3.0), [4, 5, 6]]',
+            sig_list: '[10, 20.5, 30, 40]',
+            xy_tuples: '[(1, 2), (3, 4), (5, 6)]'
+        };
+        const pyDap = {
+            session: { id: 'ci-py-live', type: 'debugpy' },
+            async evaluate(expr) {
+                const script = `pts_list = ${pyEnv.pts_list}\nsig_list = ${pyEnv.sig_list}\nxy_tuples = ${pyEnv.xy_tuples}\nprint(${expr})`;
+                const out = runPython(script, []).trim();
+                return { result: out };
+            }
+        };
+        const ctx = { dap: pyDap, frameId: 1, source: 'scan', createId: (p, n) => `${p}:${n}` };
+        const pcItem = await new PythonPointCloudExtractor().extract({ expression: 'pts_list', type: 'list' }, ctx);
+        assert(pcItem && pcItem.kind === 'pointCloud' && pcItem.pointCount === 2, 'live Python 3-tuple list point cloud must extract');
+        assert.deepEqual(Array.from(new Float32Array(pcItem.positions.rawData)), [1, 2, 3, 4, 5, 6]);
+
+        const plot1d = await new PythonPlotExtractor().extract({ expression: 'sig_list', type: 'list' }, ctx);
+        assert(plot1d && plot1d.kind === 'plot' && plot1d.plotMode === 'line', 'live Python 1D list plot must extract');
+        assert.deepEqual(Array.from(new Float64Array(plot1d.yData)), [10, 20.5, 30, 40]);
+
+        const plot2d = await new PythonPlotExtractor().extract({ expression: 'xy_tuples', type: 'list' }, ctx);
+        assert(plot2d && plot2d.kind === 'plot' && plot2d.plotMode === 'scatter', 'live Python 2-tuple list scatter must extract');
+        assert.deepEqual(Array.from(new Float64Array(plot2d.xData)), [1, 3, 5]);
+        assert.deepEqual(Array.from(new Float64Array(plot2d.yData)), [2, 4, 6]);
+        console.log('  PASS: live python3 pure-Python point cloud & 1D/2D plot expressions verified');
+
+        console.log('\nCI Python smoke tests: 4 passed, 0 failed');
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

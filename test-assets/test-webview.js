@@ -145,6 +145,7 @@ function bootWebviewHarness(initialState = undefined) {
         'measureOverlayCv', 'roiStatsBox', 'roiStatsTitle', 'roiStatsBody', 'roiCopyBtn', 'profileCv',
         'canvasWrap', 'previewCv', 'viewportCv',
         'pcCv', 'pcOverlayCv', 'pcControls', 'pcColorMode', 'pcPointSize', 'pcViewXY', 'pcViewXZ', 'pcViewYZ', 'pcGridBtn', 'pcOrthoBtn', 'pcBboxBtn', 'pcRulerBtn', 'pcResetBtn', 'pcPinBtn', 'pcExportBtn',
+        'plotCv', 'plotControls', 'plotStyleBtn', 'plotResetBtn', 'plotPinBtn', 'plotExportBtn',
         'pixelOverlayCv', 'zoomLbl', 'pixelBar',
         'statusTxt', 'tooltip', 'contextMenu', 'ctxLinkView', 'ctxHistogram',
         'ctxHeatmap', 'ctxPin', 'ctxCopyImage', 'ctxExportRendered', 'ctxExport',
@@ -154,7 +155,7 @@ function bootWebviewHarness(initialState = undefined) {
         'btnClear', 'tabLocals', 'tabWatch', 'watchInputArea'
     ];
     for (const id of ids) { elements.set(id, createMockElement('div', id)); }
-    for (const hiddenId of ['imgRangeMin', 'imgRangeMax', 'imgGamma', 'histPanel', 'rawModeSwitch', 'pcOverlayCv', 'pcControls', 'imgToolsBar', 'measureOverlayCv', 'roiStatsBox', 'profileCv', 'watchInputArea', 'ctxHistogram', 'ctxHeatmap']) {
+    for (const hiddenId of ['imgRangeMin', 'imgRangeMax', 'imgGamma', 'histPanel', 'rawModeSwitch', 'pcOverlayCv', 'pcControls', 'plotCv', 'plotControls', 'imgToolsBar', 'measureOverlayCv', 'roiStatsBox', 'profileCv', 'watchInputArea', 'ctxHistogram', 'ctxHeatmap']) {
         elements.get(hiddenId).style.display = 'none';
         elements.get(hiddenId).hidden = true;
     }
@@ -639,6 +640,44 @@ try {
             restored.cleanup();
         }
         console.log('  PASS: state persistence, per-image options/reset, watch autocomplete, and rendered PNG export/copy pass');
+
+        // Plot modality rendering, #dims label, defaultAutoContrast, and plot pin/export actions.
+        const eigAuto = { ...rawA, id: 'img_eig_auto', name: 'eig_auto', defaultAutoContrast: true };
+        const plotLine = {
+            id: 'plot_line_1',
+            kind: 'plot',
+            name: 'signal_1d',
+            source: 'scan',
+            plotMode: 'line',
+            pointCount: 4,
+            totalPointCount: 4,
+            yData: new Float64Array([1, 3, 2, 5]).buffer,
+            stats: { count: 4, totalCount: 4, xMin: 0, xMax: 3, yMin: 1, yMax: 5, yMean: 2.75, yStd: 1.48, nanCount: 0, infCount: 0 },
+            contentFingerprint: 'fp-plot-1',
+            typeInfo: 'std::vector<float>'
+        };
+        harness.sendMessage({ type: 'updateImages', images: [eigAuto, plotLine] });
+        harness.elements.get('imgList').children.find(el => el.dataset.id === 'img_eig_auto').dispatch('click');
+        assert.equal(harness.elements.get('btnAutoContrast').classList.contains('active'), true, 'defaultAutoContrast must enable Auto on unconfigured Eigen image');
+        harness.elements.get('btnAutoContrast').dispatch('click');
+        assert.equal(harness.elements.get('btnAutoContrast').classList.contains('active'), false);
+        harness.elements.get('btnResetDisplay').dispatch('click');
+        assert.equal(harness.elements.get('btnAutoContrast').classList.contains('active'), true, 'Reset must restore defaultAutoContrast');
+
+        const plotRow = harness.elements.get('imgList').children.find(el => el.dataset.id === 'plot_line_1');
+        assert(plotRow, 'plot item must render in sidebar list');
+        const plotDims = findById(plotRow.children[2], 'dims_plot_line_1');
+        assert(plotDims && plotDims.textContent === '4 pts (1D)', `expected '4 pts (1D)', got ${plotDims?.textContent}`);
+        plotRow.dispatch('click');
+        assert.equal(harness.elements.get('plotCv').style.display, 'block', 'plotCv must be shown for plot item');
+        assert.equal(harness.elements.get('plotControls').style.display, 'flex', 'plotControls must be shown for plot item');
+        assert.equal(harness.elements.get('imgToolsBar').style.display, 'none', 'imgToolsBar must be hidden for plot item');
+        assert.equal(harness.elements.get('pcCv').style.display, 'none', 'pcCv must be hidden for plot item');
+        harness.elements.get('plotPinBtn').dispatch('click');
+        harness.elements.get('plotExportBtn').dispatch('click');
+        assert(harness.posted.some(m => m.type === 'pinItem' && m.id === 'plot_line_1'), 'plotPinBtn must post pinItem');
+        assert(harness.posted.some(m => m.type === 'exportItem' && m.id === 'plot_line_1'), 'plotExportBtn must post exportItem');
+        console.log('  PASS: plot modality view, #dims label, pin/export, and defaultAutoContrast pass');
     } finally {
         global.Image = previousImageCtor;
     }

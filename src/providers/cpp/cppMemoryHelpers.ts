@@ -2,9 +2,17 @@ import { createHash } from 'crypto';
 import { ChannelOrder, DapImageDataSource, NativeScalarFormat, ScalarType } from '../../core/visualization';
 import { DapClient } from '../../debug/dapClient';
 import { readRawNativeMemoryRegion } from '../../debug/imageRegion';
+import { readMemoryBytes } from '../../debug/memory';
 import { isFloatNativeFormat, encodeNativePixelsForDisplay, formatFloatHealthWarning, shouldScaleFloatTo255 } from '../../debug/nativeScalar';
 import { DapVariable } from '../../debug/types';
-import { ExtractionContext } from '../types';
+import { ExtractionContext, ExtractionTarget } from '../types';
+import {
+    CppPointerKind,
+    splitTopLevelTemplateArgs,
+    unwrapCppPointerType
+} from './cppTypeUtils';
+
+export { CppPointerKind, splitTopLevelTemplateArgs, unwrapCppPointerType };
 
 const MAX_SAMPLE_COLUMNS = 64;
 const MAX_SAMPLE_ROWS = 64;
@@ -50,34 +58,192 @@ export function parseIntegerFromString(value?: string): number | null {
     return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
-export function splitTopLevelTemplateArgs(argString: string): string[] {
-    const args: string[] = [];
-    let depth = 0;
-    let start = 0;
-    for (let i = 0; i < argString.length; i++) {
-        const ch = argString[i];
-        if (ch === '<' || ch === '(' || ch === '[') { depth++; }
-        else if (ch === '>' || ch === ')' || ch === ']') { depth = Math.max(0, depth - 1); }
-        else if (ch === ',' && depth === 0) {
-            const token = argString.slice(start, i).trim();
-            if (token) { args.push(token); }
-            start = i + 1;
+export interface UnwrapCppOptions {
+    variableValue?: string;
+    type?: string;
+    expression?: string;
+}
+
+const POINTER_CHILD_NAMES = /^(?:_M_ptr|_Ptr|__ptr_|_M_head_impl|px|ptr|\[ptr\]|get\(\))$/i;
+const BASE_WRAPPER_NAMES = /^(?:\*.*|\[0\]|value|deref|get\(\)|_M_ptr|_Ptr|__ptr_|px|ptr|\[ptr\]|obj|target_|_M_t|_M_head_impl|__value_|_Myval2|_Mypair|std::__shared_ptr\b|std::__weak_ptr\b|std::_Ptr_base\b|std::__uniq_ptr_data\b|std::__uniq_ptr_impl\b|std::_Tuple_impl\b|std::_Head_base\b|std::__compressed_pair\b|std::_Compressed_pair\b|QPaintDevice\b|QArrayData\b|QTypedArrayData\b|Eigen::PlainObjectBase\b|Eigen::MatrixBase\b|pcl::PointCloud\b|open3d::geometry::PointCloud\b|at::TensorBase\b)/i;
+
+function getChildPointer(child: DapVariable): string | null {
+    return child.memoryReference ?? parsePointerFromString(child.value);
+}
+
+async function checkRefcountExpired(
+    children: readonly DapVariable[],
+    context: ExtractionContext,
+    visited: Set<number>,
+    depth: number
+): Promise<boolean | null> {
+    if (depth > 6) { return null; }
+
+    // 1. libstdc++: _M_refcount -> _M_pi -> _M_use_count
+    const mRefcount = children.find(c => c.name === '_M_refcount');
+    if (mRefcount) {
+        if (mRefcount.variablesReference > 0 && !visited.has(mRefcount.variablesReference)) {
+            visited.add(mRefcount.variablesReference);
+            const rcChildren = await context.dap.getVariables(mRefcount.variablesReference, 16);
+            const mPi = rcChildren.find(c => c.name === '_M_pi');
+            if (mPi) {
+                if (isNullPointer(getChildPointer(mPi))) { return true; }
+                if (mPi.variablesReference > 0 && !visited.has(mPi.variablesReference)) {
+                    visited.add(mPi.variablesReference);
+                    const piChildren = await context.dap.getVariables(mPi.variablesReference, 16);
+                    const useCountVar = piChildren.find(c => c.name === '_M_use_count');
+                    if (useCountVar) {
+                        const val = parseIntegerFromString(useCountVar.value);
+                        if (val !== null) { return val <= 0; }
+                    }
+                }
+            }
         }
     }
-    const last = argString.slice(start).trim();
-    if (last) { args.push(last); }
-    return args;
+
+    // 2. libc++: __cntrl_ -> __shared_owners_ (stored as count - 1)
+    const cntrl = children.find(c => c.name === '__cntrl_');
+    if (cntrl) {
+        if (isNullPointer(getChildPointer(cntrl))) { return true; }
+        if (cntrl.variablesReference > 0 && !visited.has(cntrl.variablesReference)) {
+            visited.add(cntrl.variablesReference);
+            const cntrlChildren = await context.dap.getVariables(cntrl.variablesReference, 16);
+            const owners = cntrlChildren.find(c => c.name === '__shared_owners_');
+            if (owners) {
+                const val = parseIntegerFromString(owners.value);
+                if (val !== null) { return val < 0; }
+            }
+        }
+    }
+
+    // 3. MSVC STL: _Rep -> _Uses
+    const rep = children.find(c => c.name === '_Rep');
+    if (rep) {
+        if (isNullPointer(getChildPointer(rep))) { return true; }
+        if (rep.variablesReference > 0 && !visited.has(rep.variablesReference)) {
+            visited.add(rep.variablesReference);
+            const repChildren = await context.dap.getVariables(rep.variablesReference, 16);
+            const uses = repChildren.find(c => c.name === '_Uses');
+            if (uses) {
+                const val = parseIntegerFromString(uses.value);
+                if (val !== null) { return val <= 0; }
+            }
+        }
+    }
+
+    // 4. Recurse into base classes / [Raw View]
+    for (const child of children) {
+        if (child.variablesReference <= 0 || visited.has(child.variablesReference)) { continue; }
+        const name = child.name.trim();
+        if (/^(?:\[(?:raw view|raw|members)\]|std::__weak_ptr\b|std::_Ptr_base\b|std::__shared_ptr\b)/i.test(name)) {
+            visited.add(child.variablesReference);
+            const sub = await context.dap.getVariables(child.variablesReference, 32);
+            const res = await checkRefcountExpired(sub, context, visited, depth + 1);
+            if (res !== null) { return res; }
+        }
+    }
+
+    return null;
+}
+
+export async function isWeakPtrExpired(
+    children: readonly DapVariable[],
+    variableValue: string | undefined,
+    context: ExtractionContext,
+    expression?: string
+): Promise<boolean> {
+    if (variableValue && /\bexpired\b|use count 0\b/i.test(variableValue)) {
+        return true;
+    }
+    const result = await checkRefcountExpired(children, context, new Set<number>(), 0);
+    if (result !== null) { return result; }
+    if (variableValue && /use count [1-9]/i.test(variableValue)) {
+        return false;
+    }
+    if (expression) {
+        const refcountProbes = [
+            `(int)((${expression})._M_refcount._M_pi == 0 || (${expression})._M_refcount._M_pi->_M_use_count <= 0)`,
+            `(int)((${expression}).__cntrl_ == 0 || (${expression}).__cntrl_->__shared_owners_ < 0)`,
+            `(int)((${expression})._Rep == 0 || (${expression})._Rep->_Uses <= 0)`
+        ];
+        for (const probeExpr of refcountProbes) {
+            try {
+                const res = await context.dap.evaluate(probeExpr, context.frameId, 'watch');
+                const flag = parseIntegerFromString(res.result);
+                if (flag === 1) { return true; }
+                if (flag === 0) { return false; }
+            } catch {
+                // Try next STL ABI layout.
+            }
+        }
+    }
+    return false;
+}
+
+export async function resolveCppDerefExpression(
+    expression: string,
+    type: string | undefined,
+    context: ExtractionContext
+): Promise<string | null> {
+    const { kind } = unwrapCppPointerType(type);
+    if (kind === 'value') { return expression; }
+    if (kind === 'rawPtr' || kind === 'sharedPtr' || kind === 'uniquePtr' || kind === 'cvPtr') {
+        return `(*(${expression}))`;
+    }
+    // weak_ptr cannot use operator* in C++.
+    if (context.source === 'scan') {
+        return null;
+    }
+    const expiryProbes: readonly { expiredExpr: string; ptrExpr: string }[] = [
+        {
+            expiredExpr: `(int)((${expression})._M_refcount._M_pi == 0 || (${expression})._M_refcount._M_pi->_M_use_count <= 0)`,
+            ptrExpr: `(${expression})._M_ptr`
+        },
+        {
+            expiredExpr: `(int)((${expression}).__cntrl_ == 0 || (${expression}).__cntrl_->__shared_owners_ < 0)`,
+            ptrExpr: `(${expression}).__ptr_`
+        },
+        {
+            expiredExpr: `(int)((${expression})._Rep == 0 || (${expression})._Rep->_Uses <= 0)`,
+            ptrExpr: `(${expression})._Ptr`
+        }
+    ];
+    for (const probe of expiryProbes) {
+        try {
+            const expRes = await context.dap.evaluate(probe.expiredExpr, context.frameId, 'watch');
+            const expiredFlag = parseIntegerFromString(expRes.result);
+            if (expiredFlag === 1) { return null; }
+            if (expiredFlag === 0) {
+                const ptrRes = await context.dap.evaluate(`(const void*)(${probe.ptrExpr})`, context.frameId, 'watch');
+                const ptr = ptrRes.memoryReference ?? parsePointerFromString(ptrRes.result);
+                if (ptr && !isNullPointer(ptr)) {
+                    return `(*(${probe.ptrExpr}))`;
+                }
+                return null;
+            }
+        } catch {
+            // Try next STL ABI layout.
+        }
+    }
+    return null;
 }
 
 export async function unwrapCppVariable(
     variablesReference: number | undefined,
     context: ExtractionContext,
     stopPredicate: (children: readonly DapVariable[]) => boolean,
-    maxDepth = 4
+    maxDepth = 10,
+    options?: UnwrapCppOptions
 ): Promise<readonly DapVariable[]> {
     if (!variablesReference) { return []; }
     const visited = new Set<number>([variablesReference]);
     let children = await context.dap.getVariables(variablesReference);
+
+    if (options?.type && unwrapCppPointerType(options.type).kind === 'weakPtr') {
+        if (await isWeakPtrExpired(children, options.variableValue, context, options.expression)) {
+            return [];
+        }
+    }
 
     for (let depth = 0; depth < maxDepth; depth++) {
         if (stopPredicate(children)) { return children; }
@@ -102,10 +268,17 @@ export async function unwrapCppVariable(
             if (child.variablesReference <= 0 || visited.has(child.variablesReference)) { return false; }
             const name = child.name.trim();
             if (/^(?:data|m_data|points|points_|colors_|data_ptr_)$/i.test(name)) { return false; }
-            return /^(?:\*.*|\[0\]|value|deref|_M_ptr|_Ptr|__ptr_|px|ptr|\[ptr\]|obj|target_)$/i.test(name) ||
-                /^(?:Eigen::PlainObjectBase|Eigen::MatrixBase|pcl::PointCloud|open3d::geometry::PointCloud|at::TensorBase)/i.test(name);
+            return BASE_WRAPPER_NAMES.test(name);
         });
         if (!unwrapTarget) { return children; }
+
+        const targetName = unwrapTarget.name.trim();
+        if (POINTER_CHILD_NAMES.test(targetName)) {
+            const addr = getChildPointer(unwrapTarget);
+            if ((addr !== null && isNullPointer(addr)) || /^\s*(?:0x0+|0|nullptr|NULL)\s*$/i.test(unwrapTarget.value ?? '')) {
+                return [];
+            }
+        }
         visited.add(unwrapTarget.variablesReference);
         children = await context.dap.getVariables(unwrapTarget.variablesReference);
     }
@@ -309,4 +482,218 @@ export async function fingerprintDirectNativeImage(
         dataSource
     );
     return result ? result.fingerprint : null;
+}
+
+export async function readStdArrayBuffer(
+    target: ExtractionTarget,
+    accessExpr: string,
+    _count: number,
+    context: ExtractionContext
+): Promise<string | null> {
+    if (target.variablesReference) {
+        const children = await unwrapCppVariable(
+            target.variablesReference,
+            context,
+            vars => vars.some(v => /^(?:_M_elems|__elems_|_Elems|\[0\]|0)$/i.test(v.name.trim())),
+            10,
+            { variableValue: target.variable?.value, type: target.type, expression: target.expression }
+        );
+        if (unwrapCppPointerType(target.type).kind !== 'value' && children.length === 0) {
+            return null;
+        }
+        const elems = children.find(v => /^(?:_M_elems|__elems_|_Elems)$/i.test(v.name.trim()));
+        if (elems) {
+            const direct = getChildPointer(elems);
+            if (direct && !isNullPointer(direct)) { return direct; }
+            if (elems.variablesReference > 0) {
+                const sub = await context.dap.getVariables(elems.variablesReference, 4);
+                const first = sub.find(v => /^\[0\]$|^0$/.test(v.name.trim()));
+                const firstPtr = first ? getChildPointer(first) : null;
+                if (firstPtr && !isNullPointer(firstPtr)) { return firstPtr; }
+            }
+        }
+        const firstDirect = children.find(v => /^\[0\]$|^0$/.test(v.name.trim()));
+        const firstDirectPtr = firstDirect ? getChildPointer(firstDirect) : null;
+        if (firstDirectPtr && !isNullPointer(firstDirectPtr)) { return firstDirectPtr; }
+    }
+
+    const candidates = [
+        `(const void*)(&((${accessExpr})._M_elems[0]))`,
+        `(const void*)(&((${accessExpr}).__elems_[0]))`,
+        `(const void*)(&((${accessExpr})._Elems[0]))`,
+        `(const void*)(&((${accessExpr})[0]))`
+    ];
+    for (const expr of candidates) {
+        try {
+            const res = await context.dap.evaluate(expr, context.frameId, 'watch');
+            const ptr = res.memoryReference ?? parsePointerFromString(res.result);
+            if (ptr && !isNullPointer(ptr)) { return ptr; }
+        } catch {
+            // Try next std::array layout candidate.
+        }
+    }
+    return null;
+}
+
+function unescapeCString(value: string): string {
+    return value
+        .replace(/\\n/g, '\n')
+        .replace(/\\r/g, '\r')
+        .replace(/\\t/g, '\t')
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, '\\');
+}
+
+function extractQuotedString(value?: string): string | null {
+    if (!value) { return null; }
+    const match = /"((?:[^"\\]|\\.)*)"/.exec(value);
+    if (!match) { return null; }
+    return unescapeCString(match[1]);
+}
+
+async function readStdStringChildren(
+    ref: number,
+    context: ExtractionContext,
+    depth = 0
+): Promise<string | null> {
+    if (depth > 3) { return null; }
+    const children = await context.dap.getVariables(ref, 32);
+
+    // libstdc++: _M_dataplus._M_p + _M_string_length
+    const dataplus = children.find(c => c.name === '_M_dataplus');
+    const lenVar = children.find(c => c.name === '_M_string_length');
+    if (dataplus) {
+        const len = parseIntegerFromString(lenVar?.value);
+        let ptr: string | null = getChildPointer(dataplus);
+        if (dataplus.variablesReference > 0) {
+            const dpChildren = await context.dap.getVariables(dataplus.variablesReference, 8);
+            const mP = dpChildren.find(c => c.name === '_M_p');
+            if (mP) {
+                const quoted = extractQuotedString(mP.value);
+                if (quoted !== null) { return quoted; }
+                ptr = getChildPointer(mP) ?? ptr;
+            }
+        }
+        if (len === 0) { return ''; }
+        if (ptr && !isNullPointer(ptr) && len !== null && len > 0 && len <= 4096) {
+            const bytes = await readMemoryBytes(context.dap, ptr, len);
+            if (bytes && bytes.byteLength >= len) {
+                return Buffer.from(bytes.buffer, bytes.byteOffset, len).toString('utf8');
+            }
+        }
+    }
+
+    // MSVC STL: _Mypair._Myval2._Mysize + _Bx._Buf / _Bx._Ptr
+    const myPair = children.find(c => c.name === '_Mypair');
+    if (myPair?.variablesReference) {
+        const pairChildren = await context.dap.getVariables(myPair.variablesReference, 16);
+        const val2 = pairChildren.find(c => c.name === '_Myval2');
+        if (val2?.variablesReference) {
+            const valChildren = await context.dap.getVariables(val2.variablesReference, 16);
+            const size = parseIntegerFromString(valChildren.find(c => c.name === '_Mysize')?.value);
+            if (size === 0) { return ''; }
+            const bx = valChildren.find(c => c.name === '_Bx');
+            if (bx?.variablesReference && size !== null && size > 0 && size <= 4096) {
+                const bxChildren = await context.dap.getVariables(bx.variablesReference, 8);
+                const ptrVar = size > 15 ? bxChildren.find(c => c.name === '_Ptr') : bxChildren.find(c => c.name === '_Buf');
+                const quoted = extractQuotedString(ptrVar?.value);
+                if (quoted !== null) { return quoted; }
+                const ptr = ptrVar ? getChildPointer(ptrVar) : null;
+                if (ptr && !isNullPointer(ptr)) {
+                    const bytes = await readMemoryBytes(context.dap, ptr, size);
+                    if (bytes && bytes.byteLength >= size) {
+                        return Buffer.from(bytes.buffer, bytes.byteOffset, size).toString('utf8');
+                    }
+                }
+            }
+        }
+    }
+
+    const rawView = children.find(c => /^\[(?:raw view|raw)\]$/i.test(c.name.trim()));
+    if (rawView?.variablesReference) {
+        return await readStdStringChildren(rawView.variablesReference, context, depth + 1);
+    }
+    return null;
+}
+
+export async function readStdStringValue(
+    strVar: DapVariable | undefined,
+    expression: string | undefined,
+    context: ExtractionContext
+): Promise<string | null> {
+    const direct = extractQuotedString(strVar?.value);
+    if (direct !== null) { return direct; }
+
+    if (strVar?.variablesReference) {
+        const fromChildren = await readStdStringChildren(strVar.variablesReference, context);
+        if (fromChildren !== null) { return fromChildren; }
+    }
+
+    if (expression && context.source !== 'scan') {
+        try {
+            const res = await context.dap.evaluate(`(${expression}).c_str()`, context.frameId, 'watch');
+            const quoted = extractQuotedString(res.result);
+            if (quoted !== null) { return quoted; }
+        } catch {
+            return null;
+        }
+    }
+    return null;
+}
+
+function decodeFloat16(bits: number): number {
+    const sign = (bits & 0x8000) ? -1 : 1;
+    const exp = (bits >> 10) & 0x1f;
+    const frac = bits & 0x03ff;
+    if (exp === 0) {
+        return sign * Math.pow(2, -14) * (frac / 1024);
+    }
+    if (exp === 0x1f) {
+        return frac === 0 ? sign * Infinity : Number.NaN;
+    }
+    return sign * Math.pow(2, exp - 15) * (1 + frac / 1024);
+}
+
+function decodeBfloat16(bits: number): number {
+    const buf = new ArrayBuffer(4);
+    const view = new DataView(buf);
+    view.setUint32(0, bits << 16, true);
+    return view.getFloat32(0, true);
+}
+
+export function readScalarFromDataView(
+    view: DataView,
+    byteOffset: number,
+    format: NativeScalarFormat,
+    littleEndian = true
+): number {
+    switch (format) {
+        case 'uint8':
+        case 'bool':
+            return view.getUint8(byteOffset);
+        case 'int8':
+            return view.getInt8(byteOffset);
+        case 'uint16':
+            return view.getUint16(byteOffset, littleEndian);
+        case 'int16':
+            return view.getInt16(byteOffset, littleEndian);
+        case 'uint32':
+            return view.getUint32(byteOffset, littleEndian);
+        case 'int32':
+            return view.getInt32(byteOffset, littleEndian);
+        case 'uint64':
+            return Number(view.getBigUint64(byteOffset, littleEndian));
+        case 'int64':
+            return Number(view.getBigInt64(byteOffset, littleEndian));
+        case 'float16':
+            return decodeFloat16(view.getUint16(byteOffset, littleEndian));
+        case 'bfloat16':
+            return decodeBfloat16(view.getUint16(byteOffset, littleEndian));
+        case 'float32':
+            return view.getFloat32(byteOffset, littleEndian);
+        case 'float64':
+            return view.getFloat64(byteOffset, littleEndian);
+        default:
+            return view.getUint8(byteOffset);
+    }
 }

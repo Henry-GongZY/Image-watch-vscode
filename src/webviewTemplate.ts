@@ -167,6 +167,13 @@ function getBody(): string {
       <button id="pcPinBtn" type="button" title="Pin point cloud snapshot">Pin</button>
       <button id="pcExportBtn" type="button" title="Export PLY">Export</button>
     </div>
+    <canvas class="plot-cv" id="plotCv" hidden></canvas>
+    <div class="plot-controls" id="plotControls" hidden aria-label="Plot controls">
+      <button id="plotStyleBtn" type="button" title="Cycle plot style (Line / Line+Pts / Points)">Line</button>
+      <button id="plotResetBtn" type="button" title="Reset plot axes">Reset</button>
+      <button id="plotPinBtn" type="button" title="Pin plot snapshot">Pin</button>
+      <button id="plotExportBtn" type="button" title="Export CSV">Export</button>
+    </div>
     <canvas class="pixel-overlay-cv" id="pixelOverlayCv" hidden></canvas>
     <div class="zoom-lbl" id="zoomLbl" hidden></div>
     <div class="hist-panel" id="histPanel" hidden>

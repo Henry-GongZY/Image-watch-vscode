@@ -18,6 +18,7 @@ import {
 } from './histogram';
 import { b64ToU8, binaryPixels, fillRgbaWithOptions } from './imageRenderer';
 import { renderMeasureOverlay } from './measureOverlay';
+import { createPlotRenderer, drawPlotThumbnail } from './plotRenderer';
 import { createPointCloudRenderer, drawPointCloudThumbnail } from './pointCloudRenderer';
 import { createSidebarController } from './sidebarController';
 import {
@@ -134,6 +135,12 @@ const pcRulerBtn = byId<HTMLButtonElement>('pcRulerBtn');
 const pcResetBtn = byId<HTMLButtonElement>('pcResetBtn');
 const pcPinBtn = byId<HTMLButtonElement>('pcPinBtn');
 const pcExportBtn = byId<HTMLButtonElement>('pcExportBtn');
+const plotCv = byId<HTMLCanvasElement>('plotCv');
+const plotControls = byId<HTMLDivElement>('plotControls');
+const plotStyleBtn = byId<HTMLButtonElement>('plotStyleBtn');
+const plotResetBtn = byId<HTMLButtonElement>('plotResetBtn');
+const plotPinBtn = byId<HTMLButtonElement>('plotPinBtn');
+const plotExportBtn = byId<HTMLButtonElement>('plotExportBtn');
 const pixelOverlayCv = byId<HTMLCanvasElement>('pixelOverlayCv');
 const zoomLbl = byId<HTMLDivElement>('zoomLbl');
 const histPanel = byId<HTMLDivElement>('histPanel');
@@ -413,6 +420,15 @@ pcBboxBtn.classList.toggle('active', initialPointCloudOptions.showBounds);
 pcGridBtn.classList.toggle('active', initialPointCloudOptions.showGrid);
 pcOrthoBtn.classList.toggle('active', initialPointCloudOptions.ortho);
 
+const plotRenderer = createPlotRenderer({
+    pane: previewPane,
+    canvas: plotCv,
+    controls: plotControls,
+    pixelBar,
+    styleBtn: plotStyleBtn,
+    resetBtn: plotResetBtn
+});
+
 const sidebarController = createSidebarController({
     sidebarFilter,
     imgList,
@@ -490,6 +506,11 @@ function createThumbForItem(
 
     if (item.kind === 'pointCloud') {
         drawPointCloudThumbnail(canvas, item);
+        return wrap;
+    }
+
+    if (item.kind === 'plot') {
+        drawPlotThumbnail(canvas, item);
         return wrap;
     }
 
@@ -767,6 +788,7 @@ function showRawModeButtons(item: ImageVisualization): void {
 function clearPreview(): void {
     viewportRenderer.clear();
     pointCloudRenderer.clear();
+    plotRenderer.clear();
     encodedView.clear();
     measureDrag = null;
     clearLazyMeasure();
@@ -777,6 +799,8 @@ function clearPreview(): void {
     setDisplay(pcCv, 'none');
     setDisplay(pcOverlayCv, 'none');
     setDisplay(pcControls, 'none');
+    setDisplay(plotCv, 'none');
+    setDisplay(plotControls, 'none');
     setDisplay(imgToolsBar, 'none');
     setDisplay(rawModeSwitch, 'none');
     setDisplay(histPanel, 'none');
@@ -795,8 +819,9 @@ function showItem(item: VisualizationItem | null): void {
         return;
     }
 
-    if (item.kind === 'pointCloud') {
+    if (item.kind === 'plot') {
         viewportRenderer.clear();
+        pointCloudRenderer.clear();
         encodedView.clear();
         measureDrag = null;
         clearLazyMeasure();
@@ -811,6 +836,35 @@ function showItem(item: VisualizationItem | null): void {
         setDisplay(roiStatsBox, 'none');
         setDisplay(profileCv, 'none');
         setDisplay(zoomLbl, 'none');
+        setDisplay(pcCv, 'none');
+        setDisplay(pcOverlayCv, 'none');
+        setDisplay(pcControls, 'none');
+        setDisplay(plotCv, 'block');
+        setDisplay(plotControls, 'flex');
+        setDisplay(pixelBar, 'block');
+        plotRenderer.setPlot(item);
+        return;
+    }
+
+    if (item.kind === 'pointCloud') {
+        viewportRenderer.clear();
+        plotRenderer.clear();
+        encodedView.clear();
+        measureDrag = null;
+        clearLazyMeasure();
+        setDisplay(previewEmpty, 'none');
+        setDisplay(canvasWrap, 'none');
+        setDisplay(viewportCv, 'none');
+        setDisplay(pixelOverlayCv, 'none');
+        setDisplay(measureOverlayCv, 'none');
+        setDisplay(imgToolsBar, 'none');
+        setDisplay(rawModeSwitch, 'none');
+        setDisplay(histPanel, 'none');
+        setDisplay(roiStatsBox, 'none');
+        setDisplay(profileCv, 'none');
+        setDisplay(zoomLbl, 'none');
+        setDisplay(plotCv, 'none');
+        setDisplay(plotControls, 'none');
         setDisplay(pcCv, 'block');
         setDisplay(pcOverlayCv, 'block');
         setDisplay(pcControls, 'flex');
@@ -819,9 +873,17 @@ function showItem(item: VisualizationItem | null): void {
         return;
     }
 
+    plotRenderer.clear();
+    setDisplay(plotCv, 'none');
+    setDisplay(plotControls, 'none');
     showRawModeButtons(item);
     const savedPerImage = perImageDisplayOptions.get(item.id);
-    Object.assign(displayOptions, savedPerImage ? cloneDisplayOptions(savedPerImage) : DEFAULT_DISPLAY_OPTIONS);
+    Object.assign(
+        displayOptions,
+        savedPerImage
+            ? cloneDisplayOptions(savedPerImage)
+            : { ...DEFAULT_DISPLAY_OPTIONS, autoContrast: Boolean(item.defaultAutoContrast) }
+    );
     measureDrag = null;
     clearLazyMeasure();
     updateMeasureOverlay();
@@ -894,6 +956,18 @@ function applyDisplayOptions(): void {
 function captureRenderedPngCanvas(): { item: VisualizationItem; canvas: HTMLCanvasElement } | null {
     const item = getSelectedItem();
     if (!item || item.kind === 'watchStatus') { return null; }
+
+    if (item.kind === 'plot') {
+        const w = Math.max(1, plotCv.width || previewPane.clientWidth || 640);
+        const h = Math.max(1, plotCv.height || previewPane.clientHeight || 480);
+        const out = document.createElement('canvas');
+        out.width = w;
+        out.height = h;
+        const ctx = out.getContext('2d');
+        if (!ctx) { return null; }
+        ctx.drawImage(plotCv, 0, 0, w, h);
+        return { item, canvas: out };
+    }
 
     if (item.kind === 'pointCloud') {
         const w = Math.max(1, pcCv.width || previewPane.clientWidth || 640);
@@ -1033,6 +1107,9 @@ function updateItems(nextItems: VisualizationItem[]): void {
         } else if (item.kind === 'image' && prev.kind === 'image' &&
             (prev.contentFingerprint !== item.contentFingerprint || prev.width !== item.width || prev.height !== item.height)) {
             changedIds.add(item.id);
+        } else if (item.kind === 'plot' && prev.kind === 'plot' &&
+            (prev.contentFingerprint !== item.contentFingerprint || prev.pointCount !== item.pointCount || prev.plotMode !== item.plotMode)) {
+            changedIds.add(item.id);
         }
     }
 
@@ -1064,7 +1141,7 @@ function updateItems(nextItems: VisualizationItem[]): void {
         clearPreview();
         return;
     }
-    if (selected.kind === 'pointCloud') {
+    if (selected.kind === 'pointCloud' || selected.kind === 'plot') {
         showItem(selected);
         return;
     }
@@ -1180,8 +1257,12 @@ imgMeasureTool.addEventListener('change', () => {
     }
 });
 btnResetDisplay.addEventListener('click', () => {
-    Object.assign(displayOptions, DEFAULT_DISPLAY_OPTIONS);
     const item = getSelectedItem();
+    Object.assign(
+        displayOptions,
+        DEFAULT_DISPLAY_OPTIONS,
+        item && item.kind === 'image' ? { autoContrast: Boolean(item.defaultAutoContrast) } : undefined
+    );
     if (item && item.kind === 'image') {
         perImageDisplayOptions.delete(item.id);
     }
@@ -1274,6 +1355,18 @@ pcExportBtn.addEventListener('click', () => {
     vscode.postMessage({ type: 'exportItem', id: item.id });
 });
 
+// Plot controls
+plotPinBtn.addEventListener('click', () => {
+    const item = getSelectedItem();
+    if (!item || item.kind !== 'plot') { return; }
+    vscode.postMessage({ type: 'pinItem', id: item.id });
+});
+plotExportBtn.addEventListener('click', () => {
+    const item = getSelectedItem();
+    if (!item || item.kind !== 'plot') { return; }
+    vscode.postMessage({ type: 'exportItem', id: item.id });
+});
+
 // Histogram controls
 histLinear.addEventListener('click', () => setHistogramScale('linear'));
 histLog.addEventListener('click', () => setHistogramScale('log'));
@@ -1300,7 +1393,7 @@ roiCopyBtn.addEventListener('click', () => {
     }
 });
 
-for (const overlay of [imgToolsBar, rawModeSwitch, histPanel, roiStatsBox, pcControls]) {
+for (const overlay of [imgToolsBar, rawModeSwitch, histPanel, roiStatsBox, pcControls, plotControls]) {
     stopOverlayPropagation(overlay);
 }
 
@@ -1632,6 +1725,8 @@ if (typeof ResizeObserver !== 'undefined') {
         if (!item || item.kind === 'watchStatus') { return; }
         if (item.kind === 'pointCloud') {
             pointCloudRenderer.resize();
+        } else if (item.kind === 'plot') {
+            plotRenderer.resize();
         } else if (usesViewport(item)) {
             viewportRenderer.redraw();
         } else {

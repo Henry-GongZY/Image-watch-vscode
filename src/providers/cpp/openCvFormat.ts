@@ -1,5 +1,6 @@
 import { NativeScalarFormat, ScalarType } from '../../core/visualization';
 import { displayDtypeForNativeFormat } from '../../debug/nativeScalar';
+import { unwrapCppPointerType } from './cppTypeUtils';
 
 export type OpenCvMajorVersion = 4 | 5;
 
@@ -63,7 +64,7 @@ export function isSupportedOpenCvChannels(channels: number): boolean {
 
 const EXCLUDED_OPENCV_HELPER_TYPE = /\b(?:UMat|SparseMat|MatExpr|MatSize|MatStep|MatAllocator|MatConstIterator|MatIterator|Matx\w*)\b/i;
 const OPENCV_UMAT_TYPE = /^(?:(?:const|volatile|struct|class)\s+)*(?:cv::)?UMat(?:\s*(?:const|volatile|\*|&)+)*$/i;
-const SMART_POINTER_TYPE = /^(?:(?:const|volatile)\s+)*(?:std::(?:__1::)?(?:shared_ptr|unique_ptr)|cv::Ptr)\s*</i;
+const SMART_POINTER_TYPE = /^(?:(?:const|volatile)\s+)*(?:(?:std::(?:__1::|__cxx11::)?|boost::)(?:shared_ptr|unique_ptr|weak_ptr)|cv::Ptr)\s*</i;
 const OPTIONAL_TYPE = /^(?:(?:const|volatile)\s+)*std::(?:__1::)?optional\s*</i;
 const PRIMITIVE_CPP_TYPE = /^(?:(?:const|volatile|unsigned|signed|long|short)\s+)*(?:bool|char|wchar_t|char(?:8|16|32)_t|short|int|long|float|double|void|size_t|ptrdiff_t|u?int(?:8|16|32|64)_t|std::(?:__1::)?(?:basic_string|string|wstring|string_view)\b)/i;
 const STL_CONTAINER_TYPE = /^(?:(?:const|volatile)\s+)*(?:std::(?:__1::)?(?:vector|map|unordered_map|set|unordered_set|list|deque|array|pair|tuple|variant|optional|shared_ptr|unique_ptr|weak_ptr|function|thread|mutex|atomic)|cv::Ptr)\s*</i;
@@ -107,7 +108,8 @@ export function isStlContainerType(type?: string): boolean {
 
 export function isExplicitOpenCvMatType(type?: string): boolean {
     if (!type) { return false; }
-    const normalized = stripCppTypeQualifiers(type);
+    const { innerType } = unwrapCppPointerType(type);
+    const normalized = stripCppTypeQualifiers(innerType);
     if (!normalized || isExcludedOpenCvHelperType(normalized)) {
         return false;
     }

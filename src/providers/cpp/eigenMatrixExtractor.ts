@@ -1,9 +1,11 @@
+import { buildPlotVisualization, MAX_PLOT_POINTS } from '../../core/plot';
 import { buildPointCloudVisualization, MAX_POINT_CLOUD_POINTS, parsePointCloudWatchExpression } from '../../core/pointCloud';
 import { inferImageLayout, isValidImageSize } from '../../core/imageLayout';
 import {
     DapImageDataSource,
     ImageVisualization,
     NativeScalarFormat,
+    PlotVisualization,
     PointCloudVisualization,
     ScalarType
 } from '../../core/visualization';
@@ -17,7 +19,10 @@ import {
     isNullPointer,
     parseIntegerFromString,
     parsePointerFromString,
+    readScalarFromDataView,
+    resolveCppDerefExpression,
     splitTopLevelTemplateArgs,
+    unwrapCppPointerType,
     unwrapCppVariable
 } from './cppMemoryHelpers';
 
@@ -36,6 +41,7 @@ export interface EigenTypeDescriptor {
     isMap: boolean;
 }
 
+const MAX_EIGEN_PLOT_READ_BYTES = 32 * 1024 * 1024;
 const EIGEN_EXCLUDED = /\b(?:aligned_allocator|DenseStorage|Quaternion|Transform|AngleAxis|SparseMatrix|SparseVector|Block|Cwise\w*|Transpose|Inverse|Product|DiagonalWrapper|TriangularView|SelfAdjointView|JacobiSVD|FullPivLU|PartialPivLU|LLT|LDLT|Ref)\b/i;
 
 function es(nativeFormat: NativeScalarFormat, elementBytes: number, label: string): EigenScalarDescriptor {
@@ -94,11 +100,7 @@ function stripTypeDecorators(type: string): string {
 }
 
 function unwrapSmartPointerInnerType(type: string): string {
-    const cleaned = stripTypeDecorators(type);
-    const smart = /^(?:std::(?:__1::)?|boost::)(?:shared_ptr|unique_ptr|weak_ptr)\s*<([\s\S]+)>$/i.exec(cleaned);
-    if (!smart) { return cleaned; }
-    const args = splitTopLevelTemplateArgs(smart[1]);
-    return args[0] ? stripTypeDecorators(args[0]) : cleaned;
+    return stripTypeDecorators(unwrapCppPointerType(type).innerType);
 }
 
 function parseEigenDimToken(token: string | undefined): number {
@@ -200,16 +202,24 @@ export class EigenMatrixExtractor implements ContainerExtractor {
     public async extract(
         target: ExtractionTarget,
         context: ExtractionContext
-    ): Promise<ImageVisualization | PointCloudVisualization | null> {
+    ): Promise<ImageVisualization | PointCloudVisualization | PlotVisualization | null> {
         const parsedExpr = parsePointCloudWatchExpression(target.expression);
         const expr = parsedExpr.innerExpression;
         const descriptor = parseEigenTypeDescriptor(target.type);
         if (!descriptor) { return null; }
 
-        const accessExpr = target.type && (/\*\s*(?:const|volatile)?\s*$/.test(target.type.trim()) ||
-            /(?:shared_ptr|unique_ptr|weak_ptr)\s*</i.test(target.type))
-            ? `(*(${expr}))`
-            : expr;
+        const ptrInfo = unwrapCppPointerType(target.type);
+        let accessExpr = ptrInfo.kind === 'value' ? expr : `(*(${expr}))`;
+        if (ptrInfo.kind === 'weakPtr') {
+            const resolved = await resolveCppDerefExpression(expr, target.type, context);
+            if (resolved) {
+                accessExpr = resolved;
+            } else if (context.source !== 'scan') {
+                return null;
+            } else {
+                accessExpr = expr;
+            }
+        }
 
         const meta = await this.readEigenMetadata(target, accessExpr, descriptor, context);
         if (!meta) { return null; }
@@ -225,9 +235,17 @@ export class EigenMatrixExtractor implements ContainerExtractor {
             return await this.extractPointCloud(target.expression, rows, cols, dataPointer, descriptor, runtime, context);
         }
 
-        if (context.source === 'scan' && (rows < 2 || cols < 2)) {
-            return null;
+        // Eigen runtime routing rules:
+        // - cols == 1 || rows == 1 -> 1D line plot
+        // - cols == 2 (and rows > 1) -> 2D scatter plot (col 0 = X, col 1 = Y)
+        // - rows > 1 && cols > 2 -> single-channel grayscale image with auto-normalization enabled
+        if (cols === 1 || rows === 1) {
+            return await this.extractLinePlot(target.expression, rows, cols, dataPointer, descriptor, runtime, context);
         }
+        if (cols === 2 && rows > 1) {
+            return await this.extractScatterPlot(target.expression, rows, cols, dataPointer, descriptor, runtime, context);
+        }
+
         if (!isValidImageSize({ width: cols, height: rows, channels: 1 })) {
             return null;
         }
@@ -277,6 +295,7 @@ export class EigenMatrixExtractor implements ContainerExtractor {
             encoding: 'dap',
             dataSource,
             contentFingerprint: fp.fingerprint,
+            defaultAutoContrast: true,
             isFile: false,
             source: context.source,
             typeInfo: `Eigen ${rows}x${cols} ${descriptor.scalar.label} (${orderLabel})${fp.healthWarning}`,
@@ -286,6 +305,125 @@ export class EigenMatrixExtractor implements ContainerExtractor {
                 runtime
             }
         };
+    }
+
+    private async extractLinePlot(
+        name: string,
+        rows: number,
+        cols: number,
+        dataPointer: string,
+        descriptor: EigenTypeDescriptor,
+        runtime: string,
+        context: ExtractionContext
+    ): Promise<PlotVisualization | null> {
+        const count = Math.max(rows, cols);
+        const minCount = context.source === 'scan' ? 2 : 1;
+        if (count < minCount) { return null; }
+        const elemBytes = descriptor.scalar.elementBytes;
+        const totalBytes = count * elemBytes;
+        const step = count > MAX_PLOT_POINTS ? Math.ceil(count / MAX_PLOT_POINTS) : 1;
+        const sampledCount = Math.ceil(count / step);
+        const y = new Float64Array(sampledCount);
+        const x = step > 1 ? new Float64Array(sampledCount) : undefined;
+
+        if (totalBytes <= MAX_EIGEN_PLOT_READ_BYTES) {
+            const raw = await readMemoryBytes(context.dap, dataPointer, totalBytes);
+            if (!raw || raw.byteLength < totalBytes) { return null; }
+            const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+            for (let i = 0; i < sampledCount; i++) {
+                const idx = i * step;
+                y[i] = readScalarFromDataView(view, idx * elemBytes, descriptor.scalar.nativeFormat, true);
+                if (x) { x[i] = idx; }
+            }
+        } else {
+            for (let i = 0; i < sampledCount; i++) {
+                const idx = i * step;
+                const raw = await readMemoryBytes(context.dap, dataPointer, elemBytes, undefined, idx * elemBytes);
+                if (!raw || raw.byteLength < elemBytes) { return null; }
+                const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                y[i] = readScalarFromDataView(view, 0, descriptor.scalar.nativeFormat, true);
+                if (x) { x[i] = idx; }
+            }
+        }
+
+        return buildPlotVisualization({
+            id: context.createId('eigen-line', name),
+            name,
+            source: context.source,
+            plotMode: 'line',
+            x,
+            y,
+            totalPointCount: count,
+            xLabel: 'Index',
+            yLabel: name,
+            typeInfo: `Eigen ${rows}x${cols} ${descriptor.scalar.label} (1D line)`,
+            origin: {
+                providerId: 'cpp',
+                extractorId: 'eigen-plot-line',
+                runtime
+            }
+        });
+    }
+
+    private async extractScatterPlot(
+        name: string,
+        rows: number,
+        cols: number,
+        dataPointer: string,
+        descriptor: EigenTypeDescriptor,
+        runtime: string,
+        context: ExtractionContext
+    ): Promise<PlotVisualization | null> {
+        if (rows < 2) { return null; }
+        const elemBytes = descriptor.scalar.elementBytes;
+        const totalBytes = rows * cols * elemBytes;
+        const step = rows > MAX_PLOT_POINTS ? Math.ceil(rows / MAX_PLOT_POINTS) : 1;
+        const sampledCount = Math.ceil(rows / step);
+        const x = new Float64Array(sampledCount);
+        const y = new Float64Array(sampledCount);
+        const orderLabel = descriptor.rowMajor ? 'RowMajor' : 'ColMajor';
+
+        if (totalBytes <= MAX_EIGEN_PLOT_READ_BYTES) {
+            const raw = await readMemoryBytes(context.dap, dataPointer, totalBytes);
+            if (!raw || raw.byteLength < totalBytes) { return null; }
+            const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+            for (let i = 0; i < sampledCount; i++) {
+                const r = i * step;
+                const xIdx = descriptor.rowMajor ? (r * 2) : r;
+                const yIdx = descriptor.rowMajor ? (r * 2 + 1) : (rows + r);
+                x[i] = readScalarFromDataView(view, xIdx * elemBytes, descriptor.scalar.nativeFormat, true);
+                y[i] = readScalarFromDataView(view, yIdx * elemBytes, descriptor.scalar.nativeFormat, true);
+            }
+        } else {
+            for (let i = 0; i < sampledCount; i++) {
+                const r = i * step;
+                const xOff = (descriptor.rowMajor ? (r * 2) : r) * elemBytes;
+                const yOff = (descriptor.rowMajor ? (r * 2 + 1) : (rows + r)) * elemBytes;
+                const xRaw = await readMemoryBytes(context.dap, dataPointer, elemBytes, undefined, xOff);
+                const yRaw = await readMemoryBytes(context.dap, dataPointer, elemBytes, undefined, yOff);
+                if (!xRaw || xRaw.byteLength < elemBytes || !yRaw || yRaw.byteLength < elemBytes) { return null; }
+                x[i] = readScalarFromDataView(new DataView(xRaw.buffer, xRaw.byteOffset, xRaw.byteLength), 0, descriptor.scalar.nativeFormat, true);
+                y[i] = readScalarFromDataView(new DataView(yRaw.buffer, yRaw.byteOffset, yRaw.byteLength), 0, descriptor.scalar.nativeFormat, true);
+            }
+        }
+
+        return buildPlotVisualization({
+            id: context.createId('eigen-scatter', name),
+            name,
+            source: context.source,
+            plotMode: 'scatter',
+            x,
+            y,
+            totalPointCount: rows,
+            xLabel: 'Col 0 (X)',
+            yLabel: 'Col 1 (Y)',
+            typeInfo: `Eigen ${rows}x${cols} ${descriptor.scalar.label} (2D scatter, ${orderLabel})`,
+            origin: {
+                providerId: 'cpp',
+                extractorId: 'eigen-plot-scatter',
+                runtime
+            }
+        });
     }
 
     private async extractPointCloud(
@@ -353,8 +491,11 @@ export class EigenMatrixExtractor implements ContainerExtractor {
             const children = await unwrapCppVariable(
                 target.variablesReference,
                 context,
-                vars => vars.some(v => v.name === 'm_storage' || v.name === 'm_data')
+                vars => vars.some(v => v.name === 'm_storage' || v.name === 'm_data'),
+                10,
+                { variableValue: target.variable?.value, type: target.type, expression: target.expression }
             );
+            if (children.length === 0) { return null; }
             const mStorage = children.find(v => v.name === 'm_storage');
             if (mStorage?.variablesReference) {
                 const storageChildren = await context.dap.getVariables(mStorage.variablesReference, 32);

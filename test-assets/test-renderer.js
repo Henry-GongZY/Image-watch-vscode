@@ -1,6 +1,7 @@
 const helpers = require('../out/webview/imageRenderer');
 const { createViewportRenderer, alignedTileDestination } = require('../out/webview/viewportRenderer');
 const pcRuntime = require('../out/webview/pointCloudRenderer');
+const plotRuntime = require('../out/webview/plotRenderer');
 const { computeHistogramFromRaw, computeHistogramFromRgba, buildHistogramView } = require('../out/webview/histogram');
 
 let passed = 0;
@@ -737,6 +738,115 @@ test('supports point-cloud ortho projection, XY grid toggle, single-point pickin
     } finally {
         global.window = prevWindow;
     }
+});
+
+test('decodes, thumbnails, and renders interactive 1D line and 2D scatter plots', () => {
+    const plot = {
+        id: 'plot-1',
+        kind: 'plot',
+        name: 'wave',
+        source: 'scan',
+        plotMode: 'line',
+        pointCount: 4,
+        totalPointCount: 4,
+        yData: new Float64Array([0, 2, Number.NaN, 4]).buffer,
+        stats: { count: 4, totalCount: 4, xMin: 0, xMax: 3, yMin: 0, yMax: 4, yMean: 2, yStd: 1.63, nanCount: 1, infCount: 0 }
+    };
+    const decoded = plotRuntime.decodePlotSeries(plot);
+    assertEqual(Array.from(decoded.x).join(','), '0,1,2,3');
+    assertEqual(decoded.y[0], 0);
+    assert(Number.isNaN(decoded.y[2]));
+    assertEqual(decoded.y[3], 4);
+
+    let strokeCalls = 0;
+    let fillRectCalls = 0;
+    let arcCalls = 0;
+    const makeCtx = () => ({
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        setTransform() {},
+        save() {},
+        restore() {},
+        fillRect() { fillRectCalls++; },
+        strokeRect() {},
+        beginPath() {},
+        rect() {},
+        clip() {},
+        moveTo() {},
+        lineTo() {},
+        setLineDash() {},
+        stroke() { strokeCalls++; },
+        fill() {},
+        arc() { arcCalls++; },
+        fillText() {}
+    });
+    const makeEl = () => {
+        const listeners = new Map();
+        return {
+            width: 0,
+            height: 0,
+            clientWidth: 400,
+            clientHeight: 300,
+            hidden: true,
+            textContent: '',
+            style: { display: 'none' },
+            getContext: () => makeCtx(),
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300 }),
+            addEventListener(type, fn) {
+                if (!listeners.has(type)) { listeners.set(type, []); }
+                listeners.get(type).push(fn);
+            },
+            dispatch(type, ev = {}) {
+                for (const fn of listeners.get(type) ?? []) {
+                    fn({ clientX: 120, clientY: 120, button: 0, deltaY: -100, shiftKey: false, altKey: false, preventDefault() {}, ...ev });
+                }
+            }
+        };
+    };
+
+    const thumb = makeEl();
+    plotRuntime.drawPlotThumbnail(thumb, plot);
+    assertEqual(thumb.width, 64);
+    assertEqual(thumb.height, 48);
+    assert(strokeCalls > 0, 'line plot thumbnail must draw stroke path');
+
+    const pane = makeEl();
+    const canvas = makeEl();
+    const controls = makeEl();
+    const pixelBar = makeEl();
+    const styleBtn = makeEl();
+    const resetBtn = makeEl();
+    const renderer = plotRuntime.createPlotRenderer({ pane, canvas, controls, pixelBar, styleBtn, resetBtn });
+    renderer.setPlot(plot);
+    assertEqual(renderer.isActive(), true);
+    assertEqual(canvas.style.display, 'block');
+    assertEqual(styleBtn.textContent, 'Line');
+    assert(pixelBar.textContent.includes('1D Line') && pixelBar.textContent.includes('NaN=1'));
+    renderer.toggleStyle();
+    assertEqual(styleBtn.textContent, 'Line+Pts');
+    assert(arcCalls > 0, 'Line+Pts mode must draw point markers');
+    canvas.dispatch('wheel', { deltaY: -120 });
+    canvas.dispatch('dblclick');
+
+    const scatter = {
+        ...plot,
+        id: 'plot-2',
+        plotMode: 'scatter',
+        xData: new Float64Array([-1, 0, 1, 2]).buffer,
+        yData: new Float64Array([3, 1, 4, 2]).buffer,
+        stats: { count: 4, totalCount: 4, xMin: -1, xMax: 2, yMin: 1, yMax: 4, yMean: 2.5, yStd: 1.12, nanCount: 0, infCount: 0 }
+    };
+    fillRectCalls = 0;
+    plotRuntime.drawPlotThumbnail(thumb, scatter);
+    assert(fillRectCalls > 1, 'scatter thumbnail must draw point rects');
+    renderer.setPlot(scatter);
+    assertEqual(styleBtn.textContent, 'Points');
+    assert(pixelBar.textContent.includes('2D Scatter'));
+    renderer.clear();
+    assertEqual(renderer.isActive(), false);
+    assertEqual(canvas.style.display, 'none');
 });
 
 console.log(`\nRenderer tests: ${passed} passed, ${failed} failed`);

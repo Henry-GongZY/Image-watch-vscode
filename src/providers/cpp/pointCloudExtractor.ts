@@ -3,7 +3,18 @@ import { PointCloudVisualization } from '../../core/visualization';
 import { readMemoryBytes } from '../../debug/memory';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
-import { isNullPointer, readStdVectorBuffer, unwrapCppVariable } from './cppMemoryHelpers';
+import {
+    isNullPointer,
+    parseIntegerFromString,
+    parsePointerBigInt,
+    parsePointerFromString,
+    readStdArrayBuffer,
+    readStdVectorBuffer,
+    resolveCppDerefExpression,
+    splitTopLevelTemplateArgs,
+    unwrapCppPointerType,
+    unwrapCppVariable
+} from './cppMemoryHelpers';
 
 interface PclPointLayout {
     stride: number;
@@ -27,17 +38,12 @@ const PCL_LAYOUT_TABLE: readonly { pattern: RegExp; layout: PclPointLayout }[] =
     { pattern: /PointXYZ\b/i, layout: { stride: 16, label: 'PointXYZ' } }
 ];
 
-export function isExplicitCppPointCloudType(type?: string): boolean {
-    if (!type) { return false; }
-    if (/\b(?:std::(?:__1::)?(?:vector|list|deque|map|unordered_map|set|array|pair|tuple|optional|variant))\s*<\s*(?:const\s+)?(?:pcl::|open3d::)/i.test(type)) {
-        return false;
+function resolveCvPoint3Layout(elemType: string): VectorPointLayout | null {
+    if (/cv::(?:Point3_<float>|Point3f)/i.test(elemType)) {
+        return { stride: 12, isDouble: false, label: 'cv::Point3f' };
     }
-    return /\bpcl::PointCloud\s*</i.test(type) || /\bopen3d::geometry::PointCloud\b/i.test(type);
-}
-
-function resolvePclLayout(type: string): PclPointLayout | null {
-    for (const entry of PCL_LAYOUT_TABLE) {
-        if (entry.pattern.test(type)) { return entry.layout; }
+    if (/cv::(?:Point3_<double>|Point3d)/i.test(elemType)) {
+        return { stride: 24, isDouble: true, label: 'cv::Point3d' };
     }
     return null;
 }
@@ -59,6 +65,48 @@ function resolveVectorPointLayout(type?: string): VectorPointLayout | null {
     return null;
 }
 
+function parseStdArrayPoint3(innerType: string): { layout: VectorPointLayout; count: number } | null {
+    const match = /^std::(?:__1::|__cxx11::)?array\s*<([\s\S]+)>$/i.exec(innerType);
+    if (!match) { return null; }
+    const args = splitTopLevelTemplateArgs(match[1]);
+    const layout = args[0] ? resolveCvPoint3Layout(args[0]) : null;
+    const count = args[1] ? Number.parseInt(args[1].trim().replace(/[uUlL]+$/, ''), 10) : 0;
+    if (!layout || !Number.isInteger(count) || count <= 0) { return null; }
+    return { layout, count };
+}
+
+function parseStdVectorCvPoint3(innerType: string): VectorPointLayout | null {
+    const match = /^std::(?:__1::|__cxx11::)?vector\s*<([\s\S]+)>$/i.exec(innerType);
+    if (!match) { return null; }
+    const args = splitTopLevelTemplateArgs(match[1]);
+    return args[0] ? resolveCvPoint3Layout(args[0]) : null;
+}
+
+function isQVector3DType(innerType: string): boolean {
+    return /^(?:QVector|QList)\s*<\s*(?:const\s+)?QVector3D\s*>$/i.test(innerType);
+}
+
+export function isExplicitCppPointCloudType(type?: string): boolean {
+    if (!type) { return false; }
+    const { innerType } = unwrapCppPointerType(type);
+    if (!innerType) { return false; }
+    if (/\b(?:std::(?:__1::|__cxx11::)?(?:vector|list|deque|map|unordered_map|set|array|pair|tuple|optional|variant))\s*<\s*(?:const\s+)?(?:pcl::|open3d::)/i.test(innerType)) {
+        return false;
+    }
+    return /^pcl::PointCloud\s*</i.test(innerType) ||
+        /^open3d::geometry::PointCloud\b/i.test(innerType) ||
+        parseStdVectorCvPoint3(innerType) !== null ||
+        parseStdArrayPoint3(innerType) !== null ||
+        isQVector3DType(innerType);
+}
+
+function resolvePclLayout(type: string): PclPointLayout | null {
+    for (const entry of PCL_LAYOUT_TABLE) {
+        if (entry.pattern.test(type)) { return entry.layout; }
+    }
+    return null;
+}
+
 export class CppPointCloudExtractor implements ContainerExtractor {
     public readonly id = 'cpp-pointcloud';
 
@@ -66,8 +114,9 @@ export class CppPointCloudExtractor implements ContainerExtractor {
         if (isExplicitCppPointCloudType(target.type)) { return true; }
         const parsed = parsePointCloudWatchExpression(target.expression);
         if (parsed.explicit && context?.source !== 'scan') {
-            return resolveVectorPointLayout(target.type) !== null ||
-                /^\s*std::(?:__1::)?vector\s*</i.test(target.type ?? '');
+            const { innerType } = unwrapCppPointerType(target.type);
+            return resolveVectorPointLayout(innerType) !== null ||
+                /^std::(?:__1::|__cxx11::)?vector\s*</i.test(innerType);
         }
         return false;
     }
@@ -78,40 +127,59 @@ export class CppPointCloudExtractor implements ContainerExtractor {
     ): Promise<PointCloudVisualization | null> {
         const parsedExpr = parsePointCloudWatchExpression(target.expression);
         const expr = parsedExpr.innerExpression;
-        const type = target.type ?? '';
+        const { innerType, kind } = unwrapCppPointerType(target.type);
         const runtime = selectCppDialect(context.dap.session).id;
 
-        if (/\bpcl::PointCloud\s*</i.test(type)) {
-            return await this.extractPcl(target, expr, type, runtime, context);
+        let accessExpr = kind === 'value' ? expr : `(*(${expr}))`;
+        if (kind === 'weakPtr') {
+            const resolved = await resolveCppDerefExpression(expr, target.type, context);
+            if (resolved) {
+                accessExpr = resolved;
+            } else if (context.source !== 'scan') {
+                return null;
+            } else {
+                accessExpr = expr;
+            }
         }
-        if (/\bopen3d::geometry::PointCloud\b/i.test(type)) {
-            return await this.extractOpen3d(target, expr, runtime, context);
+
+        if (/^pcl::PointCloud\s*</i.test(innerType)) {
+            return await this.extractPcl(target, accessExpr, innerType, runtime, context);
         }
-        if (parsedExpr.explicit) {
-            return await this.extractStdVector(target, expr, type, runtime, context);
+        if (/^open3d::geometry::PointCloud\b/i.test(innerType)) {
+            return await this.extractOpen3d(target, accessExpr, runtime, context);
+        }
+        if (isQVector3DType(innerType)) {
+            return await this.extractQVector3D(target, accessExpr, runtime, context);
+        }
+        const arrInfo = parseStdArrayPoint3(innerType);
+        if (arrInfo) {
+            return await this.extractStdArray(target, accessExpr, arrInfo.layout, arrInfo.count, runtime, context);
+        }
+        const vecCvLayout = parseStdVectorCvPoint3(innerType);
+        if (vecCvLayout || parsedExpr.explicit) {
+            return await this.extractStdVector(target, accessExpr, innerType, vecCvLayout, runtime, context);
         }
         return null;
     }
 
     private async extractPcl(
         target: ExtractionTarget,
-        expr: string,
-        type: string,
+        accessExpr: string,
+        innerType: string,
         runtime: string,
         context: ExtractionContext
     ): Promise<PointCloudVisualization | null> {
-        const layout = resolvePclLayout(type);
+        const layout = resolvePclLayout(innerType);
         const expectedStride = layout?.stride;
-        const accessExpr = /(?:\*|::Ptr|::ConstPtr|shared_ptr|unique_ptr)\s*$/i.test(type.trim()) ||
-            /(?:shared_ptr|unique_ptr)\s*</i.test(type)
-            ? `(*(${expr}))`
-            : expr;
 
         const children = await unwrapCppVariable(
             target.variablesReference,
             context,
-            vars => vars.some(v => v.name === 'points')
+            vars => vars.some(v => v.name === 'points'),
+            10,
+            { variableValue: target.variable?.value, type: target.type, expression: target.expression }
         );
+        if (target.variablesReference && children.length === 0) { return null; }
         const pointsVar = children.find(v => v.name === 'points');
         const vec = await readStdVectorBuffer(pointsVar, `(${accessExpr}).points`, expectedStride, context);
         if (!vec || vec.count <= 0 || isNullPointer(vec.dataPointer)) { return null; }
@@ -171,21 +239,18 @@ export class CppPointCloudExtractor implements ContainerExtractor {
 
     private async extractOpen3d(
         target: ExtractionTarget,
-        expr: string,
+        accessExpr: string,
         runtime: string,
         context: ExtractionContext
     ): Promise<PointCloudVisualization | null> {
-        const type = target.type ?? '';
-        const accessExpr = /(?:\*|shared_ptr|unique_ptr)\s*$/i.test(type.trim()) ||
-            /(?:shared_ptr|unique_ptr)\s*</i.test(type)
-            ? `(*(${expr}))`
-            : expr;
-
         const children = await unwrapCppVariable(
             target.variablesReference,
             context,
-            vars => vars.some(v => v.name === 'points_')
+            vars => vars.some(v => v.name === 'points_'),
+            10,
+            { variableValue: target.variable?.value, type: target.type, expression: target.expression }
         );
+        if (target.variablesReference && children.length === 0) { return null; }
         const pointsVar = children.find(v => v.name === 'points_');
         const colorsVar = children.find(v => v.name === 'colors_');
         const vecPts = await readStdVectorBuffer(pointsVar, `(${accessExpr}).points_`, 24, context);
@@ -247,26 +312,206 @@ export class CppPointCloudExtractor implements ContainerExtractor {
 
     private async extractStdVector(
         target: ExtractionTarget,
-        expr: string,
-        type: string,
+        accessExpr: string,
+        innerType: string,
+        explicitLayout: VectorPointLayout | null,
         runtime: string,
         context: ExtractionContext
     ): Promise<PointCloudVisualization | null> {
-        const layout = resolveVectorPointLayout(type);
+        const layout = explicitLayout ?? resolveVectorPointLayout(innerType);
         if (!layout) { return null; }
 
-        const vec = await readStdVectorBuffer(
-            target.variablesReference ? { name: expr, value: '', variablesReference: target.variablesReference } : undefined,
-            expr,
-            layout.stride,
+        let dataPointer: string | null = null;
+        let totalPoints = 0;
+        if (target.variablesReference && unwrapCppPointerType(target.type).kind !== 'value') {
+            const unwrapped = await unwrapCppVariable(
+                target.variablesReference,
+                context,
+                vars => vars.some(v => /^(?:_M_impl|__begin_|_Mypair|\[raw view\])$/i.test(v.name.trim())),
+                10,
+                { variableValue: target.variable?.value, type: target.type, expression: target.expression }
+            );
+            if (unwrapped.length === 0) { return null; }
+            const mImpl = unwrapped.find(v => v.name === '_M_impl');
+            if (mImpl?.variablesReference) {
+                const sub = await context.dap.getVariables(mImpl.variablesReference, 16);
+                const start = sub.find(v => v.name === '_M_start');
+                const finish = sub.find(v => v.name === '_M_finish');
+                const startPtr = start?.memoryReference ?? parsePointerFromString(start?.value);
+                const endPtr = finish?.memoryReference ?? parsePointerFromString(finish?.value);
+                const startBig = parsePointerBigInt(startPtr);
+                const endBig = parsePointerBigInt(endPtr);
+                if (startPtr && startBig !== null && endBig !== null && endBig > startBig) {
+                    const span = Number(endBig - startBig);
+                    if (span % layout.stride === 0) {
+                        dataPointer = startPtr;
+                        totalPoints = span / layout.stride;
+                    }
+                }
+            }
+        }
+        if (!dataPointer) {
+            const vec = await readStdVectorBuffer(
+                target.variablesReference ? { name: target.expression, value: target.variable?.value ?? '', variablesReference: target.variablesReference } : undefined,
+                accessExpr,
+                layout.stride,
+                context
+            );
+            if (!vec || vec.count <= 0 || isNullPointer(vec.dataPointer)) { return null; }
+            dataPointer = vec.dataPointer;
+            totalPoints = vec.count;
+        }
+
+        return await this.buildPointCloudFromBuffer(
+            target.expression,
+            'vec-pc',
+            `std::vector<${layout.label}>`,
+            'cpp-vector-pointcloud',
+            dataPointer,
+            totalPoints,
+            layout,
+            runtime,
             context
         );
-        if (!vec || vec.count <= 0 || isNullPointer(vec.dataPointer)) { return null; }
+    }
 
-        const totalPoints = vec.count;
+    private async extractStdArray(
+        target: ExtractionTarget,
+        accessExpr: string,
+        layout: VectorPointLayout,
+        count: number,
+        runtime: string,
+        context: ExtractionContext
+    ): Promise<PointCloudVisualization | null> {
+        const dataPointer = await readStdArrayBuffer(target, accessExpr, count, context);
+        if (!dataPointer || isNullPointer(dataPointer)) { return null; }
+        return await this.buildPointCloudFromBuffer(
+            target.expression,
+            'arr-pc',
+            `std::array<${layout.label}, ${count}>`,
+            'cpp-array-pointcloud',
+            dataPointer,
+            count,
+            layout,
+            runtime,
+            context
+        );
+    }
+
+    private async extractQVector3D(
+        target: ExtractionTarget,
+        accessExpr: string,
+        runtime: string,
+        context: ExtractionContext
+    ): Promise<PointCloudVisualization | null> {
+        let dataPointer: string | null = null;
+        let count = 0;
+
+        if (target.variablesReference) {
+            const children = await unwrapCppVariable(
+                target.variablesReference,
+                context,
+                vars => vars.some(v => v.name === 'd' || /^(?:\[size\]|size)$/i.test(v.name)),
+                10,
+                { variableValue: target.variable?.value, type: target.type, expression: target.expression }
+            );
+            if (children.length === 0) { return null; }
+
+            const dVar = children.find(v => v.name === 'd');
+            if (dVar) {
+                const dBasePtr = dVar.memoryReference ?? parsePointerFromString(dVar.value);
+                if (dBasePtr !== null && isNullPointer(dBasePtr)) { return null; }
+                if (dVar.variablesReference > 0) {
+                    const dChildren = await unwrapCppVariable(
+                        dVar.variablesReference,
+                        context,
+                        vars => vars.some(v => /^(?:size|ptr|offset)$/i.test(v.name)),
+                        4
+                    );
+                    const ptrVar = dChildren.find(v => v.name === 'ptr');
+                    const sizeVar = dChildren.find(v => v.name === 'size');
+                    const offsetVar = dChildren.find(v => v.name === 'offset');
+                    const parsedSize = parseIntegerFromString(sizeVar?.value);
+                    if (parsedSize !== null && parsedSize > 0) {
+                        count = parsedSize;
+                    }
+                    // Qt6: QArrayDataPointer<QVector3D> d -> d.ptr, d.size
+                    if (ptrVar) {
+                        const ptr = ptrVar.memoryReference ?? parsePointerFromString(ptrVar.value);
+                        if (ptr && !isNullPointer(ptr)) { dataPointer = ptr; }
+                    }
+                    // Qt5: QTypedArrayData<QVector3D> *d -> d + d->offset, d->size
+                    if (!dataPointer && offsetVar && dBasePtr && !isNullPointer(dBasePtr)) {
+                        const offset = parseIntegerFromString(offsetVar.value);
+                        const baseBig = parsePointerBigInt(dBasePtr);
+                        if (offset !== null && offset >= 0 && baseBig !== null) {
+                            dataPointer = `0x${(baseBig + BigInt(offset)).toString(16)}`;
+                        }
+                    }
+                }
+            }
+
+            if (!dataPointer) {
+                const sizeVar = children.find(v => /^(?:\[size\]|size)$/i.test(v.name));
+                const firstVar = children.find(v => /^\[0\]$|^0$/.test(v.name));
+                const parsedSize = parseIntegerFromString(sizeVar?.value);
+                const firstPtr = firstVar?.memoryReference ?? parsePointerFromString(firstVar?.value);
+                if (parsedSize && parsedSize > 0 && firstPtr && !isNullPointer(firstPtr)) {
+                    count = parsedSize;
+                    dataPointer = firstPtr;
+                }
+            }
+        }
+
+        if (context.source !== 'scan') {
+            if (count <= 0) {
+                try {
+                    const res = await context.dap.evaluate(`(long long)((${accessExpr}).size())`, context.frameId, 'watch');
+                    count = parseIntegerFromString(res.result) ?? 0;
+                } catch {
+                    // ignore
+                }
+            }
+            if (isNullPointer(dataPointer)) {
+                try {
+                    const res = await context.dap.evaluate(`(const void*)((${accessExpr}).constData())`, context.frameId, 'watch');
+                    dataPointer = res.memoryReference ?? parsePointerFromString(res.result);
+                } catch {
+                    // ignore
+                }
+            }
+        }
+
+        if (!dataPointer || isNullPointer(dataPointer) || count <= 0) {
+            return null;
+        }
+        return await this.buildPointCloudFromBuffer(
+            target.expression,
+            'qt-pc',
+            'QVector<QVector3D>',
+            'qt-qvector3d-pointcloud',
+            dataPointer,
+            count,
+            { stride: 12, isDouble: false, label: 'QVector3D' },
+            runtime,
+            context
+        );
+    }
+
+    private async buildPointCloudFromBuffer(
+        name: string,
+        idPrefix: string,
+        typeInfo: string,
+        extractorId: string,
+        dataPointer: string,
+        totalPoints: number,
+        layout: VectorPointLayout,
+        runtime: string,
+        context: ExtractionContext
+    ): Promise<PointCloudVisualization | null> {
         const step = Math.max(1, Math.ceil(totalPoints / MAX_POINT_CLOUD_POINTS));
         const sampledCount = Math.ceil(totalPoints / step);
-        const raw = await readMemoryBytes(context.dap, vec.dataPointer, totalPoints * layout.stride);
+        const raw = await readMemoryBytes(context.dap, dataPointer, totalPoints * layout.stride);
         if (!raw || raw.byteLength < totalPoints * layout.stride) { return null; }
 
         const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
@@ -282,15 +527,15 @@ export class CppPointCloudExtractor implements ContainerExtractor {
         }
 
         return buildPointCloudVisualization({
-            id: context.createId('vec-pc', target.expression),
-            name: target.expression,
+            id: context.createId(idPrefix, name),
+            name,
             source: context.source,
             positions,
             totalPointCount: totalPoints,
-            typeInfo: `std::vector<${layout.label}>`,
+            typeInfo,
             origin: {
                 providerId: 'cpp',
-                extractorId: 'cpp-vector-pointcloud',
+                extractorId,
                 runtime
             }
         });

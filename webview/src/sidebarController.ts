@@ -169,6 +169,11 @@ export function createSidebarController(deps: SidebarControllerDeps) {
                 ? `${item.pointCount.toLocaleString()}/${item.totalPointCount.toLocaleString()}`
                 : item.pointCount.toLocaleString();
             dimsEl.textContent = `${total} pts`;
+        } else if (item.kind === 'plot') {
+            const total = item.totalPointCount && item.totalPointCount > item.pointCount
+                ? `${item.pointCount.toLocaleString()}/${item.totalPointCount.toLocaleString()}`
+                : item.pointCount.toLocaleString();
+            dimsEl.textContent = `${total} pts (${item.plotMode === 'scatter' ? '2D' : '1D'})`;
         } else if (item.kind === 'image') {
             const meta = deps.getEffectiveMeta(item);
             dimsEl.textContent = meta.width > 0 && meta.height > 0 ? `${meta.width} x ${meta.height}` : 'loading...';
@@ -187,7 +192,7 @@ export function createSidebarController(deps: SidebarControllerDeps) {
         }
         row.appendChild(info);
 
-        // children[3]: item actions (E edit on watch, P pin on image/pointCloud, × remove)
+        // children[3]: item actions (E edit on watch, P pin on image/pointCloud/plot, × remove)
         const actions = document.createElement('div');
         actions.className = 'item-actions';
 
@@ -205,7 +210,7 @@ export function createSidebarController(deps: SidebarControllerDeps) {
             actions.appendChild(editBtn);
         }
 
-        if (item.kind === 'image' || item.kind === 'pointCloud') {
+        if (item.kind === 'image' || item.kind === 'pointCloud' || item.kind === 'plot') {
             const pinBtn = document.createElement('button');
             pinBtn.className = 'item-act';
             pinBtn.type = 'button';

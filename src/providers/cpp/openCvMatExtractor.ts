@@ -5,6 +5,7 @@ import { ImageRegion } from '../../debug/imageRegion';
 import { isFloatNativeFormat } from '../../debug/nativeScalar';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
+import { isNullPointer, resolveCppDerefExpression, unwrapCppPointerType } from './cppMemoryHelpers';
 import {
     formatOpenCvTypeLabel,
     isExcludedOpenCvHelperType,
@@ -37,6 +38,7 @@ import {
 export class OpenCvMatExtractor implements ContainerExtractor {
     public readonly id = 'opencv-mat';
     private readonly staging = new OpenCvStagingManager();
+    private readonly warnedGpuSessions = new Set<string>();
     // Exposed for memory-lifecycle tests verifying staging cleanup directly.
     public readonly gpuStaging: Map<string, NativeMatStaging> = this.staging.gpuStaging;
 
@@ -44,10 +46,23 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         return Boolean(vscode.workspace?.getConfiguration?.('imageWatch')?.get<boolean>('enableOpenCvUMat', false));
     }
 
+    private warnGpuUnavailable(session: vscode.DebugSession, expression: string): void {
+        if (this.warnedGpuSessions.has(session.id)) { return; }
+        this.warnedGpuSessions.add(session.id);
+        const dialect = selectCppDialect(session);
+        const hint = dialect.supportsModuleContextOperator
+            ? 'cppvsdbg (MSVC) cannot invoke functions in modules without debug info (CRT/CUDA runtime); use GDB (Linux) or CodeLLDB (macOS/Linux) for GpuMat visualization.'
+            : 'Ensure cudaMemcpy2D or GpuMat::download() is callable in the current debug session.';
+        vscode.window.showWarningMessage(`Image Watch: GPU download unavailable for '${expression}'. ${hint}`);
+    }
+
     public canExtract(target: ExtractionTarget, context?: ExtractionContext): boolean {
         const type = target.type?.trim();
         if (isOpenCvUMatType(type)) {
             return context?.source === 'watch' && this.isUMatInspectionEnabled();
+        }
+        if (isExplicitOpenCvMatType(type)) {
+            return true;
         }
         if (context?.source === 'watch') {
             if (!type) { return true; }
@@ -76,9 +91,21 @@ export class OpenCvMatExtractor implements ContainerExtractor {
             `source=${context.source} frameId=${context.frameId} variablesReference=${target.variablesReference ?? 0}`);
         try {
             const children = await loadMatChildren(target, context);
+            const ptrInfo = unwrapCppPointerType(target.type);
+            if (ptrInfo.kind === 'weakPtr' && children.length === 0 && target.variablesReference) {
+                return null;
+            }
             traceOpenCv(gpu, `children loaded count=${children.length}`);
             const dataChild = findDataChild(children);
             let accessExpression = valueExpression(target.expression, target.type);
+            if (ptrInfo.kind === 'weakPtr') {
+                const resolved = await resolveCppDerefExpression(target.expression, target.type, context);
+                if (resolved) {
+                    accessExpression = resolved;
+                } else if (context.source !== 'scan' || children.length === 0) {
+                    return null;
+                }
+            }
             let preEvaluatedFlags: number | null = null;
             if (context.source !== 'scan' && isOptionalType(target.type) && !dataChild) {
                 const resolvedOptional = await resolveOptionalAccessExpression(target.expression, context);
@@ -130,8 +157,19 @@ export class OpenCvMatExtractor implements ContainerExtractor {
                 children.some(c => c.name.toLowerCase() === 'rows') &&
                 children.some(c => c.name.toLowerCase() === 'cols');
             if (gpu) {
-                staging = await this.staging.ensureGpuStaging(target.expression, accessExpression, metadata, context);
+                let deviceDataPointer = pointerResult(dataChild?.value) ?? dataChild?.memoryReference;
+                if ((!deviceDataPointer || isNullPointer(deviceDataPointer)) && context.source !== 'scan') {
+                    try {
+                        const devRes = await context.dap.evaluate(`(const void*)((${accessExpression}).data)`, context.frameId, 'watch');
+                        deviceDataPointer = pointerResult(devRes.result) ?? devRes.memoryReference;
+                    } catch {
+                        // Fall back to GpuMat::download() without cudaMemcpy2D.
+                    }
+                }
+                const validDevicePtr = deviceDataPointer && !isNullPointer(deviceDataPointer) ? deviceDataPointer : undefined;
+                staging = await this.staging.ensureGpuStaging(target.expression, accessExpression, metadata, context, validDevicePtr);
                 if (!staging) {
+                    this.warnGpuUnavailable(context.dap.session, target.expression);
                     traceOpenCv(true, `extract skipped for ${target.expression}: GPU staging unavailable`, undefined, true);
                     return null;
                 }
@@ -257,15 +295,19 @@ export class OpenCvMatExtractor implements ContainerExtractor {
         } catch (error) {
             traceOpenCv(gpu, `extract failed for ${target.expression} after ${Date.now() - started} ms`, error, true);
             console.warn('[Image Watch] OpenCV image extraction failed', target.expression, error);
-            if (isGpuMatType(target.type) && context.source === 'watch') {
-                const detail = error instanceof Error ? error.message : String(error);
-                throw new Error(`GpuMat staging failed for ${target.expression}: ${detail}`);
+            if (isGpuMatType(target.type)) {
+                this.warnGpuUnavailable(context.dap.session, target.expression);
+                if (context.source === 'watch') {
+                    const detail = error instanceof Error ? error.message : String(error);
+                    throw new Error(`GpuMat staging failed for ${target.expression}: ${detail}`);
+                }
             }
             return null;
         }
     }
 
     public async disposeSession(sessionId: string): Promise<void> {
+        this.warnedGpuSessions.delete(sessionId);
         await this.staging.disposeSession(sessionId);
     }
 

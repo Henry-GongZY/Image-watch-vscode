@@ -1,7 +1,9 @@
 import {
     ImageVisualization,
     isImageVisualization,
+    isPlotVisualization,
     isPointCloudVisualization,
+    PlotVisualization,
     PointCloudVisualization,
     VisualizationItem,
     VisualizationSource,
@@ -23,7 +25,7 @@ export class VisualizationStore {
         return this.list().find(item => item.id === id);
     }
 
-    public addFile(item: ImageVisualization | PointCloudVisualization): void {
+    public addFile(item: ImageVisualization | PointCloudVisualization | PlotVisualization): void {
         this.items.set(`file:${item.id}`, { ...item, source: 'file' });
     }
 
@@ -31,7 +33,7 @@ export class VisualizationStore {
         const fingerprints = new Map<string, string>();
         for (const item of this.items.values()) {
             if (item.source === source &&
-                (isImageVisualization(item) || isPointCloudVisualization(item)) &&
+                (isImageVisualization(item) || isPointCloudVisualization(item) || isPlotVisualization(item)) &&
                 item.contentFingerprint) {
                 fingerprints.set(item.name, item.contentFingerprint);
             }
@@ -127,7 +129,7 @@ export class VisualizationStore {
 
         const key = `watch:${normalized}`;
         const current = this.items.get(key);
-        if ((current?.kind === 'image' || current?.kind === 'pointCloud') &&
+        if ((current?.kind === 'image' || current?.kind === 'pointCloud' || current?.kind === 'plot') &&
             (status === 'normal' || status === 'refreshing')) {
             const changed = current.watchStatus !== status || current.watchError !== error;
             this.items.set(key, {
@@ -214,7 +216,7 @@ export class VisualizationStore {
     }
 
     private normalizeIncoming(item: VisualizationItem): VisualizationItem {
-        if (item.source === 'watch' && (item.kind === 'image' || item.kind === 'pointCloud')) {
+        if (item.source === 'watch' && (item.kind === 'image' || item.kind === 'pointCloud' || item.kind === 'plot')) {
             return {
                 ...item,
                 watchStatus: 'normal',
@@ -233,6 +235,13 @@ export class VisualizationStore {
             current.source !== incoming.source || current.typeInfo !== incoming.typeInfo ||
             current.watchStatus !== incoming.watchStatus || current.watchError !== incoming.watchError) {
             return false;
+        }
+        if (isPlotVisualization(current) && isPlotVisualization(incoming)) {
+            return current.plotMode === incoming.plotMode &&
+                current.pointCount === incoming.pointCount &&
+                current.totalPointCount === incoming.totalPointCount &&
+                Boolean(current.contentFingerprint && incoming.contentFingerprint &&
+                    current.contentFingerprint === incoming.contentFingerprint);
         }
         if (isPointCloudVisualization(current) && isPointCloudVisualization(incoming)) {
             return current.pointCount === incoming.pointCount &&

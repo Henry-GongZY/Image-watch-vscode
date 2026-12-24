@@ -38,6 +38,7 @@ const testModulesOptions = {
         path.join(rootDir, 'webview', 'src', 'imageRenderer.ts'),
         path.join(rootDir, 'webview', 'src', 'viewportRenderer.ts'),
         path.join(rootDir, 'webview', 'src', 'pointCloudRenderer.ts'),
+        path.join(rootDir, 'webview', 'src', 'plotRenderer.ts'),
         path.join(rootDir, 'webview', 'src', 'histogram.ts'),
         path.join(rootDir, 'webview', 'src', 'measureOverlay.ts'),
         path.join(rootDir, 'webview', 'src', 'thumbnailLoader.ts')

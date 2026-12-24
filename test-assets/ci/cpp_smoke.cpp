@@ -1,9 +1,13 @@
+#include <array>
 #include <cstdint>
 #include <iostream>
+#include <memory>
+#include <string>
 #include <vector>
 
 // Minimal ABI-exact replicas of Eigen, LibTorch (c10::TensorImpl), PCL, Open3D,
-// and raw image/mask buffers for self-contained live GDB DAP CI smoke testing.
+// Qt5/Qt6 QImage/QVector3D, ROS 2 Image/PointCloud2, OpenCV Point3f/d, and raw
+// buffers for self-contained live GDB DAP CI smoke testing.
 
 namespace Eigen {
 
@@ -93,6 +97,20 @@ public:
 };
 } // namespace at
 
+namespace cv {
+
+template <typename T>
+struct Point3_ {
+    T x;
+    T y;
+    T z;
+};
+
+using Point3f = Point3_<float>;
+using Point3d = Point3_<double>;
+
+} // namespace cv
+
 namespace pcl {
 
 struct alignas(16) PointXYZRGB {
@@ -132,6 +150,86 @@ public:
 } // namespace geometry
 } // namespace open3d
 
+struct QImageData {
+    int width;
+    int height;
+    int bytes_per_line;
+    int format;
+    uint8_t* data;
+};
+
+class QImage {
+public:
+    QImageData* d;
+};
+
+struct QVector3D {
+    float xp;
+    float yp;
+    float zp;
+};
+
+struct QArrayDataQt5 {
+    int size;
+    int pad;
+    int64_t offset;
+};
+
+struct QVectorQt5Buffer {
+    QArrayDataQt5 header;
+    QVector3D items[2];
+};
+
+template <typename T>
+class QVector {
+public:
+    QArrayDataQt5* d;
+};
+
+template <typename T>
+struct QArrayDataPointerQt6 {
+    T* ptr;
+    int64_t size;
+};
+
+template <typename T>
+class QList {
+public:
+    QArrayDataPointerQt6<T> d;
+};
+
+namespace sensor_msgs {
+namespace msg {
+
+struct PointField {
+    std::string name;
+    uint32_t offset;
+    uint8_t datatype;
+    uint32_t count;
+};
+
+struct Image {
+    uint32_t height;
+    uint32_t width;
+    std::string encoding;
+    uint8_t is_bigendian;
+    uint32_t step;
+    std::vector<uint8_t> data;
+};
+
+struct PointCloud2 {
+    uint32_t height;
+    uint32_t width;
+    std::vector<PointField> fields;
+    uint8_t is_bigendian;
+    uint32_t point_step;
+    uint32_t row_step;
+    std::vector<uint8_t> data;
+};
+
+} // namespace msg
+} // namespace sensor_msgs
+
 int main() {
     // 1. Eigen dynamic column-major float 2x3:
     // Row 0: [10, 20, 30], Row 1: [40, 50, 60]
@@ -141,9 +239,21 @@ int main() {
     eigen_col_dyn.m_storage.m_rows = 2;
     eigen_col_dyn.m_storage.m_cols = 3;
 
+    // 1b. Eigen 1D line plot (4x1)
+    std::vector<float> eigen_1d_buf = { 1.f, 4.f, 2.f, 8.f };
+    Eigen::Matrix<float, -1, -1, 0> eigen_line_1d;
+    eigen_line_1d.m_storage.m_data = eigen_1d_buf.data();
+    eigen_line_1d.m_storage.m_rows = 4;
+    eigen_line_1d.m_storage.m_cols = 1;
+
+    // 1c. Eigen 2D scatter plot (3x2 col-major: col0=[10,20,30], col1=[1,2,3])
+    std::vector<float> eigen_2d_buf = { 10.f, 20.f, 30.f, 1.f, 2.f, 3.f };
+    Eigen::Matrix<float, -1, -1, 0> eigen_scatter_2d;
+    eigen_scatter_2d.m_storage.m_data = eigen_2d_buf.data();
+    eigen_scatter_2d.m_storage.m_rows = 3;
+    eigen_scatter_2d.m_storage.m_cols = 2;
+
     // 2. LibTorch CPU 4D NCHW float32 tensor [2, 3, 2, 2]
-    // Batch 0 values: 1..4 / 10..40 / 100..103
-    // Batch 1 values: 5..8 / 50..80 / 200..203
     std::vector<float> torch_buf = {
         1.f, 2.f, 3.f, 4.f,
         10.f, 20.f, 30.f, 40.f,
@@ -182,7 +292,7 @@ int main() {
     o3d_pc.colors_.push_back({ 1.0, 0.0, 0.5 });
     o3d_pc.colors_.push_back({ 0.0, 1.0, 0.0 });
 
-    // 5. Raw float32 buffers & uint8 mask for @mem/@diff/@overlay
+    // 5. Raw float32 buffers & uint8 mask for @mem/@diff/@overlay (buf_a also scans as 1D plot)
     std::vector<float> buf_a = { 10.f, 20.f, 30.f, 40.f };
     std::vector<float> buf_b = { 5.f, 10.f, 15.f, 20.f };
     std::vector<uint8_t> buf_mask = { 0, 255, 0, 255 };
@@ -190,9 +300,72 @@ int main() {
     float* raw_b = buf_b.data();
     uint8_t* mask_u8 = buf_mask.data();
 
+    // 6. QImage (Format_RGB888 = 13) + smart pointers (shared/unique/live weak/expired weak)
+    std::vector<uint8_t> qimg_buf = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120 };
+    QImageData qimg_data{ 2, 2, 6, 13, qimg_buf.data() };
+    QImage qt_img{ &qimg_data };
+    auto sp_qimg = std::make_shared<QImage>(QImage{ &qimg_data });
+    auto up_qimg = std::make_unique<QImage>(QImage{ &qimg_data });
+    std::weak_ptr<QImage> wp_qimg_live = sp_qimg;
+    std::weak_ptr<QImage> wp_qimg_expired;
+    {
+        auto temp_sp = std::make_shared<QImage>(QImage{ &qimg_data });
+        wp_qimg_expired = temp_sp;
+    }
+
+    // 7. ROS 2 sensor_msgs::msg::Image (rgb8 2x2)
+    sensor_msgs::msg::Image ros_img;
+    ros_img.width = 2;
+    ros_img.height = 2;
+    ros_img.encoding = "rgb8";
+    ros_img.is_bigendian = 0;
+    ros_img.step = 6;
+    ros_img.data = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+
+    // 8. std::vector<cv::Point3f> & std::array<cv::Point3d, 2>
+    std::vector<cv::Point3f> cv_pts_vec = { { 1.f, 2.f, 3.f }, { 4.f, 5.f, 6.f } };
+    std::array<cv::Point3d, 2> cv_pts_arr = { { { -1.0, -2.0, -3.0 }, { 7.0, 8.0, 9.0 } } };
+
+    // 9. Qt5 QVector<QVector3D> & Qt6 QList<QVector3D>
+    QVectorQt5Buffer qvec5_storage{ { 2, 0, static_cast<int64_t>(sizeof(QArrayDataQt5)) }, { { 1.f, 2.f, 3.f }, { 4.f, 5.f, 6.f } } };
+    QVector<QVector3D> qt5_vec3d{ &qvec5_storage.header };
+    QVector3D qt6_items[2] = { { 7.f, 8.f, 9.f }, { 10.f, 11.f, 12.f } };
+    QList<QVector3D> qt6_list3d{ { qt6_items, 2 } };
+
+    // 10. ROS 2 sensor_msgs::msg::PointCloud2 (2 points: XYZ float32 + packed RGB uint32)
+    sensor_msgs::msg::PointCloud2 ros_pc2;
+    ros_pc2.width = 2;
+    ros_pc2.height = 1;
+    ros_pc2.is_bigendian = 0;
+    ros_pc2.point_step = 16;
+    ros_pc2.row_step = 32;
+    ros_pc2.fields = {
+        { "x", 0, 7, 1 },
+        { "y", 4, 7, 1 },
+        { "z", 8, 7, 1 },
+        { "rgb", 12, 6, 1 }
+    };
+    ros_pc2.data.resize(32, 0);
+    auto write_f32 = [&](size_t off, float v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        for (size_t i = 0; i < 4; ++i) { ros_pc2.data[off + i] = p[i]; }
+    };
+    auto write_u32 = [&](size_t off, uint32_t v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        for (size_t i = 0; i < 4; ++i) { ros_pc2.data[off + i] = p[i]; }
+    };
+    write_f32(0, 1.f); write_f32(4, 2.f); write_f32(8, 3.f); write_u32(12, 0x00FF2244U);
+    write_f32(16, 4.f); write_f32(20, 5.f); write_f32(24, 6.f); write_u32(28, 0x00112233U);
+
     std::cout << "CI_CPP_SMOKE_READY\n"; // BP_CI_CPP_SMOKE
     return (eigen_col_dyn.m_storage.m_rows +
+            eigen_line_1d.m_storage.m_rows +
+            eigen_scatter_2d.m_storage.m_rows +
             static_cast<int64_t>(torch_batch_nchw.impl_.target_->sizes_and_strides_.size_) +
             static_cast<int64_t>(pcl_rgb.points.size() + o3d_pc.points_.size()) +
-            static_cast<int64_t>(raw_a[0] + raw_b[0] + mask_u8[1])) > 0 ? 0 : 1;
+            static_cast<int64_t>(raw_a[0] + raw_b[0] + mask_u8[1]) +
+            qt_img.d->width + sp_qimg->d->width + up_qimg->d->width +
+            (wp_qimg_live.expired() ? 0 : 1) + (wp_qimg_expired.expired() ? 1 : 0) +
+            static_cast<int64_t>(ros_img.width + cv_pts_vec.size() + cv_pts_arr.size()) +
+            qt5_vec3d.d->size + qt6_list3d.d.size + static_cast<int64_t>(ros_pc2.width)) > 0 ? 0 : 1;
 }

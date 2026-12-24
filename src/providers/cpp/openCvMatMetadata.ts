@@ -3,6 +3,7 @@ import { readMemoryBytes } from '../../debug/memory';
 import { DapVariable } from '../../debug/types';
 import { ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
+import { isNullPointer, isWeakPtrExpired, unwrapCppPointerType } from './cppMemoryHelpers';
 import {
     decodeOpenCvFlags,
     getOpenCvDepthDescriptor,
@@ -162,12 +163,19 @@ export async function loadMatChildren(target: ExtractionTarget, context: Extract
     if (!target.variablesReference) { return []; }
     const visited = new Set<number>([target.variablesReference]);
     let children = await context.dap.getVariables(target.variablesReference);
+
+    if (target.type && unwrapCppPointerType(target.type).kind === 'weakPtr') {
+        if (await isWeakPtrExpired(children, target.variable?.value, context, target.expression)) {
+            return [];
+        }
+    }
+
     // Subclasses such as cv::Mat_<T> expose cv::Mat as a base-class child,
     // Natvis/pretty-printers fold raw fields under [Raw View]/[raw]/[members],
     // and pointers/smart pointers wrap the inner object (GDB 15.1 DAP names
-    // dereferenced pointer children "value"). Unwrap up to 4 hops with cycle
-    // protection without ever expanding the raw pixel data pointer.
-    for (let depth = 0; depth < 4; depth++) {
+    // dereferenced pointer children "value" and smart-pointer children "get()").
+    // Unwrap up to 10 hops with cycle protection without ever expanding raw pixel data.
+    for (let depth = 0; depth < 10; depth++) {
         const hasFlags = children.some(child => child.name.toLowerCase() === 'flags');
         if (hasFlags && findDataChild(children)) {
             return children;
@@ -204,13 +212,20 @@ export async function loadMatChildren(target: ExtractionTarget, context: Extract
                 (/^(?:\*.*|\[0\]|value|deref)$/i.test(name) || /^(?:(?:class|struct)\s+)?(?:cv::)?Mat$/i.test(child.type.trim()))) {
                 return true;
             }
-            if (/^(?:_M_ptr|_Ptr|__ptr_|__value_|px|ptr|\[ptr\]|obj)$/i.test(name)) {
+            if (/^(?:get\(\)|_M_ptr|_Ptr|__ptr_|__value_|px|ptr|\[ptr\]|obj|_M_t|_M_head_impl|_Myval2|_Mypair|std::__shared_ptr\b|std::__weak_ptr\b|std::_Ptr_base\b|std::__uniq_ptr_data\b|std::__uniq_ptr_impl\b|std::_Tuple_impl\b|std::_Head_base\b|std::__compressed_pair\b|std::_Compressed_pair\b)/i.test(name)) {
                 const childType = child.type?.trim() ?? '';
                 return !isExcludedOpenCvHelperType(childType) && !/(?:char|void)\s*\*/i.test(childType);
             }
             return false;
         });
         if (!unwrapTarget) { return children; }
+        const targetName = unwrapTarget.name.trim();
+        if (/^(?:get\(\)|_M_ptr|_Ptr|__ptr_|_M_head_impl|px|ptr|\[ptr\])$/i.test(targetName)) {
+            const addr = unwrapTarget.memoryReference ?? pointerResult(unwrapTarget.value);
+            if ((addr !== null && isNullPointer(addr)) || /^\s*(?:0x0+|0|nullptr|NULL)\s*$/i.test(unwrapTarget.value ?? '')) {
+                return [];
+            }
+        }
         visited.add(unwrapTarget.variablesReference);
         children = await context.dap.getVariables(unwrapTarget.variablesReference);
     }

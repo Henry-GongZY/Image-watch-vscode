@@ -2,11 +2,13 @@ import * as crypto from 'crypto';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { exactArrayBuffer } from './core/binary';
-import { encodeNpy, encodePly, encodePng, imageVisualizationToRgba } from './core/exportEncoder';
+import { encodeNpy, encodePlotCsv, encodePly, encodePng, imageVisualizationToRgba } from './core/exportEncoder';
 import {
     ImageVisualization,
     isImageVisualization,
+    isPlotVisualization,
     isPointCloudVisualization,
+    PlotVisualization,
     PointCloudAttribute,
     PointCloudVisualization
 } from './core/visualization';
@@ -424,7 +426,7 @@ export class ImageWatchPanel {
                     this.store.setWatchStatus(
                         expression,
                         'invalid',
-                        'Expression did not resolve to a supported image or point cloud.'
+                        'Expression did not resolve to a supported image, plot, or point cloud.'
                     );
                 }
                 this.postItems();
@@ -763,11 +765,28 @@ export class ImageWatchPanel {
 
     private async pinItem(id: string, mode: DisplayMode): Promise<void> {
         const item = this.store.getById(id);
-        if (!item || (item.kind !== 'image' && item.kind !== 'pointCloud')) { return; }
+        if (!item || (item.kind !== 'image' && item.kind !== 'pointCloud' && item.kind !== 'plot')) { return; }
 
         const snapNum = ++this.snapIdCounter;
         const snapId = `snap_${snapNum}`;
         const snapName = `${item.name} [snap #${snapNum}]`;
+
+        if (isPlotVisualization(item)) {
+            const snapshot: PlotVisualization = {
+                ...item,
+                id: snapId,
+                name: snapName,
+                source: 'file',
+                isFile: true,
+                watchStatus: undefined,
+                watchError: undefined,
+                xData: item.xData ? item.xData.slice(0) : undefined,
+                yData: item.yData.slice(0)
+            };
+            this.store.addFile(snapshot);
+            this.postItems();
+            return;
+        }
 
         if (isPointCloudVisualization(item)) {
             const snapshot: PointCloudVisualization = {
@@ -834,9 +853,20 @@ export class ImageWatchPanel {
 
     private async exportItem(id: string, mode: DisplayMode): Promise<void> {
         const item = this.store.getById(id);
-        if (!item || (item.kind !== 'image' && item.kind !== 'pointCloud')) { return; }
+        if (!item || (item.kind !== 'image' && item.kind !== 'pointCloud' && item.kind !== 'plot')) { return; }
 
         const safeBase = item.name.replace(/[^a-z0-9._-]+/gi, '_').replace(/^_+|_+$/g, '') || 'export';
+        if (isPlotVisualization(item)) {
+            const uri = await vscode.window.showSaveDialog({
+                defaultUri: vscode.Uri?.file ? vscode.Uri.file(`${safeBase}.csv`) : undefined,
+                filters: { 'CSV Data': ['csv'] }
+            });
+            if (!uri) { return; }
+            const bytes = encodePlotCsv(item);
+            await vscode.workspace.fs.writeFile(uri, bytes);
+            vscode.window.showInformationMessage(`Exported plot CSV to ${uri.fsPath}.`);
+            return;
+        }
         if (isPointCloudVisualization(item)) {
             const uri = await vscode.window.showSaveDialog({
                 defaultUri: vscode.Uri?.file ? vscode.Uri.file(`${safeBase}.ply`) : undefined,

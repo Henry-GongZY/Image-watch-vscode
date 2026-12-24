@@ -1023,6 +1023,73 @@ test('removes always-true when clause from openPanel keybinding', () => {
     assertEqual(openPanelBinding.when, undefined);
 });
 
+test('builds plots with downsampling, stats, store reconciliation, and CSV export', () => {
+    const { buildPlotVisualization, MAX_PLOT_POINTS } = require('../out/core/plot');
+    const { encodePlotCsv } = require('../out/core/exportEncoder');
+    const store = new VisualizationStore();
+
+    const line = buildPlotVisualization({
+        id: 'p1',
+        name: 'sig',
+        source: 'scan',
+        plotMode: 'line',
+        y: [1, 2, Number.NaN, 4, Infinity]
+    });
+    assert(line && line.kind === 'plot');
+    assertEqual(line.pointCount, 5);
+    assertEqual(line.stats.nanCount, 1);
+    assertEqual(line.stats.infCount, 1);
+    assertEqual(line.stats.yMin, 1);
+    assertEqual(line.stats.yMax, 4);
+    assert(line.typeInfo.includes('NaN:1') && line.typeInfo.includes('Inf:1'));
+
+    const lineSame = buildPlotVisualization({
+        id: 'p2',
+        name: 'sig',
+        source: 'scan',
+        plotMode: 'line',
+        y: [1, 2, Number.NaN, 4, Infinity]
+    });
+    const lineDiff = buildPlotVisualization({
+        id: 'p3',
+        name: 'sig',
+        source: 'scan',
+        plotMode: 'line',
+        y: [1, 2, 3, 4, 5]
+    });
+    assert(store.reconcileItem('scan:sig', line));
+    assertEqual(store.reconcileItem('scan:sig', lineSame), false, 'identical plot must report unchanged');
+    assertEqual(store.reconcileItem('scan:sig', lineDiff), true, 'modified plot must report changed');
+    assertEqual(store.list()[0].id, 'p1');
+
+    const csvLine = Buffer.from(encodePlotCsv(lineDiff)).toString('utf8');
+    assertEqual(csvLine, 'index,y\n0,1\n1,2\n2,3\n3,4\n4,5\n');
+
+    const scatter = buildPlotVisualization({
+        id: 's1',
+        name: 'xy',
+        source: 'watch',
+        plotMode: 'scatter',
+        x: [10, 20],
+        y: [30, 40]
+    });
+    const csvScatter = Buffer.from(encodePlotCsv(scatter)).toString('utf8');
+    assertEqual(csvScatter, 'x,y\n10,30\n20,40\n');
+
+    const huge = new Float64Array(MAX_PLOT_POINTS + 500);
+    for (let i = 0; i < huge.length; i++) { huge[i] = i * 0.5; }
+    const downsampled = buildPlotVisualization({
+        id: 'h1',
+        name: 'huge',
+        source: 'scan',
+        plotMode: 'line',
+        y: huge
+    });
+    assert(downsampled && downsampled.pointCount < huge.length);
+    assert(downsampled.xData instanceof ArrayBuffer, 'downsampled line plot must retain original X indices');
+    assertEqual(downsampled.totalPointCount, huge.length);
+});
+
 Promise.all(pendingTests).then(() => {
     console.log(`\nArchitecture tests: ${passed} passed, ${failed} failed`);
     if (failed > 0) { process.exit(1); }

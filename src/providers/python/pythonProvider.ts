@@ -5,8 +5,10 @@ import { DapVariable } from '../../debug/types';
 import { DebugVisualizationProvider, ExtractionContext, ExtractionTarget, ContainerExtractor } from '../types';
 import { ArrayLikeExtractor } from './arrayLikeExtractor';
 import { NumpyExtractor } from './numpyExtractor';
+import { OpenCvUMatExtractor } from './opencvUMatExtractor';
 import { PillowExtractor } from './pillowExtractor';
 import { PythonPointCloudExtractor } from './pointCloudExtractor';
+import { PythonPlotExtractor } from './pythonPlotExtractor';
 import { TorchTensorExtractor } from './torchTensorExtractor';
 
 export class PythonVisualizationProvider implements DebugVisualizationProvider {
@@ -14,9 +16,11 @@ export class PythonVisualizationProvider implements DebugVisualizationProvider {
 
     private readonly extractors: readonly ContainerExtractor[] = [
         new PythonPointCloudExtractor(),
+        new OpenCvUMatExtractor(),
         new TorchTensorExtractor(),
         new NumpyExtractor(),
         new PillowExtractor(),
+        new PythonPlotExtractor(),
         new ArrayLikeExtractor()
     ];
 
@@ -77,8 +81,10 @@ export class PythonVisualizationProvider implements DebugVisualizationProvider {
         return type.includes('ndarray') || type.includes('numpy') ||
             type.includes('tensor') || type.includes('torch') ||
             type.includes('pil.') || type.includes('image.image') ||
+            type.includes('umat') ||
             type.includes('open3d') || type.includes('trimesh') || type.includes('pointcloud') ||
-            /^(img|image|frame|mask|gray|rgb|bgr|depth|pc|pcd|cloud|points|point_cloud)$/.test(name) ||
-            /_(img|image|frame|tensor|pc|pcd|cloud|points)$/.test(name);
+            type === 'list' || type === 'tuple' || type === 'builtins.list' || type === 'builtins.tuple' ||
+            /^(img|image|frame|mask|gray|rgb|bgr|depth|pc|pcd|cloud|points|point_cloud|signal|series|curve|hist|profile|values|samples|line|plot)$/.test(name) ||
+            /_(img|image|frame|tensor|pc|pcd|cloud|points|signal|series|curve|hist|profile|values|samples|line|plot)$/.test(name);
     }
 }

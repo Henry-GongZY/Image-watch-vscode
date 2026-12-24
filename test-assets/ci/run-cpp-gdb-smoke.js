@@ -252,7 +252,65 @@ async function main() {
         assert.equal(overlayItem.channels, 3);
         console.log('  PASS: @overlay(@mem(...), @mem(...), 0.5)');
 
-        console.log('\nCI C++ GDB smoke tests: 9 passed, 0 failed');
+        assert.equal(eigen.defaultAutoContrast, true, 'eigen_col_dyn must enable defaultAutoContrast');
+
+        const eigLine = byName.get('eigen_line_1d');
+        assert(eigLine && eigLine.kind === 'plot' && eigLine.plotMode === 'line', 'eigen_line_1d must scan as 1D line plot');
+        assert.deepEqual(Array.from(new Float64Array(eigLine.yData)), [1, 4, 2, 8]);
+        console.log('  PASS: eigen_line_1d (4x1 -> 1D line plot)');
+
+        const eigScatter = byName.get('eigen_scatter_2d');
+        assert(eigScatter && eigScatter.kind === 'plot' && eigScatter.plotMode === 'scatter', 'eigen_scatter_2d must scan as 2D scatter plot');
+        assert.deepEqual(Array.from(new Float64Array(eigScatter.xData)), [10, 20, 30]);
+        assert.deepEqual(Array.from(new Float64Array(eigScatter.yData)), [1, 2, 3]);
+        console.log('  PASS: eigen_scatter_2d (3x2 col-major -> 2D scatter plot)');
+
+        const qtImg = byName.get('qt_img');
+        assert(qtImg && qtImg.kind === 'image' && qtImg.width === 2 && qtImg.height === 2 && qtImg.channelOrder === 'rgb', 'qt_img must scan as 2x2 RGB888 QImage');
+        console.log('  PASS: qt_img (QImage Format_RGB888)');
+
+        for (const spName of ['sp_qimg', 'up_qimg', 'wp_qimg_live']) {
+            const spItem = byName.get(spName);
+            assert(spItem && spItem.kind === 'image' && spItem.width === 2 && spItem.height === 2, `${spName} must scan via smart-pointer unwrapping`);
+        }
+        assert(!byName.has('wp_qimg_expired'), 'wp_qimg_expired must NOT be extracted');
+        console.log('  PASS: sp_qimg / up_qimg / wp_qimg_live unwrapped; wp_qimg_expired safely skipped');
+
+        const rosImg = byName.get('ros_img');
+        assert(rosImg && rosImg.kind === 'image' && rosImg.width === 2 && rosImg.height === 2 && rosImg.channelOrder === 'rgb', 'ros_img must scan as 2x2 rgb8');
+        console.log('  PASS: ros_img (sensor_msgs::msg::Image rgb8)');
+
+        const cvVec = byName.get('cv_pts_vec');
+        assert(cvVec && cvVec.kind === 'pointCloud' && cvVec.pointCount === 2, 'cv_pts_vec must scan as 2-point cloud');
+        assert.deepEqual(Array.from(new Float32Array(cvVec.positions.rawData)), [1, 2, 3, 4, 5, 6]);
+        console.log('  PASS: cv_pts_vec (std::vector<cv::Point3f>)');
+
+        const cvArr = byName.get('cv_pts_arr');
+        assert(cvArr && cvArr.kind === 'pointCloud' && cvArr.pointCount === 2, 'cv_pts_arr must scan as 2-point cloud');
+        assert.deepEqual(Array.from(new Float32Array(cvArr.positions.rawData)), [-1, -2, -3, 7, 8, 9]);
+        console.log('  PASS: cv_pts_arr (std::array<cv::Point3d, 2>)');
+
+        const qt5Vec = byName.get('qt5_vec3d');
+        assert(qt5Vec && qt5Vec.kind === 'pointCloud' && qt5Vec.pointCount === 2, 'qt5_vec3d must scan as Qt5 QVector<QVector3D>');
+        assert.deepEqual(Array.from(new Float32Array(qt5Vec.positions.rawData)), [1, 2, 3, 4, 5, 6]);
+        console.log('  PASS: qt5_vec3d (Qt5 QVector<QVector3D>)');
+
+        const qt6List = byName.get('qt6_list3d');
+        assert(qt6List && qt6List.kind === 'pointCloud' && qt6List.pointCount === 2, 'qt6_list3d must scan as Qt6 QList<QVector3D>');
+        assert.deepEqual(Array.from(new Float32Array(qt6List.positions.rawData)), [7, 8, 9, 10, 11, 12]);
+        console.log('  PASS: qt6_list3d (Qt6 QList<QVector3D>)');
+
+        const rosPc2 = byName.get('ros_pc2');
+        assert(rosPc2 && rosPc2.kind === 'pointCloud' && rosPc2.pointCount === 2 && rosPc2.colors, 'ros_pc2 must scan as 2-point colored PointCloud2');
+        assert.deepEqual(Array.from(new Uint8Array(rosPc2.colors.rawData).slice(0, 3)), [0xff, 0x22, 0x44]);
+        console.log('  PASS: ros_pc2 (sensor_msgs::msg::PointCloud2 XYZ+RGB)');
+
+        const vec1d = byName.get('buf_a');
+        assert(vec1d && vec1d.kind === 'plot' && vec1d.plotMode === 'line', 'buf_a must scan as 1D line plot');
+        assert.deepEqual(Array.from(new Float64Array(vec1d.yData)), [10, 20, 30, 40]);
+        console.log('  PASS: buf_a (std::vector<float> -> 1D line plot)');
+
+        console.log('\nCI C++ GDB smoke tests: 20 passed, 0 failed');
     } catch (err) {
         try {
             const gdbVersion = execFileSync('gdb', ['--version'], { encoding: 'utf8' }).split(/\r?\n/)[0];
