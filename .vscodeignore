@@ -5,9 +5,12 @@ __pycache__/**
 .eslintrc.json
 .gitignore
 src/**
+webview/**
+scripts/**
+media/**/*.map
 test-assets/**
-out/**/*.d.ts
-out/**/*.js.map
+out/**
+dist/**/*.map
 package-lock.json
 tsconfig.json
 *.py

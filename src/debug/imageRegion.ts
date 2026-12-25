@@ -1,7 +1,7 @@
 import { DapImageDataSource, ScalarType } from '../core/visualization';
 import { DapClient } from './dapClient';
 import { readMemoryBytes } from './memory';
-import { bytesForNativeFormat, convertNativePixels } from './nativeScalar';
+import { bytesForNativeFormat, bytesForScalarType, encodeNativePixelsForDisplay } from './nativeScalar';
 import { unwrapDebuggerString } from '../providers/python/pythonResult';
 
 export interface ImageRegion {
@@ -11,22 +11,6 @@ export interface ImageRegion {
     height: number;
     stepX?: number;
     stepY?: number;
-}
-
-function bytesPerSample(dtype: ScalarType): number {
-    switch (dtype) {
-        case 'uint16':
-        case 'int16':
-        case 'float16':
-            return 2;
-        case 'int32':
-        case 'float32':
-            return 4;
-        case 'float64':
-            return 8;
-        default:
-            return 1;
-    }
 }
 
 function validateRegion(region: ImageRegion): boolean {
@@ -61,17 +45,25 @@ export async function readDapImageRegion(
     const slicedExpression = channels === 1
         ? `(${source.expression})[${region.y}:${endY}:${stepY},${region.x}:${endX}:${stepX}]`
         : `(${source.expression})[${region.y}:${endY}:${stepY},${region.x}:${endX}:${stepX},:]`;
-    const arrayExpression = source.conversion === 'scale-255-uint8'
-        ? `__import__('numpy').clip((${slicedExpression}) * 255, 0, 255).astype('uint8')`
-        : source.conversion === 'clamp-uint8'
-            ? `__import__('numpy').clip((${slicedExpression}), 0, 255).astype('uint8')`
-            : source.conversion === 'normalize-uint8'
-                ? `(lambda a: __import__('numpy').clip(` +
-                    `(a * 255 if a.dtype.kind == 'f' and a.size and float(a.min()) >= 0 and float(a.max()) <= 1 else a), ` +
-                    `0, 255).astype('uint8'))(${slicedExpression})`
-                : slicedExpression;
+    const arrayExpression = source.conversion === 'cast-float32'
+        ? `__import__('numpy').asarray(${slicedExpression}, dtype='<f4')`
+        : source.conversion === 'cast-int16'
+            ? `__import__('numpy').asarray(${slicedExpression}, dtype='<i2')`
+            : source.conversion === 'cast-uint8'
+                ? `__import__('numpy').asarray(${slicedExpression}, dtype='uint8')`
+                : source.conversion === 'bool-uint8'
+                    ? `(__import__('numpy').asarray(${slicedExpression}, dtype='uint8') * 255)`
+                    : source.conversion === 'scale-255-uint8'
+                        ? `__import__('numpy').clip((${slicedExpression}) * 255, 0, 255).astype('uint8')`
+                        : source.conversion === 'clamp-uint8'
+                            ? `__import__('numpy').clip((${slicedExpression}), 0, 255).astype('uint8')`
+                            : source.conversion === 'normalize-uint8'
+                                ? `(lambda a: __import__('numpy').clip(` +
+                                    `(a * 255 if a.dtype.kind == 'f' and a.size and float(a.min()) >= 0 and float(a.max()) <= 1 else a), ` +
+                                    `0, 255).astype('uint8'))(${slicedExpression})`
+                                : slicedExpression;
     const byteExpression = `__import__('numpy').ascontiguousarray(${arrayExpression}).view('uint8')`;
-    const expectedBytes = region.width * region.height * channels * bytesPerSample(dtype);
+    const expectedBytes = region.width * region.height * channels * bytesForScalarType(dtype);
 
     try {
         const memoryResult = await dap.evaluate(byteExpression, source.frameId, 'clipboard');
@@ -110,7 +102,7 @@ export async function readRawNativeMemoryRegion(
     }
     const sampleBytes = source.nativeFormat
         ? bytesForNativeFormat(source.nativeFormat)
-        : (source.elementBytes ?? bytesPerSample(dtype));
+        : (source.elementBytes ?? bytesForScalarType(dtype));
     const byteOffset = source.byteOffset ?? 0;
     const stepX = region.stepX ?? 1;
     const stepY = region.stepY ?? 1;
@@ -265,8 +257,8 @@ async function readNativeMemoryRegion(
 ): Promise<Uint8Array | null> {
     const raw = await readRawNativeMemoryRegion(dap, source, region, channels, dtype);
     if (!raw) { return null; }
-    if (source.nativeFormat && source.nativeFormat !== 'uint8' && source.nativeFormat !== 'uint16') {
-        return convertNativePixels(raw, source.nativeFormat, source.conversion);
+    if (source.nativeFormat) {
+        return encodeNativePixelsForDisplay(raw, source.nativeFormat, dtype, source.conversion);
     }
     return raw;
 }

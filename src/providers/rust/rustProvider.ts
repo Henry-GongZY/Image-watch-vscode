@@ -2,6 +2,8 @@ import * as vscode from 'vscode';
 import { parsePointCloudWatchExpression } from '../../core/pointCloud';
 import { VisualizationItem } from '../../core/visualization';
 import { DapVariable } from '../../debug/types';
+import { isRawMemoryExpression } from '../../core/rawMemoryExpression';
+import { RawMemoryExtractor } from '../cpp/rawMemoryExtractor';
 import { ContainerExtractor, DebugVisualizationProvider, ExtractionContext, ExtractionTarget } from '../types';
 import { isRustImageType, RustImageExtractor } from './rustImageExtractor';
 import { isRustNdarrayType, RustNdarrayExtractor } from './rustNdarrayExtractor';
@@ -16,6 +18,7 @@ export class RustVisualizationProvider implements DebugVisualizationProvider {
     public readonly id = 'rust';
 
     private readonly extractors: readonly ContainerExtractor[] = [
+        new RawMemoryExtractor(),
         new RustPointCloudExtractor(),
         new RustImageExtractor(),
         new RustNdarrayExtractor()
@@ -65,6 +68,9 @@ export class RustVisualizationProvider implements DebugVisualizationProvider {
         context: ExtractionContext,
         typeHint?: string
     ): Promise<VisualizationItem | null> {
+        if (isRawMemoryExpression(expression)) {
+            return await this.extractTarget({ expression }, context);
+        }
         const parsed = parsePointCloudWatchExpression(expression);
         const evalExpression = parsed.explicit ? parsed.innerExpression : expression;
         try {

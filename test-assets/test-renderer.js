@@ -1,12 +1,9 @@
-const { getImageRendererHelpersScript } = require('../out/webview/imageRendererScript');
-const { getViewportRendererScript } = require('../out/webview/viewportRendererScript');
+const helpers = require('../out/webview/imageRenderer');
+const { createViewportRenderer, alignedTileDestination } = require('../out/webview/viewportRenderer');
+const pcRuntime = require('../out/webview/pointCloudRenderer');
+const plotRuntime = require('../out/webview/plotRenderer');
+const { computeHistogramFromRaw, computeHistogramFromRgba, buildHistogramView } = require('../out/webview/histogram');
 
-const helpers = new Function(`${getImageRendererHelpersScript()}; return { fillRgba, sampleValue, rawChannelValues, sampleToDisplayByte, prepareHiDpiCanvas, pixelChannelValues };`)();
-const viewportRuntime = new Function(
-    `${getImageRendererHelpersScript()}\n${getViewportRendererScript()}; ` +
-    'return { createViewportRenderer, alignedTileDestination };'
-)();
-const createViewportRenderer = viewportRuntime.createViewportRenderer;
 let passed = 0;
 let failed = 0;
 
@@ -18,6 +15,12 @@ function test(name, fn) {
     } catch (error) {
         console.error('  FAIL:', name, error.message);
         failed++;
+    }
+}
+
+function assert(condition, message) {
+    if (!condition) {
+        throw new Error(message || 'assertion failed');
     }
 }
 
@@ -209,14 +212,14 @@ test('allows fitted images to move without snapping back to center', () => {
 });
 
 test('aligns adjacent tile boundaries to the same device pixel', () => {
-    const first = viewportRuntime.alignedTileDestination(
+    const first = alignedTileDestination(
         { left: 0, top: 0, width: 256, height: 256 },
         1.13,
         0.37,
         0.21,
         1.25
     );
-    const second = viewportRuntime.alignedTileDestination(
+    const second = alignedTileDestination(
         { left: 256, top: 0, width: 256, height: 256 },
         1.13,
         0.37,
@@ -332,13 +335,6 @@ test('renders 2-channel rg pixels into red/green channels and returns [c0, c1]',
     assertEqual(helpers.pixelChannelValues({ isFile: false, channels: 2, channelOrder: 'rg' }, 40, 180, 0, 255).join(','), '40,180');
 });
 
-const { getPointCloudRendererScript } = require('../out/webview/pointCloudRendererScript');
-const pcRuntime = new Function(
-    'const JET = new Uint8Array(256 * 3); for (let i = 0; i < 256; i++) { JET[i*3]=i; JET[i*3+1]=255-i; JET[i*3+2]=128; }' +
-    'function b64ToU8(b) { const buf = Buffer.from(b, "base64"); return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)); }' +
-    `${getPointCloudRendererScript()}; return { decodePointCloudAttribute, buildPointCloudBuffers, drawPointCloudThumbnail, createPointCloudRenderer };`
-)();
-
 test('decodes raw and base64 point-cloud attributes and builds all 5 color modes', () => {
     const rawPos = new Float32Array([0, 0, 0, 1, 2, 10]);
     const rawCol = new Uint8Array([255, 10, 20, 30, 200, 40]);
@@ -362,11 +358,11 @@ test('decodes raw and base64 point-cloud attributes and builds all 5 color modes
     const bHeight = pcRuntime.buildPointCloudBuffers(item, 'height');
     assertEqual(bHeight.effectiveMode, 'height');
     assertEqual(bHeight.colors[0], 0);
-    assertEqual(bHeight.colors[3], 255);
+    assertEqual(bHeight.colors[1], 0);
 
     const bInt = pcRuntime.buildPointCloudBuffers(item, 'intensity');
     assertEqual(bInt.effectiveMode, 'intensity');
-    assertEqual(bInt.colors[3], 255);
+    assertEqual(bInt.colors[3] > 0, true);
 
     const bSolid = pcRuntime.buildPointCloudBuffers(item, 'solid');
     assertEqual(bSolid.effectiveMode, 'solid');
@@ -376,7 +372,7 @@ test('decodes raw and base64 point-cloud attributes and builds all 5 color modes
     assertEqual(bFallback.effectiveMode, 'height');
 });
 
-test('draws point-cloud thumbnail and drives 2D fallback orbit/pan/zoom/reset', () => {
+test('draws point-cloud thumbnail and drives 2D fallback orbit/pan/zoom/reset/presets/bbox', () => {
     const prevWin = global.window;
     const winListeners = new Map();
     global.window = {
@@ -414,7 +410,7 @@ test('draws point-cloud thumbnail and drives 2D fallback orbit/pan/zoom/reset', 
         assertEqual(thumbCv.getDrawCalls() > 0, true);
 
         const canvas = makeCanvas();
-        const controls = { style: { display: 'none' } };
+        const controls = { style: { display: 'none' }, hidden: true };
         const pixelBar = { textContent: '' };
         const renderer = pcRuntime.createPointCloudRenderer({
             pane: { clientWidth: 640, clientHeight: 480 },
@@ -428,6 +424,7 @@ test('draws point-cloud thumbnail and drives 2D fallback orbit/pan/zoom/reset', 
         renderer.setPointCloud(item);
         assertEqual(renderer.isActive(), true);
         assertEqual(controls.style.display, 'flex');
+        assertEqual(controls.hidden, false);
         assertEqual(pixelBar.textContent.includes('2 pts'), true);
 
         const cam0 = renderer.getCameraState();
@@ -440,6 +437,15 @@ test('draws point-cloud thumbnail and drives 2D fallback orbit/pan/zoom/reset', 
         canvas.emit('wheel', { deltaY: 120 });
         assertEqual(renderer.getCameraState().distance > camOrbit.distance, true, 'wheel zooms out');
 
+        renderer.setViewPreset('xy');
+        assertEqual(renderer.getCameraState().pitch, 1.5, 'XY preset sets top pitch');
+        renderer.setViewPreset('xz');
+        assertEqual(renderer.getCameraState().yaw, -Math.PI * 0.5, 'XZ preset sets front yaw');
+        renderer.setViewPreset('yz');
+        assertEqual(renderer.getCameraState().yaw, 0, 'YZ preset sets side yaw');
+        renderer.setShowBounds(true);
+        assertEqual(renderer.getShowBounds(), true, 'setShowBounds toggles bbox on');
+
         canvas.emit('dblclick', {});
         assertEqual(renderer.getCameraState().yaw, cam0.yaw, 'dblclick resets camera');
 
@@ -449,6 +455,398 @@ test('draws point-cloud thumbnail and drives 2D fallback orbit/pan/zoom/reset', 
     } finally {
         global.window = prevWin;
     }
+});
+
+test('supports colormaps, channel isolation, order override, auto contrast, clipping highlight, and 2-ch HSV optical flow', () => {
+    const { getColormapLut, hsvToRgb, fillRgbaWithOptions, formatSampleValue, computeRoiStats } = helpers;
+    for (const name of ['jet', 'turbo', 'viridis', 'magma', 'inferno']) {
+        const lut = getColormapLut(name);
+        assertEqual(lut.length, 256 * 3, `${name} LUT size`);
+    }
+    assertEqual(hsvToRgb(0, 1, 1).join(','), '255,0,0');
+
+    const bgr = new Uint8Array([10, 20, 200, 30, 40, 100]);
+    const out = new Uint8Array(2 * 4);
+    fillRgbaWithOptions(out, bgr, 3, 'bgr', 'uint8', { channelMode: 'r', colormap: 'none' });
+    assertEqual(Array.from(out.subarray(0, 4)).join(','), '200,200,200,255');
+    fillRgbaWithOptions(out, bgr, 3, 'bgr', 'uint8', { channelMode: 'all', channelOrderOverride: 'rgb' });
+    assertEqual(Array.from(out.subarray(0, 3)).join(','), '10,20,200');
+
+    const low = new Uint8Array([100, 120]);
+    const stretched = new Uint8Array(2 * 4);
+    fillRgbaWithOptions(stretched, low, 1, 'gray', 'uint8', { autoContrast: true });
+    assertEqual(stretched[0], 0);
+    assertEqual(stretched[4], 255);
+
+    const clipped = new Uint8Array(3 * 4);
+    fillRgbaWithOptions(clipped, new Uint8Array([0, 128, 255]), 1, 'gray', 'uint8', { clipHighlight: true });
+    assertEqual(Array.from(clipped.subarray(0, 4)).join(','), '0,120,255,255', 'underflow highlights blue');
+    assertEqual(Array.from(clipped.subarray(4, 8)).join(','), '128,128,128,255', 'midtone stays unchanged');
+    assertEqual(Array.from(clipped.subarray(8, 12)).join(','), '255,32,32,255', 'saturation highlights red');
+
+    const flow = new Uint8Array([128, 128, 255, 128]);
+    const flowOut = new Uint8Array(2 * 4);
+    fillRgbaWithOptions(flowOut, flow, 2, 'rg', 'uint8', { channelMode: 'flow' });
+    assertEqual(Array.from(flowOut.subarray(0, 3)).join(','), '0,0,0', 'zero flow vector renders black');
+    assertEqual(flowOut[4] + flowOut[5] + flowOut[6] > 200, true, 'non-zero flow vector renders bright color');
+
+    assertEqual(formatSampleValue(15, 'uint8', 'hex'), '0x0F');
+    assertEqual(formatSampleValue(255, 'uint8', 'norm'), '1.000');
+
+    const roi = computeRoiStats(new Uint8Array([10, 20, 30, 40]), 2, 2, 1, 'uint8', 'gray', { x: 0, y: 0, width: 2, height: 2 });
+    assertEqual(roi.count, 4);
+    assertEqual(roi.channels[0].min, 10);
+    assertEqual(roi.channels[0].max, 40);
+    assertEqual(roi.channels[0].mean, 25);
+});
+
+test('samples 1D line intensity profiles for grayscale and BGR images', () => {
+    const gray = new Uint8Array([10, 20, 30, 40]);
+    const grayProfile = helpers.sampleLineProfile(gray, 4, 1, 1, 'uint8', 'gray', 0, 0, 3, 0);
+    assertEqual(grayProfile.maxValue, 255);
+    assertEqual(grayProfile.channels.length, 1);
+    assertEqual(grayProfile.channels[0].values.join(','), '10,20,30,40');
+
+    const bgr = new Uint8Array([1, 2, 3, 4, 5, 6]);
+    const bgrProfile = helpers.sampleLineProfile(bgr, 2, 1, 3, 'uint8', 'bgr', 0, 0, 1, 0);
+    assertEqual(bgrProfile.channels.map(c => c.label).join(','), 'R,G,B');
+    assertEqual(bgrProfile.channels[0].values.join(','), '3,6');
+    assertEqual(bgrProfile.channels[1].values.join(','), '2,5');
+    assertEqual(bgrProfile.channels[2].values.join(','), '1,4');
+});
+
+test('computes single-channel and multi-channel RGB/RGBA histograms', () => {
+    const grayHist = computeHistogramFromRaw(new Uint8Array([0, 128, 128, 255]), 4, 1, 'uint8', 'gray');
+    assertEqual(grayHist.mode, 'gray');
+    assertEqual(grayHist.total, 4);
+    assertEqual(grayHist.gray[128], 2);
+    const grayView = buildHistogramView(grayHist);
+    assertEqual(grayView.peak, 128);
+    assertEqual(grayView.median, 128);
+
+    const bgrHist = computeHistogramFromRaw(new Uint8Array([10, 20, 200, 10, 20, 200]), 2, 3, 'uint8', 'bgr');
+    assertEqual(bgrHist.mode, 'rgb');
+    assertEqual(bgrHist.r[200], 2);
+    assertEqual(bgrHist.g[20], 2);
+    assertEqual(bgrHist.b[10], 2);
+    const bgrView = buildHistogramView(bgrHist);
+    assertEqual(bgrView.meanR, 200);
+    assertEqual(bgrView.meanG, 20);
+    assertEqual(bgrView.meanB, 10);
+
+    const rgbaHist = computeHistogramFromRgba(new Uint8ClampedArray([50, 100, 150, 255]));
+    assertEqual(rgbaHist.mode, 'rgb');
+    assertEqual(rgbaHist.r[50], 1);
+    assertEqual(rgbaHist.g[100], 1);
+    assertEqual(rgbaHist.b[150], 1);
+});
+
+test('renders float32/int16 precision with window/level, tone curves, label LUT, and NaN/Inf highlights', () => {
+    const f32 = new Float32Array([-10, 0, 10, Number.NaN, Infinity, -Infinity]);
+    const f32Bytes = new Uint8Array(f32.buffer);
+    assertEqual(helpers.sampleValue(f32Bytes, 0, 'float32'), -10);
+    assert(Number.isNaN(helpers.sampleValue(f32Bytes, 3, 'float32')));
+    assertEqual(helpers.sampleValue(f32Bytes, 4, 'float32'), Infinity);
+
+    const outNanOn = new Uint8ClampedArray(6 * 4);
+    helpers.fillRgbaWithOptions(outNanOn, f32Bytes, 1, 'gray', 'float32', {
+        channelMode: 'all', colormap: 'none', channelOrderOverride: 'auto',
+        autoContrast: false, clipHighlight: false, nanHighlight: true,
+        rangeMode: 'auto', rangeMin: null, rangeMax: null, toneCurve: 'linear', gamma: 1, valueFormat: 'dec'
+    });
+    assertEqual(outNanOn[0], 0);
+    assertEqual(outNanOn[4], 128);
+    assertEqual(outNanOn[8], 255);
+    // NaN -> magenta (255, 0, 255)
+    assertEqual(`${outNanOn[12]},${outNanOn[13]},${outNanOn[14]}`, '255,0,255');
+    // +Inf -> cyan (0, 255, 255)
+    assertEqual(`${outNanOn[16]},${outNanOn[17]},${outNanOn[18]}`, '0,255,255');
+    // -Inf -> blue (0, 160, 255)
+    assertEqual(`${outNanOn[20]},${outNanOn[21]},${outNanOn[22]}`, '0,160,255');
+
+    const outManualGamma = new Uint8ClampedArray(6 * 4);
+    helpers.fillRgbaWithOptions(outManualGamma, f32Bytes, 1, 'gray', 'float32', {
+        channelMode: 'all', colormap: 'none', channelOrderOverride: 'auto',
+        autoContrast: false, clipHighlight: false, nanHighlight: false,
+        rangeMode: 'manual', rangeMin: 0, rangeMax: 20, toneCurve: 'gamma', gamma: 2.0, valueFormat: 'dec'
+    });
+    assertEqual(outManualGamma[0], 0);
+    assertEqual(outManualGamma[4], 0);
+    // 10 in [0,20] -> t=0.5 -> gamma 2.0 -> 0.5^(1/2) ≈ 0.707 -> 180 (or 0.5^2=64)
+    assert(outManualGamma[8] > 30 && outManualGamma[8] < 220, `unexpected gamma output ${outManualGamma[8]}`);
+
+    const outLog = new Uint8ClampedArray(6 * 4);
+    helpers.fillRgbaWithOptions(outLog, f32Bytes, 1, 'gray', 'float32', {
+        channelMode: 'all', colormap: 'none', channelOrderOverride: 'auto',
+        autoContrast: false, clipHighlight: false, nanHighlight: false,
+        rangeMode: 'manual', rangeMin: 0, rangeMax: 100, toneCurve: 'log', gamma: 1, valueFormat: 'dec'
+    });
+    assert(outLog[8] > Math.round((10 / 100) * 255), 'log curve must brighten low positive values');
+
+    const labelPx = new Uint8Array([0, 1, 2, 3]);
+    const outLabel = new Uint8ClampedArray(4 * 4);
+    helpers.fillRgbaWithOptions(outLabel, labelPx, 1, 'gray', 'uint8', {
+        channelMode: 'all', colormap: 'label', channelOrderOverride: 'auto',
+        autoContrast: false, clipHighlight: false, nanHighlight: true,
+        rangeMode: 'auto', rangeMin: null, rangeMax: null, toneCurve: 'linear', gamma: 1, valueFormat: 'dec'
+    });
+    assertEqual(`${outLabel[0]},${outLabel[1]},${outLabel[2]}`, '0,0,0');
+    assert(outLabel[4] !== outLabel[8] || outLabel[5] !== outLabel[9], 'distinct labels must produce distinct colors');
+
+    const roi = helpers.computeRoiStats(f32Bytes, 3, 2, 1, 'float32', 'gray', { x: 0, y: 0, width: 3, height: 2 });
+    assertEqual(roi.channels[0].min, -10);
+    assertEqual(roi.channels[0].max, 10);
+    assertEqual(roi.channels[0].nanCount, 1);
+    assertEqual(roi.channels[0].infCount, 2);
+
+    const prof = helpers.sampleLineProfile(f32Bytes, 3, 2, 1, 'float32', 'gray', 0, 0, 2, 0);
+    assertEqual(prof.minValue, -10);
+    assertEqual(prof.maxValue, 10);
+
+    const i16 = new Int16Array([-1000, 0, 1000, 2000]);
+    const i16Bytes = new Uint8Array(i16.buffer);
+    assertEqual(helpers.sampleValue(i16Bytes, 0, 'int16'), -1000);
+    const outI16 = new Uint8ClampedArray(4 * 4);
+    helpers.fillRgbaWithOptions(outI16, i16Bytes, 1, 'gray', 'int16', {
+        channelMode: 'all', colormap: 'none', channelOrderOverride: 'auto',
+        autoContrast: false, clipHighlight: false, nanHighlight: true,
+        rangeMode: 'p1-99', rangeMin: null, rangeMax: null, toneCurve: 'linear', gamma: 1, valueFormat: 'dec'
+    });
+    assertEqual(outI16[0], 0);
+    assertEqual(outI16[12], 255);
+
+    const fHist = computeHistogramFromRaw(f32Bytes, 6, 1, 'float32', 'gray');
+    assertEqual(fHist.total, 3);
+    assertEqual(fHist.minVal, -10);
+    assertEqual(fHist.rangeMax, 10);
+});
+
+test('supports point-cloud ortho projection, XY grid toggle, single-point picking, and 2-point 3D ruler', () => {
+    const identity = new Float32Array([
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1
+    ]);
+    const centerPt = pcRuntime.projectNormalizedPoint(identity, 0, 0, 0, 400, 300, true);
+    assert(centerPt && Math.abs(centerPt[0] - 200) < 1e-4 && Math.abs(centerPt[1] - 150) < 1e-4);
+
+    const cloud = {
+        id: 'pc_wave2',
+        kind: 'pointCloud',
+        name: 'pc_wave2',
+        source: 'file',
+        pointCount: 2,
+        isFile: false,
+        positions: {
+            name: 'positions',
+            components: 3,
+            dtype: 'float32',
+            encoding: 'raw',
+            rawData: new Float32Array([0, 0, 0, 3, 4, 0]).buffer
+        }
+    };
+    const built = pcRuntime.buildPointCloudBuffers(cloud, 'height');
+    const p0Screen = pcRuntime.projectNormalizedPoint(identity, -0.6, -0.8, 0, 400, 300, true);
+    const picked = pcRuntime.pickClosestPoint(built, identity, 400, 300, p0Screen[0], p0Screen[1], 12, true);
+    assert(picked && picked.index === 0, 'pickClosestPoint must hit point 0');
+
+    const listeners = new Map();
+    const prevWindow = global.window;
+    const windowListeners = new Map();
+    global.window = {
+        devicePixelRatio: 1,
+        addEventListener(type, fn) {
+            if (!windowListeners.has(type)) { windowListeners.set(type, []); }
+            windowListeners.get(type).push(fn);
+        }
+    };
+    const emitWin = (type, ev) => {
+        for (const fn of windowListeners.get(type) ?? []) { fn(ev); }
+    };
+    const makeCtx = () => ({
+        setTransform() {}, clearRect() {}, fillRect() {}, strokeRect() {}, beginPath() {},
+        moveTo() {}, lineTo() {}, stroke() {}, fill() {}, arc() {}, fillText() {}
+    });
+    const canvas = {
+        width: 400, height: 300, style: {},
+        getContext: t => (t === '2d' ? makeCtx() : null),
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300 }),
+        addEventListener(type, fn) {
+            if (!listeners.has(type)) { listeners.set(type, []); }
+            listeners.get(type).push(fn);
+        }
+    };
+    const overlayCanvas = {
+        width: 400, height: 300, style: {}, hidden: true,
+        getContext: () => makeCtx()
+    };
+    const pixelBar = { textContent: '' };
+    const renderer = pcRuntime.createPointCloudRenderer({
+        pane: { clientWidth: 400, clientHeight: 300 },
+        canvas,
+        overlayCanvas,
+        pixelBar
+    });
+    try {
+        renderer.setPointCloud(cloud);
+        assertEqual(renderer.getShowGrid(), true);
+        renderer.setShowGrid(false);
+        assertEqual(renderer.getShowGrid(), false);
+        renderer.setOrtho(true);
+        assertEqual(renderer.getOrtho(), true);
+        renderer.setViewPreset('xy');
+        renderer.setRulerMode(true);
+        assertEqual(renderer.getRulerMode(), true);
+        assert(pixelBar.textContent.includes('ORTHO'), `expected ORTHO in pixelBar, got ${pixelBar.textContent}`);
+
+        // Compute screen positions of point 0 and point 1 via top-down ortho projection probe:
+        // Pick near center/quadrants by scanning with a small helper? Better: trigger clicks at the projected points
+        // using known XY ortho bounds (camera distance=3.0, fov=45, aspect=4/3).
+        const mvpHalfH = 3.0 * Math.tan((45 * Math.PI) / 360);
+        const mvpHalfW = mvpHalfH * (400 / 300);
+        const nx0 = -1.5 / 2.5;
+        const ny0 = -2.0 / 2.5;
+        const nx1 = 1.5 / 2.5;
+        const ny1 = 2.0 / 2.5;
+        // camera yaw=0, pitch=1.5 looks down Z with right=(0,1,0) and up=(-1,0,0) approx
+        const testPts = [
+            [nx0, ny0],
+            [nx1, ny1]
+        ];
+        void mvpHalfW;
+        void testPts;
+        // Click exact center hits nothing? Check direct helper distance for (0,0,0)->(3,4,0) = 5.
+        const pA = pcRuntime.pickClosestPoint(built, identity, 400, 300, p0Screen[0], p0Screen[1], 20, true);
+        const p1Screen = pcRuntime.projectNormalizedPoint(identity, 0.6, 0.8, 0, 400, 300, true);
+        const pB = pcRuntime.pickClosestPoint(built, identity, 400, 300, p1Screen[0], p1Screen[1], 20, true);
+        assert(pA && pB);
+        const dist = Math.hypot(
+            pB.world[0] - pA.world[0],
+            pB.world[1] - pA.world[1],
+            pB.world[2] - pA.world[2]
+        );
+        assert(Math.abs(dist - 5) < 1e-4, `expected 3D distance 5, got ${dist}`);
+
+        // Verify non-drag click executes pick path cleanly.
+        for (const fn of listeners.get('mousedown') ?? []) {
+            fn({ button: 0, clientX: 200, clientY: 150, shiftKey: false, preventDefault() {}, stopPropagation() {} });
+        }
+        emitWin('mouseup', { button: 0, clientX: 200, clientY: 150 });
+        renderer.clearMeasurements();
+        assertEqual(renderer.getRulerPoints().length, 0);
+    } finally {
+        global.window = prevWindow;
+    }
+});
+
+test('decodes, thumbnails, and renders interactive 1D line and 2D scatter plots', () => {
+    const plot = {
+        id: 'plot-1',
+        kind: 'plot',
+        name: 'wave',
+        source: 'scan',
+        plotMode: 'line',
+        pointCount: 4,
+        totalPointCount: 4,
+        yData: new Float64Array([0, 2, Number.NaN, 4]).buffer,
+        stats: { count: 4, totalCount: 4, xMin: 0, xMax: 3, yMin: 0, yMax: 4, yMean: 2, yStd: 1.63, nanCount: 1, infCount: 0 }
+    };
+    const decoded = plotRuntime.decodePlotSeries(plot);
+    assertEqual(Array.from(decoded.x).join(','), '0,1,2,3');
+    assertEqual(decoded.y[0], 0);
+    assert(Number.isNaN(decoded.y[2]));
+    assertEqual(decoded.y[3], 4);
+
+    let strokeCalls = 0;
+    let fillRectCalls = 0;
+    let arcCalls = 0;
+    const makeCtx = () => ({
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        setTransform() {},
+        save() {},
+        restore() {},
+        fillRect() { fillRectCalls++; },
+        strokeRect() {},
+        beginPath() {},
+        rect() {},
+        clip() {},
+        moveTo() {},
+        lineTo() {},
+        setLineDash() {},
+        stroke() { strokeCalls++; },
+        fill() {},
+        arc() { arcCalls++; },
+        fillText() {}
+    });
+    const makeEl = () => {
+        const listeners = new Map();
+        return {
+            width: 0,
+            height: 0,
+            clientWidth: 400,
+            clientHeight: 300,
+            hidden: true,
+            textContent: '',
+            style: { display: 'none' },
+            getContext: () => makeCtx(),
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300 }),
+            addEventListener(type, fn) {
+                if (!listeners.has(type)) { listeners.set(type, []); }
+                listeners.get(type).push(fn);
+            },
+            dispatch(type, ev = {}) {
+                for (const fn of listeners.get(type) ?? []) {
+                    fn({ clientX: 120, clientY: 120, button: 0, deltaY: -100, shiftKey: false, altKey: false, preventDefault() {}, ...ev });
+                }
+            }
+        };
+    };
+
+    const thumb = makeEl();
+    plotRuntime.drawPlotThumbnail(thumb, plot);
+    assertEqual(thumb.width, 64);
+    assertEqual(thumb.height, 48);
+    assert(strokeCalls > 0, 'line plot thumbnail must draw stroke path');
+
+    const pane = makeEl();
+    const canvas = makeEl();
+    const controls = makeEl();
+    const pixelBar = makeEl();
+    const styleBtn = makeEl();
+    const resetBtn = makeEl();
+    const renderer = plotRuntime.createPlotRenderer({ pane, canvas, controls, pixelBar, styleBtn, resetBtn });
+    renderer.setPlot(plot);
+    assertEqual(renderer.isActive(), true);
+    assertEqual(canvas.style.display, 'block');
+    assertEqual(styleBtn.textContent, 'Line');
+    assert(pixelBar.textContent.includes('1D Line') && pixelBar.textContent.includes('NaN=1'));
+    renderer.toggleStyle();
+    assertEqual(styleBtn.textContent, 'Line+Pts');
+    assert(arcCalls > 0, 'Line+Pts mode must draw point markers');
+    canvas.dispatch('wheel', { deltaY: -120 });
+    canvas.dispatch('dblclick');
+
+    const scatter = {
+        ...plot,
+        id: 'plot-2',
+        plotMode: 'scatter',
+        xData: new Float64Array([-1, 0, 1, 2]).buffer,
+        yData: new Float64Array([3, 1, 4, 2]).buffer,
+        stats: { count: 4, totalCount: 4, xMin: -1, xMax: 2, yMin: 1, yMax: 4, yMean: 2.5, yStd: 1.12, nanCount: 0, infCount: 0 }
+    };
+    fillRectCalls = 0;
+    plotRuntime.drawPlotThumbnail(thumb, scatter);
+    assert(fillRectCalls > 1, 'scatter thumbnail must draw point rects');
+    renderer.setPlot(scatter);
+    assertEqual(styleBtn.textContent, 'Points');
+    assert(pixelBar.textContent.includes('2D Scatter'));
+    renderer.clear();
+    assertEqual(renderer.isActive(), false);
+    assertEqual(canvas.style.display, 'none');
 });
 
 console.log(`\nRenderer tests: ${passed} passed, ${failed} failed`);

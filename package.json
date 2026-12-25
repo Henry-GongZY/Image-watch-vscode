@@ -1,7 +1,7 @@
 {
   "name": "image-watch-vscode",
   "displayName": "Image Watch",
-  "description": "Inspect OpenCV, NumPy, Pillow, and PyTorch image values while debugging, with an extensible visualization protocol for future point-cloud support.",
+  "description": "Inspect OpenCV, NumPy, Pillow, PyTorch, Eigen, LibTorch, PCL, Open3D, Rust containers, and 3D point clouds while debugging — with watch operators, RGB/gray histograms, ROI/ruler profiles, and PNG/NPY/PLY export.",
   "version": "0.2.0",
   "publisher": "image-watch-vscode",
   "license": "MIT",
@@ -35,7 +35,7 @@
   "activationEvents": [
     "onDebug"
   ],
-  "main": "./out/extension.js",
+  "main": "./dist/extension.js",
   "contributes": {
     "commands": [
       {
@@ -70,14 +70,18 @@
         "title": "Refresh Image Watch Debug Variables",
         "category": "Image Watch",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "image-watch-vscode.visualizeSelection",
+        "title": "Image Watch: Visualize Selection",
+        "category": "Image Watch"
       }
     ],
     "keybindings": [
       {
         "command": "image-watch-vscode.openPanel",
         "key": "ctrl+shift+i",
-        "mac": "cmd+shift+i",
-        "when": "!isMac || true"
+        "mac": "cmd+shift+i"
       },
       {
         "command": "image-watch-vscode.refresh",
@@ -90,7 +94,7 @@
       "debug/variables/context": [
         {
           "command": "image-watch-vscode.visualizeDebugVariable",
-          "when": "debugState == stopped && ((debugType =~ /cpp|gdb|lldb|rust/i && ((variableType =~ /GpuMat|cv::.*Mat/i && !(variableType =~ /\\b(vector|list|deque|map|unordered_map|set|array|pair|tuple|optional|variant|shared_ptr|unique_ptr|weak_ptr|Ptr|UMat|SparseMat|MatExpr|MatSize|MatStep|MatAllocator|MatConstIterator|MatIterator|Matx\\w*)\\b/i)) || variableType =~ /Eigen::(?:Matrix|Array|Map)|(?:at|torch)::Tensor(?:Base)?|pcl::PointCloud|open3d::geometry::PointCloud|image::.*(?:ImageBuffer|DynamicImage)|\\b(?:RgbImage|RgbaImage|GrayImage|GrayAlphaImage|Rgb32FImage|Rgba32FImage)\\b|ndarray::(?:ArrayBase|Array[234D]?|ArrayView[234D]?)|Vec<.*(?:Point3|Vec3|DVec3|\\[f(?:32|64);\\s*3\\])/i)) || (debugType =~ /python|debugpy/i && variableType =~ /ndarray|numpy|tensor|torch|PIL|Image\\.Image|open3d\\..*PointCloud|trimesh\\..*(?:PointCloud|Trimesh)/i))",
+          "when": "debugState == stopped && ((debugType =~ /cpp|gdb|lldb|rust/i && ((variableType =~ /GpuMat|cv::.*Mat/i && !(variableType =~ /\\b(vector|list|deque|map|unordered_map|set|array|pair|tuple|optional|variant|UMat|SparseMat|MatExpr|MatSize|MatStep|MatAllocator|MatConstIterator|MatIterator|Matx\\w*)\\b/i)) || variableType =~ /Eigen::(?:Matrix|Array|Map|Vector|RowVector)|(?:at|torch)::Tensor(?:Base)?|QImage|QPolygonF|sensor_msgs::msg::(?:Image|PointCloud2)|pcl::PointCloud|open3d::geometry::PointCloud|(?:QVector|QList)<.*(?:QVector[23]D|QPointF|qreal|qsizetype|q?u?int(?:8|16|32|64)|float|double|(?:unsigned\\s+|signed\\s+)?(?:short|int|long)|(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t))|(?:vector|array)<.*cv::Point3|(?:vector|array)<\\s*(?:const\\s+)?(?:float|double|(?:unsigned\\s+|signed\\s+)?(?:short|int|long)|(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t))\\b|\\b(?:float|double|qreal|qsizetype|q?u?int(?:8|16|32|64)|(?:unsigned\\s+|signed\\s+)?(?:short|int|long)|(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t))\\s*(?:\\(\\s*\\*\\s*\\))?\\s*\\[\\s*\\d+\\s*\\]|image::.*(?:ImageBuffer|DynamicImage)|\\b(?:RgbImage|RgbaImage|GrayImage|GrayAlphaImage|Rgb32FImage|Rgba32FImage)\\b|ndarray::(?:ArrayBase|Array[234D]?|ArrayView[234D]?)|Vec<.*(?:Point3|Vec3|DVec3|\\[f(?:32|64);\\s*3\\])/i)) || (debugType =~ /python|debugpy/i && variableType =~ /ndarray|numpy|tensor|torch|PIL|Image\\.Image|UMat|open3d\\..*PointCloud|trimesh\\..*(?:PointCloud|Trimesh)|\\b(?:list|tuple)\\b/i))",
           "group": "inline@10"
         }
       ],
@@ -113,15 +117,38 @@
           "when": "debugState == stopped",
           "command": "image-watch-vscode.addToWatch",
           "group": "debug@1"
+        },
+        {
+          "when": "debugState == stopped && editorHasSelection",
+          "command": "image-watch-vscode.visualizeSelection",
+          "group": "debug@2"
         }
       ],
       "commandPalette": [
-        { "command": "image-watch-vscode.openPanel" },
-        { "command": "image-watch-vscode.clearImages" },
-        { "command": "image-watch-vscode.addToWatch" },
-        { "command": "image-watch-vscode.refresh" },
-        { "command": "image-watch-vscode.visualizeDebugVariable", "when": "false" },
-        { "command": "image-watch-vscode.refreshDebugVariables", "when": "inDebugMode" }
+        {
+          "command": "image-watch-vscode.openPanel"
+        },
+        {
+          "command": "image-watch-vscode.clearImages"
+        },
+        {
+          "command": "image-watch-vscode.addToWatch"
+        },
+        {
+          "command": "image-watch-vscode.refresh"
+        },
+        {
+          "command": "image-watch-vscode.visualizeDebugVariable",
+          "when": "false"
+        },
+        {
+          "command": "image-watch-vscode.refreshDebugVariables",
+          "when": "inDebugMode"
+        },
+        {
+          "command": "image-watch-vscode.visualizeSelection",
+          "when": "debugState == stopped && editorHasSelection"
+        }
       ]
     },
     "views": {
@@ -153,15 +180,28 @@
           "type": "boolean",
           "default": false,
           "description": "Allow inspecting cv::UMat expressions in Watch mode by reading host memory or calling getMat(cv::ACCESS_READ) when needed."
+        },
+        "imageWatch.persistWatchExpressions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Persist Image Watch expressions per workspace across panel reloads and debug sessions."
         }
       }
     }
   },
   "scripts": {
-    "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p ./",
+    "vscode:prepublish": "npm run compile:prod",
+    "typecheck": "tsc -p ./ && tsc -p webview/tsconfig.json --noEmit",
+    "build:extension": "node scripts/build-extension.mjs",
+    "build:extension:prod": "node scripts/build-extension.mjs --minify",
+    "build:webview": "node scripts/build-webview.mjs",
+    "build:webview:prod": "node scripts/build-webview.mjs --minify",
+    "compile": "npm run typecheck && npm run build:extension && npm run build:webview",
+    "compile:prod": "npm run typecheck && npm run build:extension:prod && npm run build:webview:prod",
     "watch": "tsc -watch -p ./",
-    "lint": "eslint src --ext ts",
+    "watch:extension": "node scripts/build-extension.mjs --watch",
+    "watch:webview": "node scripts/build-webview.mjs --watch",
+    "lint": "eslint src webview/src --ext ts",
     "test": "npm run compile && node test-assets/test-logic.js && node test-assets/test-architecture.js && node test-assets/test-dap.js && node test-assets/test-renderer.js && node test-assets/test-webview.js && node test-assets/test-memory.js",
     "package": "vsce package",
     "publish": "vsce publish"
@@ -171,9 +211,10 @@
     "@types/vscode": "^1.85.0",
     "@typescript-eslint/eslint-plugin": "^6.15.0",
     "@typescript-eslint/parser": "^6.15.0",
+    "@vscode/vsce": "^3.9.2",
+    "esbuild": "^0.28.2",
     "eslint": "^8.55.0",
-    "typescript": "^5.3.3",
-    "vsce": "^2.15.0"
+    "typescript": "^5.3.3"
   },
   "dependencies": {
     "libraw-wasm": "1.6.0",

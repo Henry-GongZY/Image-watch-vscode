@@ -10,11 +10,12 @@ import {
 } from '../../core/visualization';
 import { imageWatchWarn } from '../../debug/logger';
 import { readMemoryBytes } from '../../debug/memory';
+import { displayDtypeForNativeFormat } from '../../debug/nativeScalar';
 import { DapVariable } from '../../debug/types';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
 import {
-    fingerprintDirectNativeImage,
+    fingerprintDirectNativeImageWithHealth,
     isNullPointer,
     parseIntegerFromString,
     parsePointerFromString,
@@ -28,22 +29,26 @@ interface TorchScalarDescriptor {
     label: string;
 }
 
+function ts(nativeFormat: NativeScalarFormat, elementBytes: number, label: string): TorchScalarDescriptor {
+    return { nativeFormat, displayDtype: displayDtypeForNativeFormat(nativeFormat), elementBytes, label };
+}
+
 const TORCH_SCALAR_MAP: Readonly<Record<number, TorchScalarDescriptor>> = {
-    0: { nativeFormat: 'uint8', displayDtype: 'uint8', elementBytes: 1, label: 'uint8' },
-    1: { nativeFormat: 'int8', displayDtype: 'uint8', elementBytes: 1, label: 'int8' },
-    2: { nativeFormat: 'int16', displayDtype: 'uint8', elementBytes: 2, label: 'int16' },
-    3: { nativeFormat: 'int32', displayDtype: 'uint8', elementBytes: 4, label: 'int32' },
-    4: { nativeFormat: 'int64', displayDtype: 'uint8', elementBytes: 8, label: 'int64' },
-    5: { nativeFormat: 'float16', displayDtype: 'uint8', elementBytes: 2, label: 'float16' },
-    6: { nativeFormat: 'float32', displayDtype: 'uint8', elementBytes: 4, label: 'float32' },
-    7: { nativeFormat: 'float64', displayDtype: 'uint8', elementBytes: 8, label: 'float64' },
-    11: { nativeFormat: 'bool', displayDtype: 'uint8', elementBytes: 1, label: 'bool' },
-    15: { nativeFormat: 'bfloat16', displayDtype: 'uint8', elementBytes: 2, label: 'bfloat16' },
-    18: { nativeFormat: 'uint16', displayDtype: 'uint16', elementBytes: 2, label: 'uint16' },
-    19: { nativeFormat: 'uint32', displayDtype: 'uint8', elementBytes: 4, label: 'uint32' },
-    20: { nativeFormat: 'uint64', displayDtype: 'uint8', elementBytes: 8, label: 'uint64' },
-    23: { nativeFormat: 'float8_e4m3fn', displayDtype: 'uint8', elementBytes: 1, label: 'float8_e4m3fn' },
-    24: { nativeFormat: 'float8_e4m3fnuz', displayDtype: 'uint8', elementBytes: 1, label: 'float8_e4m3fnuz' }
+    0: ts('uint8', 1, 'uint8'),
+    1: ts('int8', 1, 'int8'),
+    2: ts('int16', 2, 'int16'),
+    3: ts('int32', 4, 'int32'),
+    4: ts('int64', 8, 'int64'),
+    5: ts('float16', 2, 'float16'),
+    6: ts('float32', 4, 'float32'),
+    7: ts('float64', 8, 'float64'),
+    11: ts('bool', 1, 'bool'),
+    15: ts('bfloat16', 2, 'bfloat16'),
+    18: ts('uint16', 2, 'uint16'),
+    19: ts('uint32', 4, 'uint32'),
+    20: ts('uint64', 8, 'uint64'),
+    23: ts('float8_e4m3fn', 1, 'float8_e4m3fn'),
+    24: ts('float8_e4m3fnuz', 1, 'float8_e4m3fnuz')
 };
 
 export function mapLibTorchScalarType(id: number): TorchScalarDescriptor | undefined {
@@ -108,32 +113,53 @@ export class LibTorchTensorExtractor implements ContainerExtractor {
 
         const runtime = selectCppDialect(context.dap.session).id;
         const elemBytes = meta.scalar.elementBytes;
-        const byteOffset = Math.max(0, meta.storageOffset) * elemBytes;
+        let byteOffset = Math.max(0, meta.storageOffset) * elemBytes;
+        let sizes = meta.sizes;
+        let strides = meta.strides;
+        let sliceLabel = '';
 
-        if (parsedExpr.explicit && meta.sizes.length === 2 &&
-            (meta.sizes[1] === 3 || meta.sizes[1] === 4 || meta.sizes[1] === 6) &&
+        if (context.sliceIndices && context.sliceIndices.length > 0) {
+            const count = context.sliceIndices.length;
+            if (sizes.length - count < 2) { return null; }
+            for (let axis = 0; axis < count; axis++) {
+                const idx = context.sliceIndices[axis];
+                if (!Number.isInteger(idx) || idx < 0 || idx >= sizes[axis]) { return null; }
+                let axisStride = strides[axis];
+                if (axisStride === undefined) {
+                    axisStride = 1;
+                    for (let k = axis + 1; k < sizes.length; k++) { axisStride *= sizes[k]; }
+                }
+                byteOffset += idx * axisStride * elemBytes;
+            }
+            sizes = sizes.slice(count);
+            strides = strides.slice(count);
+            sliceLabel = `[${context.sliceIndices.join(',')}]`;
+        }
+
+        if (parsedExpr.explicit && sizes.length === 2 &&
+            (sizes[1] === 3 || sizes[1] === 4 || sizes[1] === 6) &&
             (meta.scalar.nativeFormat === 'float32' || meta.scalar.nativeFormat === 'float64')) {
             return await this.extractPointCloud(target.expression, meta, byteOffset, runtime, context);
         }
 
-        const layout = inferImageLayout(meta.sizes);
+        const layout = inferImageLayout(sizes);
         if (!layout || !isValidImageSize(layout)) { return null; }
 
-        const ndim = meta.sizes.length;
+        const ndim = sizes.length;
         const isPlanar = layout.transform === 'chw' || layout.transform === 'nchw-first';
-        const innerStride = meta.strides[ndim - 1] ?? 1;
+        const innerStride = strides[ndim - 1] ?? 1;
         if (isPlanar) {
             if (innerStride !== 1) { return null; }
         } else if (layout.channels === 1) {
             if (innerStride !== 1) { return null; }
-        } else if (innerStride !== 1 || (meta.strides[ndim - 2] ?? layout.channels) !== layout.channels) {
+        } else if (innerStride !== 1 || (strides[ndim - 2] ?? layout.channels) !== layout.channels) {
             return null;
         }
 
         const rowStrideElems = isPlanar
-            ? (meta.strides[ndim - 2] ?? layout.width)
-            : (meta.strides[ndim === 2 ? 0 : ndim - 3] ?? layout.width * layout.channels);
-        const planeStrideElems = isPlanar ? (meta.strides[ndim - 3] ?? rowStrideElems * layout.height) : 0;
+            ? (strides[ndim - 2] ?? layout.width)
+            : (strides[ndim === 2 ? 0 : ndim - 3] ?? layout.width * layout.channels);
+        const planeStrideElems = isPlanar ? (strides[ndim - 3] ?? rowStrideElems * layout.height) : 0;
         const rowStride = rowStrideElems * elemBytes;
         const planeStride = planeStrideElems > 0 ? planeStrideElems * elemBytes : undefined;
         const minRowBytes = (isPlanar ? layout.width : layout.width * layout.channels) * elemBytes;
@@ -159,7 +185,7 @@ export class LibTorchTensorExtractor implements ContainerExtractor {
             nativeFormat: meta.scalar.nativeFormat
         };
 
-        const fingerprint = await fingerprintDirectNativeImage(
+        const fp = await fingerprintDirectNativeImageWithHealth(
             context.dap,
             layout.width,
             layout.height,
@@ -169,7 +195,7 @@ export class LibTorchTensorExtractor implements ContainerExtractor {
             meta.scalar.nativeFormat,
             dataSource
         );
-        if (!fingerprint) { return null; }
+        if (!fp) { return null; }
 
         return {
             id: context.createId(this.id, target.expression),
@@ -182,10 +208,10 @@ export class LibTorchTensorExtractor implements ContainerExtractor {
             channelOrder,
             encoding: 'dap',
             dataSource,
-            contentFingerprint: fingerprint,
+            contentFingerprint: fp.fingerprint,
             isFile: false,
             source: context.source,
-            typeInfo: `Tensor [${meta.sizes.join('x')}] ${meta.scalar.label} (${layout.transform})`,
+            typeInfo: `Tensor [${meta.sizes.join('x')}]${sliceLabel} ${meta.scalar.label} (${layout.transform})${fp.healthWarning}`,
             origin: {
                 providerId: 'cpp',
                 extractorId: this.id,

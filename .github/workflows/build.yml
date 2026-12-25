@@ -42,6 +42,15 @@ jobs:
       - name: Run image logic tests
         run: npm test
 
+      - name: Run live GDB C++ and Python smoke tests
+        shell: bash
+        run: |
+          if ! command -v gdb >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y gdb
+          fi
+          node test-assets/ci/run-cpp-gdb-smoke.js
+          node test-assets/ci/run-python-smoke.js
+
       - name: Package VSIX
         id: package
         shell: bash
@@ -51,10 +60,14 @@ jobs:
           ./node_modules/.bin/vsce package --out "${VSIX}"
           test -s "${VSIX}"
           unzip -Z1 "${VSIX}" > vsix-contents.txt
+          grep -Fxq 'extension/dist/extension.js' vsix-contents.txt
+          ! grep -q '^extension/out/' vsix-contents.txt
           grep -Fxq 'extension/node_modules/libraw-wasm/dist/libraw.wasm' vsix-contents.txt
           grep -Fxq 'extension/node_modules/web-worker/dist/node/index.cjs' vsix-contents.txt
           grep -Fxq 'extension/third_party/libraw/LICENSE.CDDL' vsix-contents.txt
           grep -Fxq 'extension/third_party/libraw/SOURCE.md' vsix-contents.txt
+          grep -Fxq 'extension/media/webview.js' vsix-contents.txt
+          grep -Fxq 'extension/media/webview.css' vsix-contents.txt
           echo "vsix=${VSIX}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload VSIX artifact

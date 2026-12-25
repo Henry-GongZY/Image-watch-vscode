@@ -2,7 +2,7 @@ import { isValidImageSize } from '../../core/imageLayout';
 import { ChannelOrder, DapImageDataSource, ImageVisualization } from '../../core/visualization';
 import { DapVariable } from '../../debug/types';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
-import { fingerprintDirectNativeImage, parseIntegerFromString, splitTopLevelTemplateArgs } from '../cpp/cppMemoryHelpers';
+import { fingerprintDirectNativeImageWithHealth, parseIntegerFromString, splitTopLevelTemplateArgs } from '../cpp/cppMemoryHelpers';
 import { parseRustScalarType, readRustVecBuffer, RustScalarDescriptor, unwrapRustPointerVar } from './rustMemoryHelpers';
 
 interface RustPixelFormat {
@@ -131,7 +131,7 @@ export class RustImageExtractor implements ContainerExtractor {
             nativeFormat: format.scalar.nativeFormat
         };
 
-        const fingerprint = await fingerprintDirectNativeImage(
+        const fp = await fingerprintDirectNativeImageWithHealth(
             context.dap,
             width,
             height,
@@ -141,7 +141,7 @@ export class RustImageExtractor implements ContainerExtractor {
             format.scalar.nativeFormat,
             dataSource
         );
-        if (!fingerprint) { return null; }
+        if (!fp) { return null; }
 
         return {
             id: context.createId(this.id, target.expression),
@@ -154,10 +154,10 @@ export class RustImageExtractor implements ContainerExtractor {
             channelOrder: format.channelOrder,
             encoding: 'dap',
             dataSource,
-            contentFingerprint: fingerprint,
+            contentFingerprint: fp.fingerprint,
             isFile: false,
             source: context.source,
-            typeInfo: `Rust ImageBuffer<${format.label}>`,
+            typeInfo: `Rust ImageBuffer<${format.label}>${fp.healthWarning}`,
             origin: {
                 providerId: 'rust',
                 extractorId: this.id,

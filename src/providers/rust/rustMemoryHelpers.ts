@@ -1,4 +1,5 @@
 import { NativeScalarFormat, ScalarType } from '../../core/visualization';
+import { displayDtypeForNativeFormat } from '../../debug/nativeScalar';
 import { DapVariable } from '../../debug/types';
 import { ExtractionContext } from '../types';
 import { isNullPointer, parseIntegerFromString, parsePointerFromString } from '../cpp/cppMemoryHelpers';
@@ -15,18 +16,22 @@ export interface RustScalarDescriptor {
     label: string;
 }
 
+function rs(nativeFormat: NativeScalarFormat, elementBytes: number, label: string): RustScalarDescriptor {
+    return { nativeFormat, displayDtype: displayDtypeForNativeFormat(nativeFormat), elementBytes, label };
+}
+
 const RUST_SCALAR_MAP: Readonly<Record<string, RustScalarDescriptor>> = {
-    u8: { nativeFormat: 'uint8', displayDtype: 'uint8', elementBytes: 1, label: 'u8' },
-    i8: { nativeFormat: 'int8', displayDtype: 'uint8', elementBytes: 1, label: 'i8' },
-    u16: { nativeFormat: 'uint16', displayDtype: 'uint16', elementBytes: 2, label: 'u16' },
-    i16: { nativeFormat: 'int16', displayDtype: 'uint8', elementBytes: 2, label: 'i16' },
-    u32: { nativeFormat: 'uint32', displayDtype: 'uint8', elementBytes: 4, label: 'u32' },
-    i32: { nativeFormat: 'int32', displayDtype: 'uint8', elementBytes: 4, label: 'i32' },
-    u64: { nativeFormat: 'uint64', displayDtype: 'uint8', elementBytes: 8, label: 'u64' },
-    i64: { nativeFormat: 'int64', displayDtype: 'uint8', elementBytes: 8, label: 'i64' },
-    f32: { nativeFormat: 'float32', displayDtype: 'uint8', elementBytes: 4, label: 'f32' },
-    f64: { nativeFormat: 'float64', displayDtype: 'uint8', elementBytes: 8, label: 'f64' },
-    bool: { nativeFormat: 'bool', displayDtype: 'uint8', elementBytes: 1, label: 'bool' }
+    u8: rs('uint8', 1, 'u8'),
+    i8: rs('int8', 1, 'i8'),
+    u16: rs('uint16', 2, 'u16'),
+    i16: rs('int16', 2, 'i16'),
+    u32: rs('uint32', 4, 'u32'),
+    i32: rs('int32', 4, 'i32'),
+    u64: rs('uint64', 8, 'u64'),
+    i64: rs('int64', 8, 'i64'),
+    f32: rs('float32', 4, 'f32'),
+    f64: rs('float64', 8, 'f64'),
+    bool: rs('bool', 1, 'bool')
 };
 
 export function parseRustScalarType(typeName?: string): RustScalarDescriptor | null {

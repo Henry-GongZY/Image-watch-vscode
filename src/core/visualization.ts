@@ -1,4 +1,4 @@
-export type VisualizationKind = 'image' | 'pointCloud' | 'watchStatus';
+export type VisualizationKind = 'image' | 'pointCloud' | 'plot' | 'watchStatus';
 export type VisualizationSource = 'file' | 'scan' | 'watch';
 export type ScalarType = 'uint8' | 'uint16' | 'int16' | 'int32' | 'float16' | 'float32' | 'float64' | 'unknown';
 export type NativeScalarFormat =
@@ -57,7 +57,7 @@ export interface DapImageDataSource {
     expression: string;
     frameId: number;
     byteLength: number;
-    conversion?: 'normalize-uint8' | 'scale-255-uint8' | 'clamp-uint8';
+    conversion?: 'normalize-uint8' | 'scale-255-uint8' | 'clamp-uint8' | 'cast-float32' | 'cast-int16' | 'cast-uint8' | 'bool-uint8';
     /** Direct debugger memory backing for native containers such as cv::Mat. */
     memoryReference?: string;
     byteOffset?: number;
@@ -92,6 +92,7 @@ export interface ImageVisualization extends VisualizationBase {
     dataSource?: DapImageDataSource;
     rawSource?: FileImageDataSource;
     contentFingerprint?: string;
+    defaultAutoContrast?: boolean;
     isFile: boolean;
     mimeType?: string;
 }
@@ -122,6 +123,37 @@ export interface PointCloudVisualization extends VisualizationBase {
     intensity?: PointCloudAttribute;
 }
 
+export type PlotMode = 'line' | 'scatter';
+
+export interface PlotStats {
+    count: number;
+    totalCount: number;
+    xMin: number;
+    xMax: number;
+    yMin: number;
+    yMax: number;
+    yMean: number;
+    yStd: number;
+    nanCount: number;
+    infCount: number;
+}
+
+export interface PlotVisualization extends VisualizationBase {
+    kind: 'plot';
+    plotMode: PlotMode;
+    pointCount: number;
+    totalPointCount?: number;
+    /** Float64 LE X coordinates; present for scatter plots or downsampled line plots. */
+    xData?: ArrayBuffer;
+    /** Float64 LE Y coordinates. */
+    yData: ArrayBuffer;
+    xLabel?: string;
+    yLabel?: string;
+    stats: PlotStats;
+    contentFingerprint?: string;
+    isFile?: boolean;
+}
+
 export interface WatchStatusVisualization extends VisualizationBase {
     kind: 'watchStatus';
     source: 'watch';
@@ -129,7 +161,7 @@ export interface WatchStatusVisualization extends VisualizationBase {
     watchError?: string;
 }
 
-export type VisualizationItem = ImageVisualization | PointCloudVisualization | WatchStatusVisualization;
+export type VisualizationItem = ImageVisualization | PointCloudVisualization | PlotVisualization | WatchStatusVisualization;
 
 export function isImageVisualization(item: VisualizationItem): item is ImageVisualization {
     return item.kind === 'image';
@@ -137,4 +169,8 @@ export function isImageVisualization(item: VisualizationItem): item is ImageVisu
 
 export function isPointCloudVisualization(item: VisualizationItem): item is PointCloudVisualization {
     return item.kind === 'pointCloud';
+}
+
+export function isPlotVisualization(item: VisualizationItem): item is PlotVisualization {
+    return item.kind === 'plot';
 }

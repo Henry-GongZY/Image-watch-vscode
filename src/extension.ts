@@ -33,7 +33,7 @@ export function activate(context: vscode.ExtensionContext) {
     }
 
     const openPanelCommand = vscode.commands.registerCommand('image-watch-vscode.openPanel', () => {
-        ImageWatchPanel.createOrShow();
+        ImageWatchPanel.createOrShow(context.workspaceState, context.extensionUri);
     });
 
     const clearImagesCommand = vscode.commands.registerCommand('image-watch-vscode.clearImages', () => {
@@ -41,7 +41,7 @@ export function activate(context: vscode.ExtensionContext) {
     });
 
     const addToWatchCommand = vscode.commands.registerCommand('image-watch-vscode.addToWatch', async () => {
-        ImageWatchPanel.createOrShow();
+        ImageWatchPanel.createOrShow(context.workspaceState, context.extensionUri);
         await ImageWatchPanel.currentPanel?.addFromDebug();
     });
 
@@ -70,8 +70,28 @@ export function activate(context: vscode.ExtensionContext) {
                 return;
             }
 
-            ImageWatchPanel.createOrShow();
+            ImageWatchPanel.createOrShow(context.workspaceState, context.extensionUri);
             await ImageWatchPanel.currentPanel?.addWatchExpression(selection.expression, selection.type);
+        }
+    );
+
+    const visualizeSelectionCommand = vscode.commands.registerCommand(
+        'image-watch-vscode.visualizeSelection',
+        async () => {
+            const editor = vscode.window.activeTextEditor;
+            const expression = editor ? editor.document.getText(editor.selection).trim() : '';
+            if (!expression) {
+                vscode.window.showInformationMessage('Select an expression in the editor before visualizing.');
+                return;
+            }
+            const session = vscode.debug.activeDebugSession;
+            if (!session || !isDebugSessionStopped(session.id)) {
+                vscode.window.showInformationMessage('Pause the debugger before visualizing the selected expression.');
+                return;
+            }
+
+            ImageWatchPanel.createOrShow(context.workspaceState, context.extensionUri);
+            await ImageWatchPanel.currentPanel?.addWatchExpression(expression);
         }
     );
 
@@ -81,7 +101,8 @@ export function activate(context: vscode.ExtensionContext) {
         addToWatchCommand,
         refreshCommand,
         refreshDebugVariablesCommand,
-        visualizeDebugVariableCommand
+        visualizeDebugVariableCommand,
+        visualizeSelectionCommand
     );
 
     context.subscriptions.push(
@@ -108,7 +129,7 @@ export function activate(context: vscode.ExtensionContext) {
             if (isActiveFrame && isDebugSessionStopped(session.id) &&
                 autoOpen && !autoOpenedSessions.has(session.id)) {
                 autoOpenedSessions.add(session.id);
-                ImageWatchPanel.createOrShow();
+                ImageWatchPanel.createOrShow(context.workspaceState, context.extensionUri);
             }
 
             // Stack-item changes are also emitted while the debugger is running

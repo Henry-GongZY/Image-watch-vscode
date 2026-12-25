@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
-import { ImageVisualization, VisualizationItem, VisualizationSource } from '../core/visualization';
+import { exactArrayBuffer } from '../core/binary';
+import { applyWatchOperator, parseWatchOperator, stitchImageGrid } from '../core/watchOperators';
+import { ImageVisualization, isImageVisualization, VisualizationItem, VisualizationSource } from '../core/visualization';
 import { DapClient } from '../debug/dapClient';
 import { ImageRegion, readDapImageRegion } from '../debug/imageRegion';
 import { getDebugSessionStopSequence, isDebugSessionStopped } from '../debug/sessionState';
@@ -11,6 +13,11 @@ import { ExtractionContext } from '../providers/types';
 
 export class UnsupportedDebugSessionError extends Error {}
 export class NoActiveFrameError extends Error {}
+
+const MAX_WATCH_OPERATOR_DEPTH = 8;
+const MAX_OPERATOR_IMAGE_PIXELS = 4_194_304;
+const DEFAULT_GRID_MAX_SLICES = 16;
+const MAX_GRID_SLICES = 64;
 
 export class VisualizationService {
     private idCounter = 0;
@@ -50,6 +57,156 @@ export class VisualizationService {
         previousContentFingerprint?: string,
         typeHint?: string
     ): Promise<VisualizationItem | null> {
+        return await this.extractExpressionAtDepth(expression, session, previousContentFingerprint, typeHint, 0);
+    }
+
+    private async extractSlice(
+        innerExpr: string,
+        sliceIndices: readonly number[],
+        session: vscode.DebugSession,
+        depth: number
+    ): Promise<ImageVisualization | null> {
+        const prepared = await this.prepare(session, 'watch', undefined);
+        if (prepared.providers.some(provider => provider.id === 'python')) {
+            const pyExpr = `(${innerExpr})[${sliceIndices.join(',')}]`;
+            const pyItem = await this.extractExpressionAtDepth(pyExpr, session, undefined, undefined, depth + 1);
+            if (pyItem && isImageVisualization(pyItem)) {
+                return pyItem;
+            }
+        }
+
+        const slicedContext: ExtractionContext = { ...prepared.context, sliceIndices };
+        for (const provider of prepared.providers) {
+            const item = await provider.extractExpression(innerExpr, slicedContext);
+            if (item && isImageVisualization(item)) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    private async extractExpressionAtDepth(
+        expression: string,
+        session: vscode.DebugSession,
+        previousContentFingerprint: string | undefined,
+        typeHint: string | undefined,
+        depth: number
+    ): Promise<VisualizationItem | null> {
+        if (depth > MAX_WATCH_OPERATOR_DEPTH) {
+            throw new Error(`Watch operator nesting exceeded maximum depth (${MAX_WATCH_OPERATOR_DEPTH}).`);
+        }
+
+        const operator = parseWatchOperator(expression);
+        if (operator) {
+            const prepared = await this.prepare(session, 'watch', undefined);
+            if (operator.name === 'slice') {
+                const sliceIndices = operator.params.map(token => {
+                    const trimmed = token.trim();
+                    if (!/^\d+$/.test(trimmed)) {
+                        throw new Error(`Invalid @slice index '${token}'. Expected a non-negative integer.`);
+                    }
+                    return Number.parseInt(trimmed, 10);
+                });
+                const innerExpr = operator.imageExpressions[0];
+                const sliced = await this.extractSlice(innerExpr, sliceIndices, session, depth);
+                if (sliced) {
+                    return {
+                        ...sliced,
+                        id: prepared.context.createId('op', expression),
+                        name: expression
+                    };
+                }
+                if (sliceIndices.length === 1) {
+                    const resolved = await this.extractExpressionAtDepth(innerExpr, session, undefined, undefined, depth + 1);
+                    if (resolved && isImageVisualization(resolved)) {
+                        const materialized = await this.materializeImage(resolved, session);
+                        const bandOp = parseWatchOperator(`@band(${innerExpr}, ${sliceIndices[0]})`);
+                        if (bandOp) {
+                            return applyWatchOperator(bandOp, [materialized], {
+                                id: prepared.context.createId('op', expression),
+                                name: expression
+                            });
+                        }
+                    }
+                }
+                throw new Error(`@slice could not extract slice [${sliceIndices.join(',')}] from '${innerExpr}'.`);
+            }
+
+            if (operator.name === 'grid') {
+                const innerExpr = operator.imageExpressions[0];
+                const cols = operator.params.length >= 1
+                    ? Math.max(1, Number.parseInt(operator.params[0].trim(), 10) || 1)
+                    : undefined;
+                const requestedMax = operator.params.length >= 2
+                    ? Number.parseInt(operator.params[1].trim(), 10)
+                    : DEFAULT_GRID_MAX_SLICES;
+                const maxSlices = Math.max(1, Math.min(MAX_GRID_SLICES, Number.isFinite(requestedMax) ? requestedMax : DEFAULT_GRID_MAX_SLICES));
+
+                let prefix: number[] | null = null;
+                let firstSlice = await this.extractSlice(innerExpr, [0], session, depth);
+                if (firstSlice) {
+                    prefix = [];
+                } else {
+                    firstSlice = await this.extractSlice(innerExpr, [0, 0], session, depth);
+                    if (firstSlice) { prefix = [0]; }
+                }
+
+                if (firstSlice && prefix !== null) {
+                    const slices: ImageVisualization[] = [await this.materializeImage(firstSlice, session)];
+                    let totalPixels = firstSlice.width * firstSlice.height;
+                    for (let idx = 1; idx < maxSlices; idx++) {
+                        if (totalPixels + firstSlice.width * firstSlice.height > MAX_OPERATOR_IMAGE_PIXELS) {
+                            break;
+                        }
+                        const next = await this.extractSlice(innerExpr, [...prefix, idx], session, depth);
+                        if (!next) { break; }
+                        slices.push(await this.materializeImage(next, session));
+                        totalPixels += next.width * next.height;
+                    }
+                    return stitchImageGrid(slices, cols, {
+                        id: prepared.context.createId('op', expression),
+                        name: expression
+                    });
+                }
+
+                const fallbackImg = await this.extractExpressionAtDepth(innerExpr, session, undefined, undefined, depth + 1);
+                if (fallbackImg && isImageVisualization(fallbackImg) && fallbackImg.channels >= 2) {
+                    const mat = await this.materializeImage(fallbackImg, session);
+                    const slices: ImageVisualization[] = [];
+                    const count = Math.min(mat.channels, maxSlices);
+                    for (let ch = 0; ch < count; ch++) {
+                        const bandOp = parseWatchOperator(`@band(${innerExpr}, ${ch})`);
+                        if (bandOp) {
+                            slices.push(applyWatchOperator(bandOp, [mat], {
+                                id: `${prepared.context.createId('op', expression)}_${ch}`,
+                                name: `${innerExpr}[${ch}]`
+                            }));
+                        }
+                    }
+                    if (slices.length > 0) {
+                        return stitchImageGrid(slices, cols, {
+                            id: prepared.context.createId('op', expression),
+                            name: expression
+                        });
+                    }
+                }
+                throw new Error(`@grid could not extract slices from '${innerExpr}'.`);
+            }
+
+            const operands: ImageVisualization[] = [];
+            for (const operandExpr of operator.imageExpressions) {
+                const resolved = await this.extractExpressionAtDepth(operandExpr, session, undefined, undefined, depth + 1);
+                if (!resolved || !isImageVisualization(resolved)) {
+                    throw new Error(`Watch operator @${operator.name} operand '${operandExpr}' did not resolve to an image.`);
+                }
+                operands.push(await this.materializeImage(resolved, session));
+            }
+            return applyWatchOperator(operator, operands, {
+                id: prepared.context.createId('op', expression),
+                name: expression
+            });
+        }
+
         const previous = previousContentFingerprint
             ? new Map([[expression, previousContentFingerprint]])
             : undefined;
@@ -59,6 +216,37 @@ export class VisualizationService {
             if (item) { return item; }
         }
         return null;
+    }
+
+    private async materializeImage(item: ImageVisualization, session: vscode.DebugSession): Promise<ImageVisualization> {
+        if (item.encoding === 'raw' && item.pixelData instanceof ArrayBuffer) {
+            return item;
+        }
+        if (item.encoding === 'base64' && item.base64Data && !item.isFile) {
+            return item;
+        }
+        if (item.encoding !== 'dap' || !item.dataSource) {
+            throw new Error(`Image '${item.name}' cannot be read for watch operator processing.`);
+        }
+        if (item.width * item.height > MAX_OPERATOR_IMAGE_PIXELS) {
+            throw new Error(
+                `Image too large for watch operator (${item.width}x${item.height}; limit is ${MAX_OPERATOR_IMAGE_PIXELS.toLocaleString()} pixels).`
+            );
+        }
+        const bytes = await this.readImageRegion(item, session, {
+            x: 0,
+            y: 0,
+            width: item.width,
+            height: item.height
+        });
+        if (!bytes) {
+            throw new Error(`Failed to materialize pixels for '${item.name}'.`);
+        }
+        return {
+            ...item,
+            encoding: 'raw',
+            pixelData: exactArrayBuffer(bytes)
+        };
     }
 
     public async readImageRegion(
