@@ -3260,6 +3260,14 @@ addTest('supports Python cv2.UMat, direct ndarray (N,3)/(N,6) & list/tuple point
 });
 
 addTest('supports Rust image, DynamicImage, ndarray C/F order, Vec<[f32;3]>, and multi-provider coexistence', async () => {
+    const { isRustPointCloudType: isRustPcExtractorType } = require('../out/providers/rust/rustPointCloudExtractor');
+    const { isRustPointCloudType: isRustPcContainerType } = require('../out/providers/containerTypes');
+    for (const check of [isRustPcExtractorType, isRustPcContainerType]) {
+        assertEqual(check('alloc::vec::Vec<image_watch_rust_sample::glam::Vec3, alloc::alloc::Global>'), true);
+        assertEqual(check('Vec<bevy::math::glam::DVec3>'), true);
+        assertEqual(check('Vec<u32>'), false);
+    }
+
     const rgbBuf = Buffer.from([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
     const fArrBuf = Buffer.from(new Float32Array([1, 4, 2, 5, 3, 6]).buffer);
     const pcBuf = Buffer.from(new Float32Array([1, 2, 3, -1, -2, -3]).buffer);
@@ -3784,6 +3792,12 @@ addTest('supports C arrays, Qt5/Qt6 QVector/QList/QPolygonF/QVector2D curves, sm
     assertEqual(unwrapCppPointerType('std::vector<float>*').kind, 'rawPtr');
     assertEqual(unwrapCppPointerType('std::vector<cv::Mat>*').innerType, 'std::vector<cv::Mat>');
     assertEqual(unwrapCppPointerType('std::vector<cv::Mat>*').kind, 'rawPtr');
+    const { isExplicitOpenCvMatType } = require('../out/providers/cpp/openCvFormat');
+    assertEqual(unwrapCppPointerType('std::__shared_ptr<cv::Mat, (__gnu_cxx::_Lock_policy)2>::element_type').innerType, 'cv::Mat');
+    assertEqual(unwrapCppPointerType('std::__shared_ptr<cv::Mat, (__gnu_cxx::_Lock_policy)2>::element_type').kind, 'value');
+    assertEqual(unwrapCppPointerType('std::__weak_ptr<cv::Mat, (__gnu_cxx::_Lock_policy)2>::element_type *').innerType, 'cv::Mat');
+    assertEqual(unwrapCppPointerType('std::__weak_ptr<cv::Mat, (__gnu_cxx::_Lock_policy)2>::element_type *').kind, 'rawPtr');
+    assertEqual(isExplicitOpenCvMatType('std::__shared_ptr<cv::Mat, (__gnu_cxx::_Lock_policy)2>::element_type'), true);
 
     // Eigen 3.4 aliases & Array3f fix
     const arr3 = parseEigenTypeDescriptor('Eigen::Array3f');
@@ -3910,4 +3924,123 @@ addTest('supports C arrays, Qt5/Qt6 QVector/QList/QPolygonF/QVector2D curves, sm
     assertEqual(Array.from(new Float64Array(eigPtr.yData)).join(','), '1,2,3');
 });
 
+addTest('supports real-SDK DWARF quirks: Rust image 0.25 & ndarray 0.16, bare Qt6 QVector, Eigen::Map, and stripped QImage', async () => {
+    const { isRustImageType: isRustImgExt } = require('../out/providers/rust/rustImageExtractor');
+    const { isRustImageType: isRustImgCtr } = require('../out/providers/containerTypes');
+    const { readRustIntegerChildren } = require('../out/providers/rust/rustMemoryHelpers');
+    const { isBareQtVectorType } = require('../out/providers/cpp/cppMemoryHelpers');
+    const { CppPointCloudExtractor } = require('../out/providers/cpp/pointCloudExtractor');
+    const { CppPlotExtractor } = require('../out/providers/cpp/cppPlotExtractor');
+    const { EigenMatrixExtractor } = require('../out/providers/cpp/eigenMatrixExtractor');
+    const { QImageExtractor } = require('../out/providers/cpp/qImageExtractor');
 
+    // 1. Rust image 0.25 nested module paths
+    for (const fn of [isRustImgExt, isRustImgCtr]) {
+        assertEqual(fn('image::images::buffer::ImageBuffer<image::color::Rgb<u8>, alloc::vec::Vec<u8, alloc::alloc::Global>>'), true);
+        assertEqual(fn('image::images::dynimage::DynamicImage'), true);
+    }
+
+    // 2. Rust ndarray 0.16 Dim::index child field
+    const ndCtx = {
+        frameId: 1,
+        source: 'scan',
+        createId: (p, n) => `${p}:${n}`,
+        dap: {
+            session: { id: 'nd-idx', type: 'cppdbg' },
+            async getVariables(ref) {
+                if (ref === 1) { return [{ name: 'index', type: '[usize; 2]', value: '', variablesReference: 2 }]; }
+                if (ref === 2) { return [{ name: '0', value: '24', variablesReference: 0 }, { name: '1', value: '32', variablesReference: 0 }]; }
+                return [];
+            }
+        }
+    };
+    const dims = await readRustIntegerChildren(1, ndCtx);
+    assertEqual((dims ?? []).join(','), '24,32');
+
+    // 3. Bare Qt6 QVector alias (point cloud & 1D curve)
+    assertEqual(isBareQtVectorType('QVector'), true);
+    assertEqual(isBareQtVectorType('QVector<QVector3D>'), false);
+
+    const pcBuf = Buffer.from(new Float32Array([1, 2, 3, 4, 5, 6]).buffer);
+    const dBuf = Buffer.from(new Float64Array([0.5, 1.5, 2.5]).buffer);
+    const eigBuf = Buffer.from(new Float32Array([1, 2, 3, 4, 5, 6]).buffer);
+    const qimgBuf = Buffer.from([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+
+    const memMap = { '0x1100': pcBuf, '0x1200': dBuf, '0x1300': eigBuf, '0x1400': qimgBuf };
+    const evalMap = {
+        '((int(*)(const void*))&_ZNK6QImage5widthEv)((const void*)(0x1500))': { result: '2' },
+        '((int(*)(const void*))&_ZNK6QImage6heightEv)((const void*)(0x1500))': { result: '2' },
+        '((long(*)(const void*))&_ZNK6QImage12bytesPerLineEv)((const void*)(0x1500))': { result: '6' },
+        '((int(*)(const void*))&_ZNK6QImage6formatEv)((const void*)(0x1500))': { result: '13' },
+        '((const void*(*)(const void*))&_ZNK6QImage9constBitsEv)((const void*)(0x1500))': { result: '0x1400', memoryReference: '0x1400' }
+    };
+    const varMap = {
+        10: [
+            { name: 'QListSpecialMethods<QVector3D>', type: 'QListSpecialMethods<QVector3D>', value: '', variablesReference: 0 },
+            { name: 'd', type: 'QList<QVector3D>::DataPointer', value: '', variablesReference: 11 }
+        ],
+        11: [
+            { name: 'ptr', type: 'QVector3D *', value: '0x1100', memoryReference: '0x1100', variablesReference: 0 },
+            { name: 'size', type: 'qsizetype', value: '2', variablesReference: 0 }
+        ],
+        20: [
+            { name: 'd', type: 'QList<double>::DataPointer', value: '', variablesReference: 21 }
+        ],
+        21: [
+            { name: 'ptr', type: 'double *', value: '0x1200', memoryReference: '0x1200', variablesReference: 0 },
+            { name: 'size', type: 'qsizetype', value: '3', variablesReference: 0 }
+        ],
+        30: [{ name: 'Eigen::MapBase<Eigen::Map<Eigen::Matrix<float, -1, -1, 0, -1, -1>, 0, Eigen::Stride<0, 0> >, 1>', value: '', variablesReference: 31 }],
+        31: [{ name: 'Eigen::MapBase<Eigen::Map<Eigen::Matrix<float, -1, -1, 0, -1, -1>, 0, Eigen::Stride<0, 0> >, 0>', value: '', variablesReference: 32 }],
+        32: [
+            { name: 'm_data', type: 'float *', value: '0x1300', memoryReference: '0x1300', variablesReference: 0 },
+            { name: 'm_rows', type: 'Eigen::internal::variable_if_dynamic<long, -1>', value: '', variablesReference: 33 },
+            { name: 'm_cols', type: 'Eigen::internal::variable_if_dynamic<long, -1>', value: '', variablesReference: 34 }
+        ],
+        33: [{ name: 'm_value', type: 'long', value: '2', variablesReference: 0 }],
+        34: [{ name: 'm_value', type: 'long', value: '3', variablesReference: 0 }],
+        40: []
+    };
+
+    const realCtx = {
+        frameId: 1,
+        source: 'scan',
+        createId: (p, n) => `${p}:${n}`,
+        dap: {
+            session: { id: 'real-sdk', type: 'cppdbg' },
+            async getVariables(ref) { return varMap[ref] ?? []; },
+            async readMemory(addr, count, offset = 0) {
+                const buf = memMap[addr];
+                if (!buf) { return null; }
+                return { data: buf.subarray(offset, offset + count).toString('base64') };
+            },
+            async evaluate(expr) {
+                if (evalMap[expr]) { return evalMap[expr]; }
+                throw new Error(`unexpected eval: ${expr}`);
+            }
+        }
+    };
+
+    const qvPc = await new CppPointCloudExtractor().extract({ expression: 'qt_cloud', type: 'QVector', variablesReference: 10 }, realCtx);
+    assert(qvPc && qvPc.kind === 'pointCloud' && qvPc.pointCount === 2, 'bare QVector<QVector3D> must extract as pointCloud');
+
+    const qvPlot = await new CppPlotExtractor().extract({ expression: 'qt_curve', type: 'QVector', variablesReference: 20 }, realCtx);
+    assert(qvPlot && qvPlot.kind === 'plot' && qvPlot.plotMode === 'line', 'bare QVector<double> must extract as line plot');
+    assertEqual(Array.from(new Float64Array(qvPlot.yData)).join(','), '0.5,1.5,2.5');
+
+    // 4. Eigen::Map through Eigen::MapBase with variable_if_dynamic m_value
+    const eigMap = await new EigenMatrixExtractor().extract(
+        { expression: 'eig_map', type: 'Eigen::Map<Eigen::Matrix<float, -1, -1, 0, -1, -1>, 0, Eigen::Stride<0, 0> >', variablesReference: 30 },
+        realCtx
+    );
+    assert(eigMap && eigMap.kind === 'image' && eigMap.width === 3 && eigMap.height === 2 && eigMap.dtype === 'float32',
+        'Eigen::Map must unwrap MapBase and m_value dimensions');
+
+    // 5. Stripped Qt6 QImage (<incomplete type>) via Itanium ABI const getters
+    const strippedQImg = await new QImageExtractor().extract(
+        { expression: 'qt_img', type: 'QImage', variablesReference: 40, variable: { name: 'qt_img', value: '', memoryReference: '0x1500', variablesReference: 40 } },
+        realCtx
+    );
+    assert(strippedQImg && strippedQImg.kind === 'image' && strippedQImg.width === 2 && strippedQImg.height === 2 && strippedQImg.channels === 3,
+        'stripped QImage must fall back to Itanium ABI const getters');
+});

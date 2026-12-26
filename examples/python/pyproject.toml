@@ -1,0 +1,16 @@
+[project]
+name = "image-watch-python-samples"
+version = "0.1.0"
+description = "Real-dependency Python multimodal sample scripts for Image Watch for VS Code"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "pillow>=10.0",
+    "opencv-python-headless>=4.8",
+    "trimesh>=4.0",
+]
+
+[project.optional-dependencies]
+torch = ["torch>=2.0"]
+open3d = ["open3d>=0.18"]
+all = ["torch>=2.0", "open3d>=0.18"]

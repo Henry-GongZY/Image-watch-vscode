@@ -4,7 +4,7 @@ dist/
 media/*
 !media/icon.png
 .vscode-test/
-__pycache__/
+**/__pycache__/
 .vscode/settings.json
 *.vsix
 .DS_Store
@@ -12,5 +12,8 @@ __pycache__/
 *.ps1
 !pack.ps1
 *.py
-!main.py
-examples/cpp/build*/
+!examples/**/*.py
+examples/**/build*/
+examples/**/target/
+examples/**/Cargo.lock
+examples/**/.venv/

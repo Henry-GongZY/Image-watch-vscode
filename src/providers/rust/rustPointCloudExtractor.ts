@@ -8,7 +8,7 @@ import { readRustVecBuffer } from './rustMemoryHelpers';
 export function isRustPointCloudType(type?: string): boolean {
     if (!type) { return false; }
     const cleaned = type.trim().replace(/^(?:&(?:\s*mut)?|\*(?:const|mut))\s+/i, '');
-    return /^(?:alloc::vec::)?Vec<\s*(?:nalgebra::.*Point<|glam::.*(?:Vec3|DVec3)|mint::.*Point3<|\[(?:f32|f64);\s*3\]|.*Point3(?:f|d)?\b)/i.test(cleaned);
+    return /^(?:alloc::vec::)?Vec<\s*(?:(?:[a-zA-Z_]\w*::)*(?:nalgebra::.*Point<|glam::.*(?:Vec3|DVec3)|mint::.*Point3<)|\[(?:f32|f64);\s*3\]|.*Point3(?:f|d)?\b)/i.test(cleaned);
 }
 
 function elementDescriptor(type: string): { isDouble: boolean; stride: number; label: string } | null {

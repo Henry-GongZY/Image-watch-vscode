@@ -6,6 +6,7 @@ import { DapVariable } from '../../debug/types';
 import { imageWatchWarn } from '../../debug/logger';
 import { ContainerExtractor, DebugVisualizationProvider, ExtractionContext, ExtractionTarget } from '../types';
 import { isCppDebugSession } from './cppDialect';
+import { isBareQtVectorType } from './cppMemoryHelpers';
 import { CppPlotExtractor, isExplicitCppPlotType } from './cppPlotExtractor';
 import { EigenMatrixExtractor, isExplicitEigenType } from './eigenMatrixExtractor';
 import { isExplicitLibTorchTensorType, LibTorchTensorExtractor } from './libTorchTensorExtractor';
@@ -152,7 +153,8 @@ export class CppVisualizationProvider implements DebugVisualizationProvider {
             isExplicitRosImageType(variable.type) ||
             isExplicitCppPointCloudType(variable.type) ||
             isExplicitRosPointCloudType(variable.type) ||
-            isExplicitCppPlotType(variable.type)) {
+            isExplicitCppPlotType(variable.type) ||
+            isBareQtVectorType(variable.type)) {
             return true;
         }
         if (isExcludedOpenCvHelperType(variable.type) ||

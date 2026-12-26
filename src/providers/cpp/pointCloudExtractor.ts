@@ -4,6 +4,7 @@ import { readMemoryBytes } from '../../debug/memory';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
 import {
+    isBareQtVectorType,
     isNullPointer,
     parsePointerFromString,
     parseStdVectorFromChildren,
@@ -11,6 +12,7 @@ import {
     readStdArrayBuffer,
     readStdVectorBuffer,
     resolveCppDerefExpression,
+    resolveQtVectorInnerType,
     splitTopLevelTemplateArgs,
     unwrapCppPointerType,
     unwrapCppVariable
@@ -112,6 +114,7 @@ export class CppPointCloudExtractor implements ContainerExtractor {
 
     public canExtract(target: ExtractionTarget, context?: ExtractionContext): boolean {
         if (isExplicitCppPointCloudType(target.type)) { return true; }
+        if (isBareQtVectorType(target.type) && Boolean(target.variablesReference)) { return true; }
         const parsed = parsePointCloudWatchExpression(target.expression);
         if (parsed.explicit && context?.source !== 'scan') {
             const { innerType } = unwrapCppPointerType(target.type);
@@ -148,6 +151,13 @@ export class CppPointCloudExtractor implements ContainerExtractor {
             }
         }
 
+        if (isBareQtVectorType(target.type)) {
+            const resolved = await resolveQtVectorInnerType(target, context);
+            if (resolved && isQVector3DType(resolved)) {
+                return await this.extractQVector3D(target, accessExpr, runtime, context);
+            }
+            return null;
+        }
         if (/^pcl::PointCloud\s*</i.test(innerType)) {
             return await this.extractPcl(target, accessExpr, innerType, runtime, context);
         }

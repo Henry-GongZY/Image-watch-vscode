@@ -286,7 +286,7 @@ node test-assets/ci/run-python-smoke.js
 ./pack.ps1
 ```
 
-也可以在 VS Code 中直接按 `F5` 启动 **Extension Development Host**，配合仓库自带的 [Python 示例](examples/python/main.py)（`Image Watch: Python sample`）或 [C++ OpenCV 示例](examples/cpp/README.md)（`Image Watch: C++ sample`）进行体验。
+也可以在 VS Code 中直接按 `F5` 启动 **Extension Development Host**，配合仓库内置的[全套示例工程与测试样例](examples/README.md)（真实依赖的 C++ OpenCV/Eigen3/Qt6/PCL、Rust `image`/`ndarray`/`glam`/`nalgebra`/`mint`、Python RGB-D 流水线，以及零依赖离线样例与 18 个即拖即看的科研图像/3D 点云文件）逐项体验。
 
 ---
 

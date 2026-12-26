@@ -83,19 +83,19 @@ export function isExplicitCppPointCloudType(type?: string): boolean {
 export function isRustImageType(type?: string): boolean {
     if (!type) { return false; }
     const cleaned = type.trim().replace(/^(?:&(?:\s*mut)?|\*(?:const|mut))\s+/i, '');
-    return /\bimage::(?:buffer_::)?ImageBuffer\s*</i.test(cleaned) ||
-        /\bimage::(?:dynimage::)?DynamicImage\b/i.test(cleaned) ||
-        /\b(?:image::)?(?:RgbImage|RgbaImage|GrayImage|GrayAlphaImage|Rgb32FImage|Rgba32FImage)\b/i.test(cleaned);
+    return /\bimage::(?:[a-zA-Z_]\w*::)*ImageBuffer\s*</i.test(cleaned) ||
+        /\bimage::(?:[a-zA-Z_]\w*::)*DynamicImage\b/i.test(cleaned) ||
+        /\b(?:image::(?:[a-zA-Z_]\w*::)*)?(?:RgbImage|RgbaImage|GrayImage|GrayAlphaImage|Rgb32FImage|Rgba32FImage)\b/i.test(cleaned);
 }
 
 export function isRustNdarrayType(type?: string): boolean {
     if (!type) { return false; }
     const cleaned = type.trim().replace(/^(?:&(?:\s*mut)?|\*(?:const|mut))\s+/i, '');
-    return /\bndarray::(?:ArrayBase|Array[234D]?|ArrayView[234D]?)\s*</i.test(cleaned);
+    return /\bndarray::(?:[a-zA-Z_]\w*::)*(?:ArrayBase|Array[234D]?|ArrayView[234D]?)\s*</i.test(cleaned);
 }
 
 export function isRustPointCloudType(type?: string): boolean {
     if (!type) { return false; }
     const cleaned = type.trim().replace(/^(?:&(?:\s*mut)?|\*(?:const|mut))\s+/i, '');
-    return /^(?:alloc::vec::)?Vec<\s*(?:nalgebra::.*Point<|glam::.*(?:Vec3|DVec3)|mint::.*Point3<|\[(?:f32|f64);\s*3\]|.*Point3(?:f|d)?\b)/i.test(cleaned);
+    return /^(?:alloc::vec::)?Vec<\s*(?:(?:[a-zA-Z_]\w*::)*(?:nalgebra::.*Point<|glam::.*(?:Vec3|DVec3)|mint::.*Point3<)|\[(?:f32|f64);\s*3\]|.*Point3(?:f|d)?\b)/i.test(cleaned);
 }

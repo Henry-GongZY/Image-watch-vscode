@@ -27,6 +27,14 @@
       "preLaunchTask": "${defaultBuildTask}"
     },
     {
+      "name": "Image Watch: Python RGB-D Pipeline",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/examples/python/rgbd_pipeline_demo.py",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
       "name": "Image Watch: Python sample",
       "type": "debugpy",
       "request": "launch",
@@ -35,14 +43,41 @@
       "justMyCode": true
     },
     {
+      "name": "Image Watch: Python Pure (No NumPy)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/examples/python/pure_python_sample.py",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Image Watch: Python Watch Operators",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/examples/python/watch_operators_demo.py",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
       "name": "Image Watch: C++ sample",
       "type": "cppdbg",
       "request": "launch",
-      "program": "${workspaceFolder}/examples/cpp/build-macos/image_watch_cpp_sample",
+      "program": "${workspaceFolder}/examples/cpp/build-linux/image_watch_cpp_sample",
       "cwd": "${workspaceFolder}",
       "externalConsole": false,
+      "linux": {
+        "MIMode": "gdb",
+        "setupCommands": [
+          {
+            "description": "Enable pretty-printing for gdb",
+            "text": "-enable-pretty-printing",
+            "ignoreFailures": true
+          }
+        ]
+      },
       "osx": {
         "MIMode": "lldb",
+        "program": "${workspaceFolder}/examples/cpp/build-macos/image_watch_cpp_sample",
         "environment": [
           {
             "name": "OpenCV_DIR",
@@ -65,6 +100,104 @@
         ]
       },
       "preLaunchTask": "Build C++ sample"
+    },
+    {
+      "name": "Image Watch: C++ Real-Deps Multi-Modal",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/examples/cpp-real/build-linux/image_watch_cpp_real",
+      "cwd": "${workspaceFolder}",
+      "externalConsole": false,
+      "linux": {
+        "MIMode": "gdb",
+        "setupCommands": [
+          {
+            "description": "Enable pretty-printing for gdb",
+            "text": "-enable-pretty-printing",
+            "ignoreFailures": true
+          }
+        ]
+      },
+      "osx": {
+        "MIMode": "lldb",
+        "program": "${workspaceFolder}/examples/cpp-real/build-macos/image_watch_cpp_real"
+      },
+      "windows": {
+        "type": "cppvsdbg",
+        "program": "${workspaceFolder}/examples/cpp-real/build-msvc/Debug/image_watch_cpp_real.exe"
+      },
+      "preLaunchTask": "Build C++ Real-Deps sample"
+    },
+    {
+      "name": "Image Watch: C++ Multi-Modal Sample",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/examples/cpp-multimodal/build-linux/image_watch_cpp_multimodal",
+      "cwd": "${workspaceFolder}",
+      "externalConsole": false,
+      "linux": {
+        "MIMode": "gdb",
+        "setupCommands": [
+          {
+            "description": "Enable pretty-printing for gdb",
+            "text": "-enable-pretty-printing",
+            "ignoreFailures": true
+          }
+        ]
+      },
+      "osx": {
+        "MIMode": "lldb",
+        "program": "${workspaceFolder}/examples/cpp-multimodal/build-macos/image_watch_cpp_multimodal"
+      },
+      "windows": {
+        "type": "cppvsdbg",
+        "program": "${workspaceFolder}/examples/cpp-multimodal/build-msvc/Debug/image_watch_cpp_multimodal.exe"
+      },
+      "preLaunchTask": "Build C++ Multi-Modal sample"
+    },
+    {
+      "name": "Image Watch: Rust Real-Deps Sample",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/examples/rust-real/target/debug/image_watch_rust_real",
+      "cwd": "${workspaceFolder}",
+      "externalConsole": false,
+      "linux": {
+        "MIMode": "gdb",
+        "setupCommands": [
+          {
+            "description": "Enable pretty-printing for gdb",
+            "text": "-enable-pretty-printing",
+            "ignoreFailures": true
+          }
+        ]
+      },
+      "osx": {
+        "MIMode": "lldb"
+      },
+      "preLaunchTask": "Build Rust Real-Deps sample"
+    },
+    {
+      "name": "Image Watch: Rust Sample",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/examples/rust/target/debug/image_watch_rust_sample",
+      "cwd": "${workspaceFolder}",
+      "externalConsole": false,
+      "linux": {
+        "MIMode": "gdb",
+        "setupCommands": [
+          {
+            "description": "Enable pretty-printing for gdb",
+            "text": "-enable-pretty-printing",
+            "ignoreFailures": true
+          }
+        ]
+      },
+      "osx": {
+        "MIMode": "lldb"
+      },
+      "preLaunchTask": "Build Rust sample"
     }
   ]
 }

@@ -1,0 +1,9 @@
+# Core real-dependency stack (examples/python/main.py, watch_operators_demo.py, rgbd_pipeline_demo.py)
+numpy>=1.24
+pillow>=10.0
+opencv-python-headless>=4.8
+trimesh>=4.0
+
+# Optional integrations (automatically detected when installed)
+# torch>=2.0
+# open3d>=0.18

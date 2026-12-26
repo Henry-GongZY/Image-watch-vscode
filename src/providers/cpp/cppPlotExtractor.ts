@@ -4,6 +4,7 @@ import { readMemoryBytes } from '../../debug/memory';
 import { ContainerExtractor, ExtractionContext, ExtractionTarget } from '../types';
 import { selectCppDialect } from './cppDialect';
 import {
+    isBareQtVectorType,
     isNullPointer,
     parsePointerFromString,
     parseStdVectorFromChildren,
@@ -13,6 +14,7 @@ import {
     readStdArrayBuffer,
     readStdVectorBuffer,
     resolveCppDerefExpression,
+    resolveQtVectorInnerType,
     splitTopLevelTemplateArgs,
     unwrapCppPointerType,
     unwrapCppVariable
@@ -163,14 +165,19 @@ export class CppPlotExtractor implements ContainerExtractor {
     public readonly id = 'cpp-plot';
 
     public canExtract(target: ExtractionTarget): boolean {
-        return isExplicitCppPlotType(target.type);
+        return isExplicitCppPlotType(target.type) ||
+            (isBareQtVectorType(target.type) && Boolean(target.variablesReference));
     }
 
     public async extract(
         target: ExtractionTarget,
         context: ExtractionContext
     ): Promise<PlotVisualization | null> {
-        const parsed = parsePlotContainerType(target.type);
+        let effectiveType = target.type;
+        if (isBareQtVectorType(target.type)) {
+            effectiveType = (await resolveQtVectorInnerType(target, context)) ?? undefined;
+        }
+        const parsed = parsePlotContainerType(effectiveType);
         if (!parsed) { return null; }
 
         const ptrInfo = unwrapCppPointerType(target.type);

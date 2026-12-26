@@ -212,7 +212,7 @@ export async function loadMatChildren(target: ExtractionTarget, context: Extract
                 (/^(?:\*.*|\[0\]|value|deref)$/i.test(name) || /^(?:(?:class|struct)\s+)?(?:cv::)?Mat$/i.test(child.type.trim()))) {
                 return true;
             }
-            if (/^(?:get\(\)|_M_ptr|_Ptr|__ptr_|__value_|px|ptr|\[ptr\]|obj|_M_t|_M_head_impl|_Myval2|_Mypair|std::__shared_ptr\b|std::__weak_ptr\b|std::_Ptr_base\b|std::__uniq_ptr_data\b|std::__uniq_ptr_impl\b|std::_Tuple_impl\b|std::_Head_base\b|std::__compressed_pair\b|std::_Compressed_pair\b)/i.test(name)) {
+            if (/^(?:get\(\)|_M_ptr|_Ptr|__ptr_|__value_|px|ptr|\[ptr\]|obj|_M_t|_M_head_impl|_Myval2|_Mypair|std::shared_ptr\b|std::weak_ptr\b|std::unique_ptr\b|std::__shared_ptr\b|std::__weak_ptr\b|std::_Ptr_base\b|std::__uniq_ptr_data\b|std::__uniq_ptr_impl\b|std::_Tuple_impl\b|std::_Head_base\b|std::__compressed_pair\b|std::_Compressed_pair\b)/i.test(name)) {
                 const childType = child.type?.trim() ?? '';
                 return !isExcludedOpenCvHelperType(childType) && !/(?:char|void)\s*\*/i.test(childType);
             }

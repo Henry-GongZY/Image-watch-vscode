@@ -1,0 +1,10 @@
+{
+  "name": "image-watch-cpp-real-sample",
+  "version": "0.1.0",
+  "dependencies": [
+    "opencv4",
+    "eigen3",
+    "pcl",
+    "qtbase"
+  ]
+}

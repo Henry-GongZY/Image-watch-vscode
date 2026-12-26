@@ -65,7 +65,7 @@ export interface UnwrapCppOptions {
 }
 
 const POINTER_CHILD_NAMES = /^(?:_M_ptr|_Ptr|__ptr_|_M_head_impl|px|ptr|\[ptr\]|get\(\))$/i;
-const BASE_WRAPPER_NAMES = /^(?:\*.*|\[0\]|value|deref|get\(\)|_M_ptr|_Ptr|__ptr_|px|ptr|\[ptr\]|obj|target_|_M_t|_M_head_impl|__value_|_Myval2|_Mypair|std::__shared_ptr\b|std::__weak_ptr\b|std::_Ptr_base\b|std::__uniq_ptr_data\b|std::__uniq_ptr_impl\b|std::_Tuple_impl\b|std::_Head_base\b|std::__compressed_pair\b|std::_Compressed_pair\b|QPaintDevice\b|QArrayData\b|QTypedArrayData\b|QVector<|QList<|QPolygonF\b|QListData\b|<anonymous\s+(?:union|struct)>|Eigen::PlainObjectBase\b|Eigen::MatrixBase\b|pcl::PointCloud\b|open3d::geometry::PointCloud\b|at::TensorBase\b)/i;
+const BASE_WRAPPER_NAMES = /^(?:\*.*|\[0\]|value|deref|get\(\)|_M_ptr|_Ptr|__ptr_|px|ptr|\[ptr\]|obj|target_|_M_t|_M_head_impl|__value_|_Myval2|_Mypair|std::shared_ptr\b|std::weak_ptr\b|std::unique_ptr\b|std::__shared_ptr\b|std::__weak_ptr\b|std::_Ptr_base\b|std::__uniq_ptr_data\b|std::__uniq_ptr_impl\b|std::_Tuple_impl\b|std::_Head_base\b|std::__compressed_pair\b|std::_Compressed_pair\b|QPaintDevice\b|QArrayData\b|QTypedArrayData\b|QVector<|QList<|QPolygonF\b|QListData\b|<anonymous\s+(?:union|struct)>|Eigen::PlainObjectBase\b|Eigen::MatrixBase\b|Eigen::MapBase\b|pcl::PointCloud\b|open3d::geometry::PointCloud\b|at::TensorBase\b)/i;
 
 function getChildPointer(child: DapVariable): string | null {
     return child.memoryReference ?? parsePointerFromString(child.value);
@@ -1001,4 +1001,52 @@ export function readScalarFromDataView(
         default:
             return view.getUint8(byteOffset);
     }
+}
+
+export function isBareQtVectorType(type?: string): boolean {
+    if (!type) { return false; }
+    return /^QVector$/i.test(unwrapCppPointerType(type).innerType);
+}
+
+export async function resolveQtVectorInnerType(
+    target: ExtractionTarget,
+    context: ExtractionContext
+): Promise<string | null> {
+    if (!target.variablesReference) { return null; }
+    const children = await unwrapCppVariable(
+        target.variablesReference,
+        context,
+        vars => vars.some(v => v.name === 'd' || /QListSpecialMethods\s*</i.test(v.name)),
+        8,
+        { variableValue: target.variable?.value, type: target.type, expression: target.expression }
+    );
+    if (children.length === 0) { return null; }
+
+    const dChild = children.find(v => v.name === 'd');
+    if (dChild?.type) {
+        const dpMatch = /QList\s*<([\s\S]+)>\s*::DataPointer/i.exec(dChild.type) ??
+            /QArrayDataPointer\s*<([\s\S]+)>/i.exec(dChild.type);
+        if (dpMatch?.[1]) {
+            return `QList<${dpMatch[1].trim()}>`;
+        }
+    }
+
+    for (const child of children) {
+        const specialMatch = /QListSpecialMethods(?:Base)?\s*<([\s\S]+)>/i.exec(child.name) ??
+            /QListSpecialMethods(?:Base)?\s*<([\s\S]+)>/i.exec(child.type ?? '');
+        if (specialMatch?.[1]) {
+            return `QList<${specialMatch[1].trim()}>`;
+        }
+    }
+
+    if (dChild?.variablesReference) {
+        const dChildren = await context.dap.getVariables(dChild.variablesReference, 16);
+        const ptrChild = dChildren.find(v => v.name === 'ptr');
+        const ptrTypeMatch = ptrChild?.type ? /^([\s\S]+?)\s*\*$/.exec(ptrChild.type.trim()) : null;
+        if (ptrTypeMatch?.[1]) {
+            return `QList<${ptrTypeMatch[1].trim()}>`;
+        }
+    }
+
+    return null;
 }

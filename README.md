@@ -286,7 +286,7 @@ Package and install the local `.vsix` extension:
 ./pack.ps1
 ```
 
-Or press `F5` in VS Code to launch an **Extension Development Host**, and try the included [Python sample](examples/python/main.py) (`Image Watch: Python sample`) or [C++ OpenCV sample](examples/cpp/README.md) (`Image Watch: C++ sample`).
+Or press `F5` in VS Code to launch an **Extension Development Host**, and explore the full suite of [sample projects](examples/README.md) (real-dependency C++ OpenCV/Eigen3/Qt6/PCL, Rust `image`/`ndarray`/`glam`/`nalgebra`/`mint`, Python RGB-D pipeline, offline ABI-exact fixtures, and 18 ready-to-drop scientific & 3D files).
 
 ---
 

@@ -30,10 +30,17 @@
       "command": "cmake",
       "args": [
         "-S", "${workspaceFolder}/examples/cpp",
-        "-B", "${workspaceFolder}/examples/cpp/build-macos",
-        "-DCMAKE_BUILD_TYPE=Debug",
-        "-DOpenCV_DIR=/opt/homebrew/opt/opencv/lib/cmake/opencv5"
+        "-B", "${workspaceFolder}/examples/cpp/build-linux",
+        "-DCMAKE_BUILD_TYPE=Debug"
       ],
+      "osx": {
+        "args": [
+          "-S", "${workspaceFolder}/examples/cpp",
+          "-B", "${workspaceFolder}/examples/cpp/build-macos",
+          "-DCMAKE_BUILD_TYPE=Debug",
+          "-DOpenCV_DIR=/opt/homebrew/opt/opencv/lib/cmake/opencv5"
+        ]
+      },
       "windows": {
         "args": [
           "-S", "${workspaceFolder}/examples/cpp",
@@ -50,10 +57,17 @@
       "type": "process",
       "command": "cmake",
       "args": [
-        "--build", "${workspaceFolder}/examples/cpp/build-macos",
+        "--build", "${workspaceFolder}/examples/cpp/build-linux",
         "--target", "image_watch_cpp_sample",
         "--parallel"
       ],
+      "osx": {
+        "args": [
+          "--build", "${workspaceFolder}/examples/cpp/build-macos",
+          "--target", "image_watch_cpp_sample",
+          "--parallel"
+        ]
+      },
       "windows": {
         "args": [
           "--build", "${workspaceFolder}/examples/cpp/build-msvc",
@@ -66,6 +80,134 @@
       "dependsOn": "Configure C++ sample",
       "dependsOrder": "sequence",
       "problemMatcher": "$gcc"
+    },
+    {
+      "label": "Configure C++ Multi-Modal sample",
+      "type": "process",
+      "command": "cmake",
+      "args": [
+        "-S", "${workspaceFolder}/examples/cpp-multimodal",
+        "-B", "${workspaceFolder}/examples/cpp-multimodal/build-linux",
+        "-DCMAKE_BUILD_TYPE=Debug"
+      ],
+      "osx": {
+        "args": [
+          "-S", "${workspaceFolder}/examples/cpp-multimodal",
+          "-B", "${workspaceFolder}/examples/cpp-multimodal/build-macos",
+          "-DCMAKE_BUILD_TYPE=Debug"
+        ]
+      },
+      "windows": {
+        "args": [
+          "-S", "${workspaceFolder}/examples/cpp-multimodal",
+          "-B", "${workspaceFolder}/examples/cpp-multimodal/build-msvc",
+          "-A", "x64"
+        ]
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Build C++ Multi-Modal sample",
+      "type": "process",
+      "command": "cmake",
+      "args": [
+        "--build", "${workspaceFolder}/examples/cpp-multimodal/build-linux",
+        "--target", "image_watch_cpp_multimodal",
+        "--parallel"
+      ],
+      "osx": {
+        "args": [
+          "--build", "${workspaceFolder}/examples/cpp-multimodal/build-macos",
+          "--target", "image_watch_cpp_multimodal",
+          "--parallel"
+        ]
+      },
+      "windows": {
+        "args": [
+          "--build", "${workspaceFolder}/examples/cpp-multimodal/build-msvc",
+          "--config", "Debug",
+          "--target", "image_watch_cpp_multimodal",
+          "--parallel"
+        ],
+        "problemMatcher": "$msCompile"
+      },
+      "dependsOn": "Configure C++ Multi-Modal sample",
+      "dependsOrder": "sequence",
+      "problemMatcher": "$gcc"
+    },
+    {
+      "label": "Configure C++ Real-Deps sample",
+      "type": "process",
+      "command": "cmake",
+      "args": [
+        "-S", "${workspaceFolder}/examples/cpp-real",
+        "-B", "${workspaceFolder}/examples/cpp-real/build-linux",
+        "-DCMAKE_BUILD_TYPE=Debug"
+      ],
+      "osx": {
+        "args": [
+          "-S", "${workspaceFolder}/examples/cpp-real",
+          "-B", "${workspaceFolder}/examples/cpp-real/build-macos",
+          "-DCMAKE_BUILD_TYPE=Debug"
+        ]
+      },
+      "windows": {
+        "args": [
+          "-S", "${workspaceFolder}/examples/cpp-real",
+          "-B", "${workspaceFolder}/examples/cpp-real/build-msvc",
+          "-A", "x64"
+        ]
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Build C++ Real-Deps sample",
+      "type": "process",
+      "command": "cmake",
+      "args": [
+        "--build", "${workspaceFolder}/examples/cpp-real/build-linux",
+        "--target", "image_watch_cpp_real",
+        "--parallel"
+      ],
+      "osx": {
+        "args": [
+          "--build", "${workspaceFolder}/examples/cpp-real/build-macos",
+          "--target", "image_watch_cpp_real",
+          "--parallel"
+        ]
+      },
+      "windows": {
+        "args": [
+          "--build", "${workspaceFolder}/examples/cpp-real/build-msvc",
+          "--config", "Debug",
+          "--target", "image_watch_cpp_real",
+          "--parallel"
+        ],
+        "problemMatcher": "$msCompile"
+      },
+      "dependsOn": "Configure C++ Real-Deps sample",
+      "dependsOrder": "sequence",
+      "problemMatcher": "$gcc"
+    },
+    {
+      "label": "Build Rust sample",
+      "type": "process",
+      "command": "cargo",
+      "args": [
+        "build",
+        "--manifest-path", "${workspaceFolder}/examples/rust/Cargo.toml"
+      ],
+      "problemMatcher": "$rustc"
+    },
+    {
+      "label": "Build Rust Real-Deps sample",
+      "type": "process",
+      "command": "cargo",
+      "args": [
+        "build",
+        "--manifest-path", "${workspaceFolder}/examples/rust-real/Cargo.toml"
+      ],
+      "problemMatcher": "$rustc"
     }
   ]
 }

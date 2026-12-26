@@ -540,15 +540,15 @@ export class EigenMatrixExtractor implements ContainerExtractor {
                 const storageChildren = await context.dap.getVariables(mStorage.variablesReference, 32);
                 const mRows = storageChildren.find(v => v.name === 'm_rows');
                 const mCols = storageChildren.find(v => v.name === 'm_cols');
-                if (rows <= 0) { rows = parseIntegerFromString(mRows?.value) ?? 0; }
-                if (cols <= 0) { cols = parseIntegerFromString(mCols?.value) ?? 0; }
+                if (rows <= 0) { rows = await this.readEigenDimVar(mRows, context); }
+                if (cols <= 0) { cols = await this.readEigenDimVar(mCols, context); }
                 const mData = storageChildren.find(v => v.name === 'm_data');
                 dataPointer = await this.resolveEigenDataVar(mData, context);
             } else {
                 const mRows = children.find(v => v.name === 'm_rows');
                 const mCols = children.find(v => v.name === 'm_cols');
-                if (rows <= 0) { rows = parseIntegerFromString(mRows?.value) ?? 0; }
-                if (cols <= 0) { cols = parseIntegerFromString(mCols?.value) ?? 0; }
+                if (rows <= 0) { rows = await this.readEigenDimVar(mRows, context); }
+                if (cols <= 0) { cols = await this.readEigenDimVar(mCols, context); }
                 const mData = children.find(v => v.name === 'm_data');
                 dataPointer = await this.resolveEigenDataVar(mData, context);
             }
@@ -579,6 +579,28 @@ export class EigenMatrixExtractor implements ContainerExtractor {
 
         if (rows <= 0 || cols <= 0 || isNullPointer(dataPointer)) { return null; }
         return { rows, cols, dataPointer: dataPointer! };
+    }
+
+    private async readEigenDimVar(
+        v: DapVariable | undefined,
+        context: ExtractionContext
+    ): Promise<number> {
+        if (!v) { return 0; }
+        const direct = parseIntegerFromString(v.value);
+        if (direct !== null) { return direct; }
+        if (v.variablesReference) {
+            const sub = await context.dap.getVariables(v.variablesReference, 8);
+            const mVal = sub.find(c => c.name === 'm_value');
+            if (mVal) {
+                const parsed = parseIntegerFromString(mVal.value);
+                if (parsed !== null) { return parsed; }
+            }
+            if (sub.length === 1) {
+                const parsed = parseIntegerFromString(sub[0].value);
+                if (parsed !== null) { return parsed; }
+            }
+        }
+        return 0;
     }
 
     private async resolveEigenDataVar(

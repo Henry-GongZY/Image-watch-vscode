@@ -2,6 +2,7 @@ export type CppPointerKind = 'value' | 'rawPtr' | 'sharedPtr' | 'uniquePtr' | 'w
 
 const NON_POINTER_CONTAINER = /^(?:std::(?:__1::|__cxx11::)?|boost::)(?:vector|list|deque|map|unordered_map|set|unordered_set|array|pair|tuple|variant|optional)\s*</i;
 const SMART_PTR_TEMPLATE = /^(?:std::(?:__1::|__cxx11::)?|boost::)(shared_ptr|unique_ptr|weak_ptr)\s*<([\s\S]+)>$/i;
+const SMART_PTR_ELEMENT_TYPE = /^(?:std::(?:__1::|__cxx11::)?|boost::)(?:__)?(?:shared_ptr|unique_ptr|weak_ptr|shared_ptr_access)\s*<([\s\S]+)>\s*::element_type$/i;
 const CV_PTR_TEMPLATE = /^cv::Ptr\s*<([\s\S]+)>$/i;
 const PTR_ALIAS_SUFFIX = /::(ConstSharedPtr|SharedPtr|UniquePtr|ConstWeakPtr|WeakPtr|ConstPtr|Ptr)$/i;
 
@@ -66,6 +67,12 @@ export function unwrapCppPointerType(type?: string): { innerType: string; kind: 
         }
         if (NON_POINTER_CONTAINER.test(current)) {
             break;
+        }
+        const elemTypeMatch = SMART_PTR_ELEMENT_TYPE.exec(current);
+        if (elemTypeMatch) {
+            const args = splitTopLevelTemplateArgs(elemTypeMatch[1]);
+            current = args[0] ? args[0].trim() : current;
+            continue;
         }
         const smartMatch = SMART_PTR_TEMPLATE.exec(current);
         if (smartMatch) {

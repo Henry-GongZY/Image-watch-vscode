@@ -167,7 +167,7 @@ export async function readRustIntegerChildren(
             return directInts;
         }
         const wrapper = children.find(v =>
-            v.variablesReference > 0 && /^(?:ix|__0|0|dims|dim|strides|value)$/i.test(v.name.trim())
+            v.variablesReference > 0 && /^(?:ix|index|__0|0|dims|dim|strides|value)$/i.test(v.name.trim())
         );
         if (!wrapper) { break; }
         children = await context.dap.getVariables(wrapper.variablesReference, 16);

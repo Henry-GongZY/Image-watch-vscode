@@ -1,0 +1,11 @@
+[package]
+name = "image_watch_rust_real"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+image = { version = "0.25", default-features = false }
+ndarray = "0.16"
+glam = "0.29"
+nalgebra = "0.33"
+mint = "0.5"

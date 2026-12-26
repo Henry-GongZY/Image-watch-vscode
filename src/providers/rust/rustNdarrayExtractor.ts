@@ -13,7 +13,7 @@ import {
 export function isRustNdarrayType(type?: string): boolean {
     if (!type) { return false; }
     const cleaned = type.trim().replace(/^(?:&(?:\s*mut)?|\*(?:const|mut))\s+/i, '');
-    return /\bndarray::(?:ArrayBase|Array[234D]?|ArrayView[234D]?)\s*</i.test(cleaned);
+    return /\bndarray::(?:[a-zA-Z_]\w*::)*(?:ArrayBase|Array[234D]?|ArrayView[234D]?)\s*</i.test(cleaned);
 }
 
 function parseNdarrayScalar(type: string): RustScalarDescriptor | null {
