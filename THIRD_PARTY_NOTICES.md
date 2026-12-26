@@ -1,7 +1,8 @@
 # Third-Party Notices
 
-Image Watch is licensed under MIT. The extension also distributes the following
-third-party components under their own licenses.
+Image Watch is licensed under the MIT + No Capture License (MITNC-1.1;
+`LicenseRef-MITNC-1.1`, source-available). The extension also distributes the
+following third-party components under their own licenses.
 
 ## LibRaw 0.22.1
 
@@ -14,7 +15,7 @@ Image Watch elects the CDDL 1.0 option offered by LibRaw's dual license.
   [third_party/libraw/SOURCE.md](third_party/libraw/SOURCE.md)
 
 The CDDL applies only to the LibRaw Covered Software. Image Watch combines it
-with the MIT-licensed extension as a Larger Work under CDDL section 3.6.
+with the MITNC-1.1-licensed extension as a Larger Work under CDDL section 3.6.
 
 ## LibRaw-Wasm 1.6.0
 

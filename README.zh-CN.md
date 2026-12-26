@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/version-0.2.0-007ACC?logo=visualstudiocode&logoColor=white" alt="Version 0.2.0">
     <img src="https://img.shields.io/badge/VS%20Code-%5E1.85.0-0066B8" alt="VS Code ^1.85.0">
     <img src="https://img.shields.io/badge/runtimes-Python%20%7C%20C%2B%2B%20%7C%20Rust-0E7490" alt="Runtimes: Python | C++ | Rust">
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981" alt="License: MIT"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-red.svg" alt="License: MITNC-1.1"></a>
   </p>
 
   <p>
@@ -290,6 +290,6 @@ node test-assets/ci/run-python-smoke.js
 
 ---
 
-## 📄 开源协议
+## 📄 许可协议
 
-本扩展基于 [MIT License](LICENSE) 开源。相机 RAW 解码能力所使用的 **LibRaw** 遵循其双许可协议中的 CDDL 1.0 选项分发——第三方许可证原文、版权声明及源码获取说明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本扩展基于 [MIT + No Capture License (MITNC-1.1)](LICENSE)（`LicenseRef-MITNC-1.1`，源码可用协议，非 OSI 开源协议）发布。相机 RAW 解码能力所使用的 **LibRaw** 遵循其双许可协议中的 CDDL 1.0 选项分发——第三方许可证原文、版权声明及源码获取说明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

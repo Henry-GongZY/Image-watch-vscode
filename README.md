@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/version-0.2.0-007ACC?logo=visualstudiocode&logoColor=white" alt="Version 0.2.0">
     <img src="https://img.shields.io/badge/VS%20Code-%5E1.85.0-0066B8" alt="VS Code ^1.85.0">
     <img src="https://img.shields.io/badge/runtimes-Python%20%7C%20C%2B%2B%20%7C%20Rust-0E7490" alt="Runtimes: Python | C++ | Rust">
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981" alt="License: MIT"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-red.svg" alt="License: MITNC-1.1"></a>
   </p>
 
   <p>
@@ -292,4 +292,4 @@ Or press `F5` in VS Code to launch an **Extension Development Host**, and try th
 
 ## 📄 License
 
-This extension is released under the [MIT License](LICENSE). Camera RAW decoding uses **LibRaw**, distributed under the CDDL 1.0 option of its dual license — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party license texts, copyright notices, and source availability.
+This extension is released under the [MIT + No Capture License (MITNC-1.1)](LICENSE) (`LicenseRef-MITNC-1.1`, source-available — not OSI Open Source). Camera RAW decoding uses **LibRaw**, distributed under the CDDL 1.0 option of its dual license — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party license texts, copyright notices, and source availability.

@@ -4,7 +4,7 @@
   "description": "Inspect OpenCV, NumPy, Pillow, PyTorch, Eigen, LibTorch, PCL, Open3D, Rust containers, and 3D point clouds while debugging — with watch operators, RGB/gray histograms, ROI/ruler profiles, and PNG/NPY/PLY export.",
   "version": "0.2.0",
   "publisher": "image-watch-vscode",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "icon": "media/icon.png",
   "repository": {
     "type": "git",
