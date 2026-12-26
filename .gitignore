@@ -1,7 +1,8 @@
 node_modules/
 out/
 dist/
-media/
+media/*
+!media/icon.png
 .vscode-test/
 __pycache__/
 .vscode/settings.json
