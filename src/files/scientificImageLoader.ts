@@ -377,6 +377,14 @@ function loadPfm(input: FileLoadInput): FileLoadResult {
     if (isBigEndian) {
         swapEndianInPlace(out, 4);
     }
+    // The sign selects byte order, the magnitude scales each decoded sample.
+    const magnitude = Math.abs(scale);
+    if (magnitude !== 1) {
+        const samples = new DataView(out.buffer);
+        for (let offset = 0; offset < expected; offset += 4) {
+            samples.setFloat32(offset, samples.getFloat32(offset, true) * magnitude, true);
+        }
+    }
     return buildRawImage(
         input,
         width,

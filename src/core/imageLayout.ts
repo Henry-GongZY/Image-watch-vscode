@@ -63,5 +63,5 @@ export function isValidBase64ByteLength(base64Data: string, expectedBytes: numbe
     if (!base64Data || expectedBytes <= 0) { return false; }
     const padding = base64Data.endsWith('==') ? 2 : (base64Data.endsWith('=') ? 1 : 0);
     const decodedBytes = Math.floor(base64Data.length * 3 / 4) - padding;
-    return Math.abs(decodedBytes - expectedBytes) <= 1;
+    return base64Data.length % 4 !== 1 && decodedBytes === expectedBytes;
 }

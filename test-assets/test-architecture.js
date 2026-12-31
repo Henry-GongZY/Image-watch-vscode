@@ -61,7 +61,10 @@ test('rejects non-image tensor shapes', () => {
 test('validates exact base64 byte lengths', () => {
     const data = Buffer.alloc(17).toString('base64');
     assert(isValidBase64ByteLength(data, 17));
+    assert(!isValidBase64ByteLength(data, 16));
+    assert(!isValidBase64ByteLength(data, 18));
     assert(!isValidBase64ByteLength(data, 19));
+    assert(!isValidBase64ByteLength('A', 1));
 });
 
 test('accepts 16000x16000 and line-scan dimensions up to 131072 while enforcing pixel cap', () => {
@@ -947,6 +950,14 @@ test('loads scientific .npy, .pfm, .pgm/.ppm, and uncompressed/compressed .tiff 
     const pfLeRes = await registry.load({ id: 'p2', name: 'c.pfm', extension: 'pfm', bytes: new Uint8Array(Buffer.concat([pfLeHeader, pfLeData])) });
     assertEqual(pfLeRes.item.channels, 3);
     assert(Math.abs(new Float32Array(pfLeRes.item.pixelData)[2] - 0.3) < 1e-6);
+
+    for (const scale of [2, -0.5]) {
+        const sample = Buffer.alloc(4);
+        if (scale > 0) { sample.writeFloatBE(6); } else { sample.writeFloatLE(6); }
+        const bytes = Buffer.concat([Buffer.from(`Pf\n1 1\n${scale}\n`), sample]);
+        const scaled = await registry.load({ id: 'scaled', name: 'scaled.pfm', extension: 'pfm', bytes });
+        assertEqual(new Float32Array(scaled.item.pixelData)[0], 6 * Math.abs(scale));
+    }
 
     // 7. .pgm P2 ASCII 8-bit & P5 16-bit BE->LE & .ppm P6
     const p2Bytes = Buffer.from('P2\n# comment\n2 1\n255\n12 240\n', 'ascii');
